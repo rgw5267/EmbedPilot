@@ -1,0 +1,20 @@
+[package]
+name = "ep-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "EmbedPilot CLI (`embedpilot`): P0 intent-level command surface (M0 skeleton)"
+
+[[bin]]
+name = "embedpilot"
+path = "src/main.rs"
+
+[dependencies]
+ep-core.workspace = true
+ep-daemon.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+
+[lints]
+workspace = true
