@@ -1,4 +1,4 @@
-//! Serializable report/result contracts returned by the daemon facade.
+//! Serializable report/result contracts returned by the daemon facade and IPC.
 
 use ep_core::{
     ArtifactRef, BackendInfo, CoreRegisters, Evidence, ExceptionFrame, FaultRegisters,
@@ -27,6 +27,79 @@ pub struct DoctorCheck {
     pub detail: String,
 }
 
+/// Tool discovery result exposed by doctor (`JLinkGDBServerCL.exe`, `JLink.exe`, `openocd`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolInfo {
+    pub name: String,
+    pub found: bool,
+    pub path: Option<String>,
+    pub source: Option<String>,
+    pub install_hint: String,
+    pub candidates_checked: Vec<String>,
+}
+
+/// Enumerated probe descriptor exposed by doctor (no hardware dependency in CLI).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeInfo {
+    pub vendor_id: u16,
+    pub product_id: u16,
+    pub interface: Option<u8>,
+    pub serial: Option<String>,
+    pub vendor: String,
+    pub product: String,
+    pub transport: String,
+    pub probe_type: String,
+    pub family: String,
+    pub cmsis_dap_version: Option<u8>,
+    pub recommended_backend: String,
+    pub jlink_requires_winusb_for_probers: bool,
+}
+
+/// Summary of probe-rs compile state and probe enumeration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeEnumerationSummary {
+    pub compiled: bool,
+    pub probe_rs_version: String,
+    pub count: usize,
+    pub probes: Vec<ProbeInfo>,
+    pub warning: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Driver-mode policy guidance (read-only; never switches drivers).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverGuidance {
+    pub jlink_official_driver_policy: String,
+    pub winusb_auto_switch: bool,
+    pub detected_jlink_tool: bool,
+    pub detected_jlink_probes: usize,
+    pub detected_cmsisdap_probes: usize,
+    pub explanation: String,
+}
+
+/// Default safety policy summary reported by doctor/daemon status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SafetyPolicySummary {
+    pub l0: String,
+    pub l1: String,
+    pub l2: String,
+    pub l3: String,
+    pub l4: String,
+    pub m1_flags: String,
+}
+
+/// Host environment diagnostics included in every `doctor` report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnvironmentReport {
+    pub fake_available: bool,
+    pub probe_rs: ProbeEnumerationSummary,
+    pub jlink_gdb_server: ToolInfo,
+    pub jlink_exe: ToolInfo,
+    pub openocd: ToolInfo,
+    pub driver_guidance: DriverGuidance,
+    pub safety_policy_defaults: SafetyPolicySummary,
+}
+
 /// Result of `embedpilot doctor`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DoctorReport {
@@ -36,6 +109,7 @@ pub struct DoctorReport {
     pub capabilities: ProbeCapabilities,
     pub target: TargetInfo,
     pub checks: Vec<DoctorCheck>,
+    pub environment: EnvironmentReport,
     pub evidence: Evidence,
 }
 
@@ -49,6 +123,7 @@ pub struct ConnectReport {
     pub target: TargetInfo,
     pub probe_serial: Option<String>,
     pub lease: ProbeLease,
+    pub attach_only: bool,
     pub evidence: Evidence,
 }
 
@@ -87,7 +162,7 @@ pub struct StateReport {
     pub evidence: Evidence,
 }
 
-/// Result of `embedpilot diagnose` (M0 returns raw fault evidence only).
+/// Result of `embedpilot diagnose`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DiagnoseReport {
     pub session_id: SessionId,
@@ -124,6 +199,31 @@ pub struct WriteMemoryReport {
     pub address: u32,
     pub length: usize,
     pub bytes_written: usize,
+    pub verified: bool,
+    pub evidence: Evidence,
+}
+
+/// Result of `embedpilot flash` after confirmation and backend execution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FlashReport {
+    pub session_id: SessionId,
+    pub stop_id: StopId,
+    pub file: String,
+    pub address: u32,
+    pub bytes_written: usize,
+    pub verified: bool,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}
+
+/// Result of `embedpilot erase` (range or chip erase).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EraseReport {
+    pub session_id: SessionId,
+    pub stop_id: StopId,
+    pub chip_erase: bool,
+    pub address: Option<u32>,
+    pub length: Option<u32>,
     pub verified: bool,
     pub evidence: Evidence,
 }
@@ -167,4 +267,35 @@ pub struct PlanReport {
     pub target: Option<TargetInfo>,
     pub session_id: Option<SessionId>,
     pub note: String,
+}
+
+/// Result of `embedpilot daemon status` / daemon `status` RPC.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStatusReport {
+    pub running: bool,
+    pub pid: Option<u32>,
+    pub endpoint: String,
+    pub protocol_version: u32,
+    pub uptime_ms: u64,
+    pub version: String,
+    pub active_sessions: Vec<SessionId>,
+    pub active_leases: Vec<ProbeLease>,
+    pub safety_policy_defaults: SafetyPolicySummary,
+}
+
+/// Result of `embedpilot daemon start`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStartReport {
+    pub endpoint: String,
+    pub pid: Option<u32>,
+    pub started: bool,
+    pub already_running: bool,
+}
+
+/// Result of `embedpilot daemon stop`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DaemonStopReport {
+    pub endpoint: String,
+    pub stopped: bool,
+    pub was_running: bool,
 }
