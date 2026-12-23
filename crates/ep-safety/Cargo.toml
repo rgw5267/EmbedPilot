@@ -1,0 +1,16 @@
+[package]
+name = "ep-safety"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "EmbedPilot safety classification: five-level model and basic action-to-level classifier (M0)"
+
+[dependencies]
+ep-core.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
