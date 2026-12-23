@@ -1,0 +1,428 @@
+//! Stable machine-readable error model and CLI exit code mapping.
+//!
+//! Every failure surfaced to an Agent must be representable as [`ErrorInfo`]:
+//!
+//! ```json
+//! {
+//!   "code": "TARGET_VOLTAGE_LOW",
+//!   "category": "probe",
+//!   "message": "target voltage is too low (0.0V)",
+//!   "retryable": false,
+//!   "next_action": "check target power supply and SWD wiring",
+//!   "requires_confirmation": false
+//! }
+//! ```
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::{SessionId, StopId};
+use crate::safety::SafetyLevel;
+
+/// Stable error code constants. Add new codes freely; never change the meaning
+/// of an existing code (evolvable contract).
+pub mod codes {
+    pub const BACKEND_UNIMPLEMENTED: &str = "BACKEND_UNIMPLEMENTED";
+    pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
+    pub const TIMEOUT: &str = "TIMEOUT";
+    pub const SAFETY_DENIED: &str = "SAFETY_DENIED";
+    pub const CONFIRMATION_REQUIRED: &str = "CONFIRMATION_REQUIRED";
+    pub const NOT_CONNECTED: &str = "NOT_CONNECTED";
+    pub const TARGET_RUNNING: &str = "TARGET_RUNNING";
+    pub const MEMORY_OUT_OF_RANGE: &str = "MEMORY_OUT_OF_RANGE";
+    pub const UNSUPPORTED_CAPABILITY: &str = "UNSUPPORTED_CAPABILITY";
+    pub const BREAKPOINT_LIMIT: &str = "BREAKPOINT_LIMIT";
+    pub const BREAKPOINT_NOT_FOUND: &str = "BREAKPOINT_NOT_FOUND";
+    pub const PROBE_BUSY: &str = "PROBE_BUSY";
+    pub const LEASE_REQUIRED: &str = "LEASE_REQUIRED";
+    pub const SESSION_NOT_FOUND: &str = "SESSION_NOT_FOUND";
+    pub const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
+    pub const STALE_STOP_ID: &str = "STALE_STOP_ID";
+    pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
+}
+
+/// Default guidance for M0 skeleton gaps.
+pub const M0_NEXT_ACTION: &str = "当前为 M0 骨架，请使用 --backend fake 或等待 M1";
+
+/// Error classification used to derive process exit codes and grouping for Agents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCategory {
+    /// CLI usage or argument error.
+    Usage,
+    /// Probe / backend / transport error.
+    Probe,
+    /// Target-side error (memory bounds, running state, stale stop generation...).
+    Target,
+    /// Operation exceeded its time budget.
+    Timeout,
+    /// Operation rejected by the safety policy or awaiting confirmation.
+    Safety,
+}
+
+impl ErrorCategory {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Usage => "usage",
+            Self::Probe => "probe",
+            Self::Target => "target",
+            Self::Timeout => "timeout",
+            Self::Safety => "safety",
+        }
+    }
+
+    pub const fn exit_code(self) -> ExitCode {
+        ExitCode::from_category(self)
+    }
+}
+
+impl fmt::Display for ErrorCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Process exit codes fixed by the EmbedPilot contract.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum ExitCode {
+    /// Success.
+    Success = 0,
+    /// Usage / argument error.
+    Usage = 1,
+    /// Probe or target error (includes `BACKEND_UNIMPLEMENTED`).
+    ProbeOrTarget = 2,
+    /// Timeout.
+    Timeout = 3,
+    /// Rejected by safety policy or confirmation required.
+    Safety = 4,
+}
+
+impl ExitCode {
+    pub const fn from_category(category: ErrorCategory) -> Self {
+        match category {
+            ErrorCategory::Usage => Self::Usage,
+            ErrorCategory::Probe | ErrorCategory::Target => Self::ProbeOrTarget,
+            ErrorCategory::Timeout => Self::Timeout,
+            ErrorCategory::Safety => Self::Safety,
+        }
+    }
+
+    pub const fn from_error(error: &ErrorInfo) -> Self {
+        Self::from_category(error.category)
+    }
+
+    pub const fn as_i32(self) -> i32 {
+        self as i32
+    }
+
+    pub const fn as_u8(self) -> u8 {
+        self as u8
+    }
+}
+
+/// Machine-readable error payload returned by the daemon facade and CLI.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorInfo {
+    pub code: String,
+    pub category: ErrorCategory,
+    pub message: String,
+    pub retryable: bool,
+    pub next_action: String,
+    pub requires_confirmation: bool,
+}
+
+impl ErrorInfo {
+    pub fn new(
+        code: impl Into<String>,
+        category: ErrorCategory,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            category,
+            message: message.into(),
+            retryable: false,
+            next_action: String::new(),
+            requires_confirmation: false,
+        }
+    }
+
+    #[must_use]
+    pub fn retryable(mut self, value: bool) -> Self {
+        self.retryable = value;
+        self
+    }
+
+    #[must_use]
+    pub fn next_action(mut self, value: impl Into<String>) -> Self {
+        self.next_action = value.into();
+        self
+    }
+
+    #[must_use]
+    pub fn requires_confirmation(mut self, value: bool) -> Self {
+        self.requires_confirmation = value;
+        self
+    }
+
+    pub fn exit_code(&self) -> ExitCode {
+        ExitCode::from_error(self)
+    }
+
+    /// Structured error for an M1+ backend path that is not available in M0.
+    pub fn backend_unimplemented(backend: &str) -> Self {
+        let message = match backend {
+            "auto" => {
+                "未指定可用后端：M0 骨架仅内置 fake 后端，真实探针自动探测将在 M1 提供".to_owned()
+            }
+            "fake" => "fake 后端未注册或不可用".to_owned(),
+            "probe-rs" => "probe-rs 真实硬件后端尚未实现（计划里程碑：M1）".to_owned(),
+            "openocd" => "OpenOCD 后备后端尚未实现（计划里程碑：M1）".to_owned(),
+            other => format!("后端 `{other}` 尚未实现"),
+        };
+        Self::new(codes::BACKEND_UNIMPLEMENTED, ErrorCategory::Probe, message)
+            .next_action(M0_NEXT_ACTION)
+    }
+
+    /// Structured error for a P0 command that is only a stub in the M0 skeleton.
+    pub fn feature_unimplemented(feature: &str, milestone: &str) -> Self {
+        Self::new(
+            codes::BACKEND_UNIMPLEMENTED,
+            ErrorCategory::Probe,
+            format!("`{feature}` 在 M0 骨架中尚未实现（计划里程碑：{milestone}）"),
+        )
+        .next_action(format!(
+            "当前为 M0 骨架；请使用 --backend fake 运行已接通命令，或等待 {milestone} 提供 {feature}"
+        ))
+    }
+
+    pub fn invalid_argument(message: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_ARGUMENT, ErrorCategory::Usage, message)
+            .next_action("运行 `embedpilot --help` 或 `<command> --help` 查看用法")
+    }
+
+    pub fn invalid_argument_with_next(message: impl Into<String>, next: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_ARGUMENT, ErrorCategory::Usage, message).next_action(next)
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self::new(codes::TIMEOUT, ErrorCategory::Timeout, message)
+            .retryable(true)
+            .next_action("可适当增大 --timeout（秒）；超时后最多做一次状态查询与一次 disconnect/connect（M4 强制）")
+    }
+
+    pub fn unsupported_capability(capability: &str) -> Self {
+        Self::new(
+            codes::UNSUPPORTED_CAPABILITY,
+            ErrorCategory::Probe,
+            format!("当前后端不支持能力 `{capability}`"),
+        )
+        .next_action(
+            "运行 `embedpilot doctor --backend fake --json` 查看能力位图，或改用支持该能力的探针",
+        )
+    }
+
+    pub fn not_connected() -> Self {
+        Self::new(
+            codes::NOT_CONNECTED,
+            ErrorCategory::Probe,
+            "目标会话尚未连接",
+        )
+        .next_action("先执行 `embedpilot connect --backend <backend>` 建立会话与探针租约")
+    }
+
+    pub fn target_running() -> Self {
+        Self::new(
+            codes::TARGET_RUNNING,
+            ErrorCategory::Target,
+            "目标正在运行，无法读取稳定的寄存器现场",
+        )
+        .retryable(true)
+        .next_action("先执行 `embedpilot halt` 让目标停止后重试")
+    }
+
+    pub fn memory_out_of_range(address: u32, length: usize, detail: &str) -> Self {
+        Self::new(
+            codes::MEMORY_OUT_OF_RANGE,
+            ErrorCategory::Target,
+            format!("内存访问越界：address=0x{address:08X}, length={length}（{detail}）"),
+        )
+        .next_action(
+            "检查地址与长度是否完整落在合法 Flash/SRAM 区间内（参考 doctor 输出的 target 字段）",
+        )
+    }
+
+    pub fn breakpoint_limit(limit: usize) -> Self {
+        Self::new(
+            codes::BREAKPOINT_LIMIT,
+            ErrorCategory::Target,
+            format!("硬件断点数量已达上限（{limit} 个）"),
+        )
+        .next_action("先用 `embedpilot break clear --address <ADDR>` 清除一个旧断点")
+    }
+
+    pub fn breakpoint_not_found(address: u32) -> Self {
+        Self::new(
+            codes::BREAKPOINT_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("断点不存在：0x{address:08X}"),
+        )
+        .next_action("先用 `embedpilot break list --json` 查看已设置的断点")
+    }
+
+    pub fn probe_busy(probe_key: &str) -> Self {
+        Self::new(
+            codes::PROBE_BUSY,
+            ErrorCategory::Probe,
+            format!("探针 `{probe_key}` 正被另一会话持有租约"),
+        )
+        .retryable(true)
+        .next_action("等待对方释放租约、用 --session 复用现有会话，或稍后重试")
+    }
+
+    pub fn session_not_found(session_id: &SessionId) -> Self {
+        Self::new(
+            codes::SESSION_NOT_FOUND,
+            ErrorCategory::Usage,
+            format!("会话不存在：{session_id}"),
+        )
+        .next_action("确认 --session / EMBEDPILOT_SESSION 的值，或重新执行 connect 建立会话")
+    }
+
+    pub fn session_required() -> Self {
+        Self::new(
+            codes::SESSION_REQUIRED,
+            ErrorCategory::Usage,
+            "存在多个活跃会话，必须显式指定 --session <ID>",
+        )
+        .next_action(
+            "从 connect/state 输出中取 session_id，并通过 --session 或 EMBEDPILOT_SESSION 传入",
+        )
+    }
+
+    pub fn stale_stop_id(expected: StopId, actual: StopId) -> Self {
+        Self::new(
+            codes::STALE_STOP_ID,
+            ErrorCategory::Target,
+            format!(
+                "目标状态在抓取期间发生变化：expected stop_id={expected}, actual stop_id={actual}"
+            ),
+        )
+        .retryable(true)
+        .next_action("目标已运行或复位，旧现场已失效；重新执行命令以获取同一 stop_id 下的证据")
+    }
+
+    pub fn confirmation_required(action: &str, level: SafetyLevel) -> Self {
+        Self::new(
+            codes::CONFIRMATION_REQUIRED,
+            ErrorCategory::Safety,
+            format!("动作 `{action}` 属 {level}，需要确认后执行"),
+        )
+        .requires_confirmation(true)
+        .next_action("先用 --dry-run 查看计划动作与安全分类；M4 将提供绑定操作参数的确认令牌，M0 不执行 L2+ 写入")
+    }
+
+    pub fn safety_denied(action: &str, level: SafetyLevel) -> Self {
+        Self::new(
+            codes::SAFETY_DENIED,
+            ErrorCategory::Safety,
+            format!(
+                "动作 `{action}` 属 {level}（{}），被默认安全策略拒绝",
+                level.label()
+            ),
+        )
+        .next_action(
+            "先用 --dry-run 预览计划动作与安全分类；L3/L4 需在 M4 限位文件中显式开启并完成人工确认",
+        )
+    }
+
+    pub fn internal(message: impl Into<String>) -> Self {
+        Self::new(codes::INTERNAL_ERROR, ErrorCategory::Probe, message)
+            .next_action("这是内部错误；请保留 --json 输出并报告给维护者")
+    }
+}
+
+impl fmt::Display for ErrorInfo {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "error[{} / {}]: {}",
+            self.code, self.category, self.message
+        )
+    }
+}
+
+impl std::error::Error for ErrorInfo {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_info_json_field_set_is_stable() {
+        let err = ErrorInfo::new("TARGET_VOLTAGE_LOW", ErrorCategory::Probe, "vtref 0.0V")
+            .retryable(false)
+            .next_action("check target power");
+        let value = serde_json::to_value(&err).unwrap();
+        let object = value.as_object().unwrap();
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "category",
+                "code",
+                "message",
+                "next_action",
+                "requires_confirmation",
+                "retryable"
+            ]
+        );
+        assert_eq!(value["category"], "probe");
+        assert_eq!(value["code"], "TARGET_VOLTAGE_LOW");
+        assert_eq!(value["retryable"], false);
+        assert_eq!(value["requires_confirmation"], false);
+    }
+
+    #[test]
+    fn category_exit_code_mapping_is_fixed() {
+        assert_eq!(ExitCode::from_category(ErrorCategory::Usage).as_i32(), 1);
+        assert_eq!(ExitCode::from_category(ErrorCategory::Probe).as_i32(), 2);
+        assert_eq!(ExitCode::from_category(ErrorCategory::Target).as_i32(), 2);
+        assert_eq!(ExitCode::from_category(ErrorCategory::Timeout).as_i32(), 3);
+        assert_eq!(ExitCode::from_category(ErrorCategory::Safety).as_i32(), 4);
+        assert_eq!(ExitCode::Success.as_i32(), 0);
+    }
+
+    #[test]
+    fn backend_unimplemented_contract() {
+        let err = ErrorInfo::backend_unimplemented("probe-rs");
+        assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
+        assert_eq!(err.category, ErrorCategory::Probe);
+        assert_eq!(err.exit_code(), ExitCode::ProbeOrTarget);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.next_action.contains("--backend fake"));
+        assert!(!err.retryable);
+        assert!(!err.requires_confirmation);
+    }
+
+    #[test]
+    fn timeout_and_safety_contracts() {
+        let timeout = ErrorInfo::timeout("simulated timeout");
+        assert_eq!(timeout.category, ErrorCategory::Timeout);
+        assert_eq!(timeout.exit_code().as_i32(), 3);
+        assert!(timeout.retryable);
+
+        let confirm = ErrorInfo::confirmation_required("write-memory", SafetyLevel::L2);
+        assert_eq!(confirm.category, ErrorCategory::Safety);
+        assert_eq!(confirm.exit_code().as_i32(), 4);
+        assert!(confirm.requires_confirmation);
+
+        let denied = ErrorInfo::safety_denied("flash-program", SafetyLevel::L3);
+        assert_eq!(denied.category, ErrorCategory::Safety);
+        assert_eq!(denied.exit_code().as_i32(), 4);
+        assert!(!denied.requires_confirmation);
+    }
+}

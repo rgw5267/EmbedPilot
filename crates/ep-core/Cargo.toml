@@ -1,0 +1,13 @@
+[package]
+name = "ep-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "EmbedPilot core contracts: IDs, Evidence, error model, capabilities and safety levels (no hardware dependencies)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
