@@ -1,18 +1,151 @@
+use std::sync::Arc;
 use std::time::Duration;
 
-use ep_core::{BackendKind, ErrorCategory, ExitCode, SessionId, StopReason, TargetRunState};
+use ep_core::{BackendKind, ErrorCategory, SessionId, StopReason, TargetRunState};
 use ep_daemon::{
     Action, ArtifactStore, CallOptions, Daemon, SafetyDecision, SafetyLevel, SafetyPolicy,
 };
-use ep_probe::{BackendRegistry, FakeBackendFactory, FakeConfig};
+use ep_probe::{
+    BackendFactory, BackendRegistry, EnumeratedProbe, EnumerationResult, FakeBackendFactory,
+    FakeConfig, ProbeDescriptor, ProbeEnumerator, ProbeFamily, ProbeSelector, ProbeTransport,
+};
 
 fn opts_with_session(id: &str) -> CallOptions {
     CallOptions::default().session(Some(SessionId::new(id)))
 }
 
+#[derive(Debug)]
+struct MockEnumerator {
+    probes: Vec<EnumeratedProbe>,
+    warning: Option<String>,
+}
+
+impl ProbeEnumerator for MockEnumerator {
+    fn enumerate(&self) -> Result<EnumerationResult, String> {
+        Ok(EnumerationResult {
+            probes: self.probes.clone(),
+            warning: self.warning.clone(),
+        })
+    }
+}
+
+fn empty_daemon() -> Daemon {
+    Daemon::new().with_enumerator(Arc::new(MockEnumerator {
+        probes: vec![],
+        warning: Some("mock 枚举：0 个探针（测试）".to_owned()),
+    }))
+}
+
+fn cmsisdap_probe(serial: &str, version: u8) -> EnumeratedProbe {
+    EnumeratedProbe {
+        vendor_id: 0x0d28,
+        product_id: 0x0204,
+        interface: Some(if version == 2 { 1 } else { 0 }),
+        serial: Some(serial.to_owned()),
+        vendor: "ARM".to_owned(),
+        product: format!("CMSIS-DAP v{version}"),
+        transport: if version == 2 {
+            ProbeTransport::Bulk
+        } else {
+            ProbeTransport::Hid
+        },
+        probe_type: "CMSIS-DAP".to_owned(),
+        family: ProbeFamily::CmsisDap,
+        cmsis_dap_version: Some(version),
+        jlink_requires_winusb_for_probers: false,
+    }
+}
+
+fn jlink_probe(serial: &str) -> EnumeratedProbe {
+    EnumeratedProbe {
+        vendor_id: 0x1366,
+        product_id: 0x0101,
+        interface: Some(0),
+        serial: Some(serial.to_owned()),
+        vendor: "SEGGER".to_owned(),
+        product: "J-Link".to_owned(),
+        transport: ProbeTransport::Unknown,
+        probe_type: "J-Link".to_owned(),
+        family: ProbeFamily::JLink,
+        cmsis_dap_version: None,
+        jlink_requires_winusb_for_probers: true,
+    }
+}
+
+fn stlink_probe(serial: &str) -> EnumeratedProbe {
+    EnumeratedProbe {
+        vendor_id: 0x0483,
+        product_id: 0x374b,
+        interface: Some(0),
+        serial: Some(serial.to_owned()),
+        vendor: "STMicroelectronics".to_owned(),
+        product: "ST-LINK".to_owned(),
+        transport: ProbeTransport::Unknown,
+        probe_type: "ST-Link".to_owned(),
+        family: ProbeFamily::StLink,
+        cmsis_dap_version: None,
+        jlink_requires_winusb_for_probers: false,
+    }
+}
+
+/// Mock factory used to verify daemon-level Auto routing without hardware.
+struct MockRoutingFactory {
+    kind: BackendKind,
+    backend_name: &'static str,
+}
+
+impl BackendFactory for MockRoutingFactory {
+    fn backend_kind(&self) -> BackendKind {
+        self.kind
+    }
+
+    fn describe_probe(&self) -> ProbeDescriptor {
+        let fake = FakeBackendFactory::new().describe_probe();
+        ProbeDescriptor {
+            kind: self.kind,
+            backend_name: self.backend_name.to_owned(),
+            implementation: "MockRoutingBackend".to_owned(),
+            version: env!("CARGO_PKG_VERSION").to_owned(),
+            vendor: "test".to_owned(),
+            product: "mock routing backend".to_owned(),
+            serial: None,
+            transport: "mock".to_owned(),
+            description: "test-only routing factory".to_owned(),
+            capabilities: fake.capabilities,
+            target: fake.target,
+        }
+    }
+
+    fn open(
+        &self,
+        selector: &ProbeSelector,
+    ) -> Result<Box<dyn ep_probe::ProbeBackend>, ep_core::ErrorInfo> {
+        FakeBackendFactory::new().open(selector)
+    }
+}
+
+fn routing_daemon(probes: Vec<EnumeratedProbe>) -> Daemon {
+    let mut registry = BackendRegistry::new();
+    registry.register(Box::new(FakeBackendFactory::new()));
+    for (kind, name) in [
+        (BackendKind::ProbeRs, "probe-rs"),
+        (BackendKind::JLinkGdbServer, "jlink-gdb-server"),
+        (BackendKind::OpenOcd, "openocd"),
+    ] {
+        registry.register(Box::new(MockRoutingFactory {
+            kind,
+            backend_name: name,
+        }));
+    }
+    Daemon::with_registry(registry).with_enumerator(Arc::new(MockEnumerator {
+        probes,
+        warning: None,
+    }))
+}
+
 #[test]
 fn doctor_fake_succeeds_with_capabilities_target_and_evidence() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let report = daemon
         .doctor(BackendKind::Fake, &CallOptions::default())
         .unwrap();
@@ -82,32 +215,110 @@ fn doctor_fake_succeeds_with_capabilities_target_and_evidence() {
     assert!(value["evidence"].get("evidence_id").is_some());
     assert!(value["evidence"].get("timestamp").is_some());
     assert!(daemon.active_sessions().is_empty());
+
+    // M1 environment diagnostics are attached to every doctor report.
+    assert!(report.environment.fake_available);
+    assert!(report.environment.probe_rs.compiled);
+    assert_eq!(
+        report.environment.probe_rs.probe_rs_version,
+        ep_probe::PROBE_RS_VERSION
+    );
+    assert_eq!(report.environment.probe_rs.count, 0);
+    assert!(report.environment.probe_rs.warning.is_some());
+    assert!(!report.environment.driver_guidance.winusb_auto_switch);
+    assert!(!report
+        .environment
+        .driver_guidance
+        .jlink_official_driver_policy
+        .is_empty());
+    if !report.environment.jlink_gdb_server.found {
+        assert!(report
+            .environment
+            .jlink_gdb_server
+            .install_hint
+            .contains("JLinkGDBServerCL"));
+    }
+    if !report.environment.openocd.found {
+        assert!(report
+            .environment
+            .openocd
+            .install_hint
+            .contains("EMBEDPILOT_OPENOCD"));
+    }
+    assert!(report
+        .environment
+        .safety_policy_defaults
+        .l2
+        .contains("--confirm"));
+    assert!(report
+        .environment
+        .safety_policy_defaults
+        .l3
+        .contains("--confirm-flash"));
+    assert!(report
+        .environment
+        .safety_policy_defaults
+        .l4
+        .contains("禁用"));
+    assert!(value.get("environment").is_some());
 }
 
 #[test]
-fn doctor_rejects_unimplemented_backends_with_structured_error() {
-    let mut daemon = Daemon::new();
-    for kind in [
-        BackendKind::Auto,
-        BackendKind::ProbeRs,
-        BackendKind::OpenOcd,
-    ] {
-        let err = daemon
+fn doctor_auto_and_probe_rs_are_environment_only_without_hardware() {
+    let mut daemon = empty_daemon();
+    for kind in [BackendKind::Auto, BackendKind::ProbeRs] {
+        let report = daemon
             .doctor(kind, &CallOptions::default())
-            .expect_err("backend should be unimplemented");
-        assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
-        assert_eq!(err.category, ErrorCategory::Probe);
-        assert_eq!(err.exit_code(), ExitCode::ProbeOrTarget);
-        assert_eq!(err.exit_code().as_i32(), 2);
-        assert!(!err.retryable);
-        assert!(!err.requires_confirmation);
-        assert!(err.next_action.contains("--backend fake"));
+            .unwrap_or_else(|err| panic!("{kind:?} doctor should be env-only: {err}"));
+        assert_eq!(report.stop_id.get(), 0);
+        assert!(report.environment.fake_available);
+        assert!(report.environment.probe_rs.compiled);
+        assert_eq!(report.environment.probe_rs.count, 0);
+        for check_name in [
+            "fake_backend",
+            "probe_rs_backend",
+            "jlink_gdb_server",
+            "jlink_exe",
+            "openocd",
+            "driver_policy",
+            "safety_policy",
+        ] {
+            assert!(
+                report.checks.iter().any(|check| check.name == check_name),
+                "{kind:?} doctor missing check `{check_name}`"
+            );
+        }
+        // doctor never opens a session or holds a lease.
+        assert!(daemon.active_sessions().is_empty());
+        assert!(daemon.active_leases().is_empty());
+    }
+}
+
+#[test]
+fn doctor_explicit_jlink_and_openocd_report_tool_not_found_or_succeed() {
+    let mut daemon = empty_daemon();
+    for (kind, env_key) in [
+        (BackendKind::JLinkGdbServer, "EMBEDPILOT_JLINK_GDB_SERVER"),
+        (BackendKind::OpenOcd, "EMBEDPILOT_OPENOCD"),
+    ] {
+        match daemon.doctor(kind, &CallOptions::default()) {
+            Ok(report) => {
+                assert_eq!(report.backend.kind, kind);
+            }
+            Err(err) => {
+                assert_eq!(err.code, "TOOL_NOT_FOUND", "{kind:?}: {err}");
+                assert_eq!(err.category, ErrorCategory::Probe);
+                assert_eq!(err.exit_code().as_i32(), 2);
+                assert!(!err.retryable);
+                assert!(err.next_action.contains(env_key), "{err}");
+            }
+        }
     }
 }
 
 #[test]
 fn connect_creates_session_and_single_owner_lease() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-a");
     let report = daemon.connect(BackendKind::Fake, &opts).unwrap();
     assert_eq!(report.session_id, SessionId::new("sess-a"));
@@ -135,7 +346,7 @@ fn connect_creates_session_and_single_owner_lease() {
 
 #[test]
 fn halt_resume_step_reset_and_state_flow() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-ctl");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
 
@@ -186,7 +397,7 @@ fn halt_resume_step_reset_and_state_flow() {
 
 #[test]
 fn timeout_zero_and_simulated_latency_return_timeout_exit_3() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let zero = CallOptions::with_timeout_secs(0).session(Some(SessionId::new("sess-zero")));
     let err = daemon.connect(BackendKind::Fake, &zero).unwrap_err();
     assert_eq!(err.code, "TIMEOUT");
@@ -208,7 +419,10 @@ fn timeout_zero_and_simulated_latency_return_timeout_exit_3() {
         registry.register(Box::new(FakeBackendFactory::with_config(config)));
         registry
     };
-    let mut slow = Daemon::with_registry(registry);
+    let mut slow = Daemon::with_registry(registry).with_enumerator(Arc::new(MockEnumerator {
+        probes: vec![],
+        warning: None,
+    }));
     let connect = CallOptions::default()
         .session(Some(SessionId::new("sess-slow")))
         .timeout(Duration::from_millis(250));
@@ -222,7 +436,7 @@ fn timeout_zero_and_simulated_latency_return_timeout_exit_3() {
 
 #[test]
 fn dry_run_plan_classifies_without_touching_target() {
-    let daemon = Daemon::new();
+    let daemon = empty_daemon();
 
     let ram_plan = daemon.plan(
         BackendKind::Fake,
@@ -279,7 +493,7 @@ fn dry_run_plan_classifies_without_touching_target() {
 
 #[test]
 fn write_memory_is_gated_by_safety_and_flash_writes_are_l3() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-w");
 
     let err = daemon
@@ -320,7 +534,12 @@ fn write_memory_is_gated_by_safety_and_flash_writes_are_l3() {
 
 #[test]
 fn write_memory_allowed_policy_writes_and_verifies_readback() {
-    let mut daemon = Daemon::with_policy(SafetyPolicy::allow_runtime_writes());
+    let mut daemon = Daemon::with_policy(SafetyPolicy::allow_runtime_writes()).with_enumerator(
+        Arc::new(MockEnumerator {
+            probes: vec![],
+            warning: None,
+        }),
+    );
     let opts = opts_with_session("sess-rw");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
 
@@ -360,7 +579,11 @@ fn read_memory_large_results_are_offloaded_to_artifacts() {
         BackendRegistry::default(),
         ArtifactStore::new(dir.clone()),
         SafetyPolicy::allow_runtime_writes(),
-    );
+    )
+    .with_enumerator(Arc::new(MockEnumerator {
+        probes: vec![],
+        warning: None,
+    }));
     let opts = opts_with_session("sess-art");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
 
@@ -409,7 +632,7 @@ fn read_memory_large_results_are_offloaded_to_artifacts() {
 
 #[test]
 fn breakpoint_commands_route_through_facade() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-bp");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
 
@@ -440,7 +663,7 @@ fn breakpoint_commands_route_through_facade() {
 
 #[test]
 fn diagnose_reports_raw_fault_state_and_requires_halted_target() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-diag");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
 
@@ -463,7 +686,7 @@ fn diagnose_reports_raw_fault_state_and_requires_halted_target() {
 
 #[test]
 fn disconnect_releases_lease_and_session() {
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let opts = opts_with_session("sess-d");
     daemon.connect(BackendKind::Fake, &opts).unwrap();
     assert_eq!(daemon.active_sessions(), vec![SessionId::new("sess-d")]);
@@ -482,8 +705,9 @@ fn disconnect_releases_lease_and_session() {
 
 #[test]
 fn single_shot_fake_commands_materialize_ephemeral_session() {
-    // With --backend fake, an M0 CLI invocation without a prior connect still works.
-    let mut daemon = Daemon::new();
+    // With --backend fake, an invocation without a prior connect still works
+    // and materializes a session in the daemon.
+    let mut daemon = empty_daemon();
     let opts = CallOptions::default().session(Some(SessionId::new("sess-ephemeral")));
     let state = daemon.state(BackendKind::Fake, &opts).unwrap();
     assert_eq!(state.session_id, SessionId::new("sess-ephemeral"));
@@ -493,35 +717,292 @@ fn single_shot_fake_commands_materialize_ephemeral_session() {
         vec![SessionId::new("sess-ephemeral")]
     );
 
-    let mut daemon = Daemon::new();
+    let mut daemon = empty_daemon();
     let step = daemon
         .step(BackendKind::Fake, 1, &CallOptions::default())
         .unwrap();
     assert_eq!(step.stop_id.get(), 2);
     assert_eq!(step.pc, Some(0x0800_0402));
 
-    // Without fake, read-only commands fail with BACKEND_UNIMPLEMENTED (exit 2).
-    let mut daemon = Daemon::new();
+    // Without a fake session, real backends report NOT_CONNECTED (exit 2).
+    let mut daemon = empty_daemon();
     for kind in [
         BackendKind::Auto,
         BackendKind::ProbeRs,
+        BackendKind::JLinkGdbServer,
         BackendKind::OpenOcd,
     ] {
         let err = daemon
             .state(kind, &CallOptions::default())
-            .expect_err("real backends are not implemented in M0");
-        assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
+            .expect_err("real backends require a connected session");
+        assert_eq!(err.code, "NOT_CONNECTED");
         assert_eq!(err.exit_code().as_i32(), 2);
     }
 }
 
 #[test]
 fn unimplemented_feature_errors_keep_stable_contract() {
-    let daemon = Daemon::new();
+    let daemon = empty_daemon();
     let err = daemon.feature_unimplemented("rtt read", "M3");
     assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
     assert_eq!(err.category, ErrorCategory::Probe);
     assert_eq!(err.exit_code().as_i32(), 2);
     assert!(err.next_action.contains("M3"));
     assert!(!err.message.is_empty());
+}
+
+#[test]
+fn m1_confirm_flags_gate_l2_and_l3_flash_paths() {
+    let dir = std::env::temp_dir().join(format!(
+        "embedpilot-daemon-flash-{}-{}",
+        std::process::id(),
+        ep_core::time::now_unix_ms()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let firmware_path = dir.join("app.bin");
+    let firmware = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    std::fs::write(&firmware_path, &firmware).unwrap();
+    let firmware_display = firmware_path.display().to_string();
+
+    let mut daemon = empty_daemon();
+    let base = opts_with_session("sess-confirm");
+    let connected = daemon.connect(BackendKind::Fake, &base).unwrap();
+    assert_eq!(connected.stop_id.get(), 1);
+
+    // L2 RAM write: denied without --confirm, allowed with --confirm.
+    let err = daemon
+        .write_memory(BackendKind::Fake, 0x2000_0100, &[1, 2, 3, 4], &base)
+        .unwrap_err();
+    assert_eq!(err.code, "CONFIRMATION_REQUIRED");
+    assert_eq!(err.exit_code().as_i32(), 4);
+
+    let confirm_only = base.clone().confirm(true);
+    let written = daemon
+        .write_memory(BackendKind::Fake, 0x2000_0100, &[1, 2, 3, 4], &confirm_only)
+        .unwrap();
+    assert!(written.verified);
+    assert_eq!(written.bytes_written, 4);
+    let readback = daemon
+        .read_memory(BackendKind::Fake, 0x2000_0100, 4, &base)
+        .unwrap();
+    assert_eq!(readback.data_hex.as_deref(), Some("01020304"));
+
+    // L3 Flash write remains denied with only --confirm.
+    let err = daemon
+        .write_memory(BackendKind::Fake, 0x0800_0100, &[0xAA], &confirm_only)
+        .unwrap_err();
+    assert_eq!(err.code, "SAFETY_DENIED");
+    assert_eq!(err.exit_code().as_i32(), 4);
+
+    // --confirm-flash allows L3 write-memory, flash, erase and chip-erase.
+    let confirm_flash = base.clone().confirm_flash(true);
+    let flash_write = daemon
+        .write_memory(BackendKind::Fake, 0x0800_0100, &[0xAA], &confirm_flash)
+        .unwrap();
+    assert!(flash_write.verified);
+    assert_eq!(
+        daemon
+            .read_memory(BackendKind::Fake, 0x0800_0100, 1, &base)
+            .unwrap()
+            .data_hex
+            .as_deref(),
+        Some("aa")
+    );
+
+    // Missing firmware file is a usage error (exit 1) after safety gate passes.
+    let missing_path = dir.join("missing.bin").display().to_string();
+    let err = daemon
+        .flash_program(
+            BackendKind::Fake,
+            missing_path,
+            0x0800_2000,
+            0,
+            &confirm_flash,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "INVALID_ARGUMENT");
+    assert_eq!(err.exit_code().as_i32(), 1);
+
+    // Still denied without --confirm-flash.
+    let err = daemon
+        .flash_program(
+            BackendKind::Fake,
+            firmware_display.clone(),
+            0x0800_2000,
+            firmware.len() as u32,
+            &base,
+        )
+        .unwrap_err();
+    assert_eq!(err.code, "SAFETY_DENIED");
+    assert_eq!(err.exit_code().as_i32(), 4);
+
+    let report = daemon
+        .flash_program(
+            BackendKind::Fake,
+            firmware_display.clone(),
+            0x0800_2000,
+            firmware.len() as u32,
+            &confirm_flash,
+        )
+        .unwrap();
+    assert_eq!(report.bytes_written, firmware.len());
+    assert!(report.verified);
+    assert_eq!(report.address, 0x0800_2000);
+    assert_eq!(report.stop_id.get(), connected.stop_id.get() + 1);
+    assert_eq!(
+        daemon
+            .read_memory(BackendKind::Fake, 0x0800_2000, firmware.len(), &base)
+            .unwrap()
+            .data_hex
+            .as_deref(),
+        Some("deadbeef")
+    );
+
+    let erase = daemon
+        .flash_erase(BackendKind::Fake, 0x0800_2000, 4, &confirm_flash)
+        .unwrap();
+    assert!(erase.verified);
+    assert!(!erase.chip_erase);
+    assert_eq!(
+        daemon
+            .read_memory(BackendKind::Fake, 0x0800_2000, 4, &base)
+            .unwrap()
+            .data_hex
+            .as_deref(),
+        Some("ffffffff")
+    );
+    let erase_denied = daemon
+        .flash_erase(BackendKind::Fake, 0x0800_2000, 4, &base)
+        .unwrap_err();
+    assert_eq!(erase_denied.code, "SAFETY_DENIED");
+
+    let chip = daemon
+        .chip_erase(BackendKind::Fake, &confirm_flash)
+        .unwrap();
+    assert!(chip.verified);
+    assert!(chip.chip_erase);
+    assert_eq!(
+        daemon
+            .read_memory(BackendKind::Fake, 0x0800_0100, 1, &base)
+            .unwrap()
+            .data_hex
+            .as_deref(),
+        Some("ff")
+    );
+    let chip_denied = daemon.chip_erase(BackendKind::Fake, &base).unwrap_err();
+    assert_eq!(chip_denied.code, "SAFETY_DENIED");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lease_is_renewed_per_operation_and_probes_are_isolated_by_serial() {
+    let mut daemon = empty_daemon();
+    let opts = opts_with_session("sess-lease");
+    let connected = daemon.connect(BackendKind::Fake, &opts).unwrap();
+    let first_expiry = connected.lease.expires_at_ms;
+    assert_eq!(daemon.active_leases().len(), 1);
+
+    std::thread::sleep(Duration::from_millis(5));
+    daemon.state(BackendKind::Fake, &opts).unwrap();
+    let leases = daemon.active_leases();
+    assert_eq!(leases.len(), 1);
+    assert_eq!(leases[0].lease_id, connected.lease.lease_id);
+    assert!(leases[0].expires_at_ms >= first_expiry);
+
+    // Same probe, different session -> PROBE_BUSY (exit 2, retryable).
+    let busy = daemon
+        .connect(BackendKind::Fake, &opts_with_session("sess-lease-2"))
+        .unwrap_err();
+    assert_eq!(busy.code, "PROBE_BUSY");
+    assert_eq!(busy.category, ErrorCategory::Probe);
+    assert!(busy.retryable);
+    assert_eq!(busy.exit_code().as_i32(), 2);
+    assert!(!busy.next_action.is_empty());
+
+    // Different probe serial can run concurrently.
+    let other_opts = CallOptions::default()
+        .session(Some(SessionId::new("sess-lease-other")))
+        .probe(Some("FAKE-SN-OTHER".to_owned()));
+    let other = daemon.connect(BackendKind::Fake, &other_opts).unwrap();
+    assert_eq!(other.probe_serial.as_deref(), Some("FAKE-SN-OTHER"));
+    assert_eq!(daemon.active_leases().len(), 2);
+
+    // Explicit disconnect releases the lease so another session can take over.
+    daemon.disconnect(BackendKind::Fake, &opts).unwrap();
+    assert!(daemon
+        .active_sessions()
+        .iter()
+        .all(|id| id.as_str() != "sess-lease"));
+    let takeover = daemon
+        .connect(BackendKind::Fake, &opts_with_session("sess-lease-3"))
+        .unwrap();
+    assert_eq!(takeover.session_id, SessionId::new("sess-lease-3"));
+
+    daemon.shutdown();
+    assert!(daemon.active_sessions().is_empty());
+    assert!(daemon.active_leases().is_empty());
+}
+
+#[test]
+fn auto_routing_selects_backend_by_enumeration_and_selector() {
+    // CMSIS-DAP v2 -> probe-rs.
+    let mut cmsis_daemon = routing_daemon(vec![cmsisdap_probe("CMSIS-1", 2)]);
+    let report = cmsis_daemon
+        .connect(BackendKind::Auto, &opts_with_session("sess-auto-cmsis"))
+        .unwrap();
+    assert_eq!(report.backend.kind, BackendKind::ProbeRs);
+    assert!(report.lease.probe_key.starts_with("probe-rs:"));
+
+    // J-Link -> jlink-gdb-server.
+    let mut jlink_daemon = routing_daemon(vec![jlink_probe("JL-1")]);
+    let report = jlink_daemon
+        .connect(BackendKind::Auto, &opts_with_session("sess-auto-jlink"))
+        .unwrap();
+    assert_eq!(report.backend.kind, BackendKind::JLinkGdbServer);
+    assert!(report.lease.probe_key.starts_with("jlink-gdb-server:"));
+
+    // ST-Link -> openocd fallback.
+    let mut stlink_daemon = routing_daemon(vec![stlink_probe("ST-1")]);
+    let report = stlink_daemon
+        .connect(BackendKind::Auto, &opts_with_session("sess-auto-stlink"))
+        .unwrap();
+    assert_eq!(report.backend.kind, BackendKind::OpenOcd);
+    assert!(report.lease.probe_key.starts_with("openocd:"));
+
+    // Prefix selector routes even with empty enumeration.
+    let mut prefix_daemon = routing_daemon(vec![]);
+    let opts = CallOptions::default()
+        .session(Some(SessionId::new("sess-auto-prefix")))
+        .probe(Some("jlink:JL-9".to_owned()));
+    let report = prefix_daemon.connect(BackendKind::Auto, &opts).unwrap();
+    assert_eq!(report.backend.kind, BackendKind::JLinkGdbServer);
+
+    // Zero enumerated probes -> PROBE_NOT_FOUND (exit 2, retryable).
+    let mut empty_daemon = routing_daemon(vec![]);
+    let err = empty_daemon
+        .connect(BackendKind::Auto, &opts_with_session("sess-auto-empty"))
+        .unwrap_err();
+    assert_eq!(err.code, "PROBE_NOT_FOUND");
+    assert_eq!(err.category, ErrorCategory::Probe);
+    assert!(err.retryable);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(err.next_action.contains("--backend"));
+    assert!(empty_daemon.active_sessions().is_empty());
+}
+
+#[test]
+fn probe_rs_rejects_jlink_with_driver_mismatch_guidance() {
+    let mut daemon = routing_daemon(vec![jlink_probe("JL-1")]);
+    let opts = CallOptions::default()
+        .session(Some(SessionId::new("sess-mismatch")))
+        .probe(Some("jlink:JL-1".to_owned()));
+    let err = daemon.connect(BackendKind::ProbeRs, &opts).unwrap_err();
+    assert_eq!(err.code, "DRIVER_MISMATCH");
+    assert_eq!(err.category, ErrorCategory::Probe);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(!err.retryable);
+    assert!(err.next_action.contains("jlink-gdb-server"));
+    assert!(!err.next_action.contains("WinUSB") || err.next_action.contains("绝不自动切换"));
+    assert!(daemon.active_sessions().is_empty());
 }

@@ -14,8 +14,8 @@ use ep_core::{
 };
 
 use crate::backend::{
-    BackendFactory, BreakpointInfo, ConnectInfo, ProbeBackend, ProbeDescriptor, ProbeSelector,
-    SwoSource, TraceSource,
+    BackendFactory, BreakpointInfo, ConnectInfo, FirmwareFormat, FlashProgramRequest,
+    FlashProgramResult, ProbeBackend, ProbeDescriptor, ProbeSelector, SwoSource, TraceSource,
 };
 
 /// Default probe serial used by the virtual fake probe.
@@ -130,8 +130,8 @@ pub fn fake_capabilities() -> ProbeCapabilities {
         memory_access: true,
         core_registers: true,
         hardware_breakpoints: DEFAULT_BREAKPOINT_LIMIT as u32,
-        // M0 fake simulates a Flash memory region but has no CMSIS-Pack flash algorithm yet.
-        flash_program: false,
+        // M1 fake simulates Flash programming/erase on its in-memory Flash image.
+        flash_program: true,
         swd_frequency_hz: Some(4_000_000),
         vtref_mv: Some(3300),
         usb_speed: Some(UsbSpeed::High),
@@ -714,6 +714,79 @@ impl ProbeBackend for FakeBackend {
         } else {
             Vec::new()
         }
+    }
+
+    fn flash_program(
+        &mut self,
+        request: &FlashProgramRequest,
+    ) -> Result<FlashProgramResult, ErrorInfo> {
+        self.ensure_connected()?;
+        self.apply_latency();
+        if request.format != FirmwareFormat::Bin {
+            return Err(ErrorInfo::unsupported_capability(&format!(
+                "fake flash format {:?}",
+                request.format
+            )));
+        }
+        if request.data.is_empty() {
+            return Err(ErrorInfo::invalid_argument("烧录数据不能为空"));
+        }
+        if !self
+            .config
+            .target
+            .contains_flash(request.address, request.data.len())
+        {
+            return Err(ErrorInfo::memory_out_of_range(
+                request.address,
+                request.data.len(),
+                "FakeBackend Flash 映射范围",
+            ));
+        }
+        let offset = u64::from(request.address) - u64::from(self.config.target.flash_base);
+        let offset = offset as usize;
+        self.flash[offset..offset + request.data.len()].copy_from_slice(&request.data);
+        let verified = self.flash[offset..offset + request.data.len()] == request.data[..];
+        self.stop_id = self.stop_id.next();
+        self.run_state = TargetRunState::Halted;
+        self.last_stop_reason = Some(StopReason::Reset);
+        Ok(FlashProgramResult {
+            bytes_written: request.data.len(),
+            verified,
+            target_address: request.address,
+            warnings: vec!["FakeBackend 模拟烧录，未访问真实硬件".to_owned()],
+        })
+    }
+
+    fn flash_erase(&mut self, address: u32, length: u32) -> Result<(), ErrorInfo> {
+        self.ensure_connected()?;
+        self.apply_latency();
+        let len = length as usize;
+        if len == 0 {
+            return Err(ErrorInfo::invalid_argument("擦除长度必须大于 0"));
+        }
+        if !self.config.target.contains_flash(address, len) {
+            return Err(ErrorInfo::memory_out_of_range(
+                address,
+                len,
+                "FakeBackend Flash 映射范围",
+            ));
+        }
+        let offset = (u64::from(address) - u64::from(self.config.target.flash_base)) as usize;
+        self.flash[offset..offset + len].fill(0xFF);
+        self.stop_id = self.stop_id.next();
+        self.run_state = TargetRunState::Halted;
+        self.last_stop_reason = Some(StopReason::Reset);
+        Ok(())
+    }
+
+    fn chip_erase(&mut self) -> Result<(), ErrorInfo> {
+        self.ensure_connected()?;
+        self.apply_latency();
+        self.flash.fill(0xFF);
+        self.stop_id = self.stop_id.next();
+        self.run_state = TargetRunState::Halted;
+        self.last_stop_reason = Some(StopReason::Reset);
+        Ok(())
     }
 }
 

@@ -1,47 +1,66 @@
-//! M0 in-process daemon facade.
+//! Resident daemon core service.
 //!
-//! All CLI commands and every backend call go through [`Daemon`]. In M0 the
-//! facade lives in-process (no socket/HTTP daemon); M1 swaps its internals for
-//! local IPC while keeping the same request/report contracts. The facade owns:
-//! - sessions keyed by [`SessionId`]
-//! - current `stop_id` (delegated to the session backend)
-//! - single-owner probe leases ([`crate::lease::LeaseTable`])
-//! - the safety gate applied before any mutating backend call
-//! - evidence construction (inline vs artifact reference)
+//! In M1 the daemon owns long-lived state across CLI invocations:
+//! - sessions keyed by [`SessionId`] (including their connected backends and `stop_id`)
+//! - single-owner per-probe leases with TTL renewal and explicit release
+//! - the safety gate applied before every mutating or persistent operation
+//! - evidence construction (inline <= 8 KiB vs artifact reference)
+//! - host environment inspection for `doctor`
+//!
+//! The IPC server in [`crate::ipc`] drives this struct behind a mutex so
+//! concurrent clients cannot race probe leases or sessions.
 
 use std::collections::HashMap;
+use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ep_core::{
     codes, BackendInfo, BackendKind, ErrorCategory, ErrorInfo, Evidence, EvidenceData, SessionId,
     StopId, StopInfo, StopReason, TargetInfo, TargetRunState,
 };
-use ep_probe::{BackendRegistry, ProbeBackend, ProbeSelector};
+use ep_probe::routing::split_selector;
+use ep_probe::{
+    resolve_effective_backend, BackendRegistry, FirmwareFormat, FlashProgramRequest, ProbeBackend,
+    ProbeEnumerator, ProbeSelector, RealProbeEnumerator,
+};
 use ep_safety::{Action, SafetyClassifier, SafetyDecision, SafetyPolicy};
 use serde_json::json;
 
 use crate::artifact::ArtifactStore;
-use crate::lease::LeaseTable;
+use crate::environment::{collect_environment, safety_policy_summary};
+use crate::lease::{LeaseTable, ProbeLease};
 use crate::reports::{
     BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport, DiagnoseReport,
-    DisconnectReport, DoctorCheck, DoctorReport, PlanReport, ReadMemoryReport, SetBreakpointReport,
-    StateReport, TargetControlReport, WriteMemoryReport,
+    DisconnectReport, DoctorCheck, DoctorReport, EnvironmentReport, EraseReport, FlashReport,
+    PlanReport, ReadMemoryReport, SafetyPolicySummary, SetBreakpointReport, StateReport,
+    TargetControlReport, WriteMemoryReport,
 };
 
 /// Reads up to this many bytes are returned inline as hex in `--json`.
 /// Larger reads are written to an artifact file and returned as a reference.
 pub const INLINE_READ_MAX_BYTES: usize = 256;
 
-const FAKE_WARNING: &str = "M0 FakeBackend 模拟数据，非真实硬件读数";
+const FAKE_WARNING: &str = "FakeBackend 模拟数据，非真实硬件读数";
 
-/// Per-call options passed from the CLI (or future RPC layer) to the daemon.
+/// Per-call options passed from the CLI / IPC layer to the daemon.
 #[derive(Debug, Clone)]
 pub struct CallOptions {
     /// Command timeout budget.
     pub timeout: Duration,
     /// Explicit session id (`--session` / `EMBEDPILOT_SESSION`).
     pub session: Option<SessionId>,
+    /// Probe serial or selector (`--probe <serial|prefix:serial>`).
+    pub probe: Option<String>,
+    /// Optional target part override (`--target GD32F303VE`).
+    pub target: Option<String>,
+    /// Attach-only mode (`--attach-only`): no reset / no flash erase on connect.
+    pub attach_only: bool,
+    /// Explicit M1 confirmation for L2 runtime writes (`--confirm`).
+    pub confirm: bool,
+    /// Explicit M1 high-risk confirmation for L3 flash erase/program (`--confirm-flash`).
+    pub confirm_flash: bool,
 }
 
 impl Default for CallOptions {
@@ -49,6 +68,11 @@ impl Default for CallOptions {
         Self {
             timeout: Duration::from_secs(30),
             session: None,
+            probe: None,
+            target: None,
+            attach_only: false,
+            confirm: false,
+            confirm_flash: false,
         }
     }
 }
@@ -57,7 +81,7 @@ impl CallOptions {
     pub fn with_timeout_secs(timeout_secs: u64) -> Self {
         Self {
             timeout: Duration::from_secs(timeout_secs),
-            session: None,
+            ..Self::default()
         }
     }
 
@@ -72,6 +96,36 @@ impl CallOptions {
         self.session = session;
         self
     }
+
+    #[must_use]
+    pub fn probe(mut self, probe: Option<String>) -> Self {
+        self.probe = probe;
+        self
+    }
+
+    #[must_use]
+    pub fn target(mut self, target: Option<String>) -> Self {
+        self.target = target;
+        self
+    }
+
+    #[must_use]
+    pub fn attach_only(mut self, attach_only: bool) -> Self {
+        self.attach_only = attach_only;
+        self
+    }
+
+    #[must_use]
+    pub fn confirm(mut self, confirm: bool) -> Self {
+        self.confirm = confirm;
+        self
+    }
+
+    #[must_use]
+    pub fn confirm_flash(mut self, confirm_flash: bool) -> Self {
+        self.confirm_flash = confirm_flash;
+        self
+    }
 }
 
 struct SessionRecord {
@@ -84,6 +138,8 @@ struct SessionRecord {
     backend_info: BackendInfo,
     lease_id: String,
     last_stop_reason: Option<StopReason>,
+    attach_only: bool,
+    extra_warnings: Vec<String>,
 }
 
 impl SessionRecord {
@@ -106,13 +162,14 @@ struct EvidenceMeta {
     warnings: Vec<String>,
 }
 
-/// Core service facade for EmbedPilot.
+/// Core service for EmbedPilot (owned by the resident daemon process).
 pub struct Daemon {
     registry: BackendRegistry,
     sessions: HashMap<SessionId, SessionRecord>,
     leases: LeaseTable,
     artifacts: ArtifactStore,
     classifier: SafetyClassifier,
+    enumerator: Arc<dyn ProbeEnumerator>,
 }
 
 impl Default for Daemon {
@@ -122,8 +179,9 @@ impl Default for Daemon {
 }
 
 impl Daemon {
-    /// Default M0 daemon: default registry (FakeBackend only), default artifact
-    /// directory, default safety policy.
+    /// Default daemon: default registry (fake + probe-rs + jlink-gdb-server +
+    /// openocd), default artifact directory, default safety policy, real probe
+    /// enumerator.
     pub fn new() -> Self {
         Self::with_components(
             BackendRegistry::default(),
@@ -167,11 +225,31 @@ impl Daemon {
             leases: LeaseTable::default(),
             artifacts: artifact_store,
             classifier: SafetyClassifier::new(policy),
+            enumerator: Arc::new(RealProbeEnumerator),
         }
+    }
+
+    /// Replace the probe enumerator (used by tests to avoid touching real USB).
+    #[must_use]
+    pub fn with_enumerator(mut self, enumerator: Arc<dyn ProbeEnumerator>) -> Self {
+        self.enumerator = enumerator;
+        self
     }
 
     pub fn classifier(&self) -> &SafetyClassifier {
         &self.classifier
+    }
+
+    pub fn safety_policy(&self) -> &SafetyPolicy {
+        self.classifier.policy()
+    }
+
+    pub fn safety_policy_summary(&self) -> SafetyPolicySummary {
+        safety_policy_summary(self.classifier.policy())
+    }
+
+    pub fn registry(&self) -> &BackendRegistry {
+        &self.registry
     }
 
     pub fn active_sessions(&self) -> Vec<SessionId> {
@@ -180,24 +258,56 @@ impl Daemon {
         ids
     }
 
+    pub fn active_leases(&self) -> Vec<ProbeLease> {
+        self.leases.list_active()
+    }
+
+    /// Disconnect all sessions and drop leases (daemon shutdown cleanup).
+    pub fn shutdown(&mut self) {
+        for (_, mut record) in self.sessions.drain() {
+            let _ = record.backend.disconnect();
+        }
+        self.leases.clear();
+    }
+
+    /// Collect the host environment diagnostics snapshot.
+    pub fn environment_report(&self) -> EnvironmentReport {
+        collect_environment(
+            self.registry.get(BackendKind::Fake).is_some(),
+            &self.enumerator,
+            self.classifier.policy(),
+        )
+    }
+
     /// ## `doctor`
     ///
-    /// Read-only self check. For `--backend fake` this performs a real backend
-    /// open/connect/capability query against the in-memory simulator and returns
-    /// structured JSON with backend info, capabilities, target map and Evidence.
+    /// Read-only self check. `--backend fake` performs the M0 fake open/connect
+    /// capability probe (all checks Pass) and also reports host environment
+    /// diagnostics (`environment`). `auto`, `probe-rs` report tool/probe status
+    /// without requiring hardware; missing J-Link/OpenOCD tool for explicit
+    /// backend selection returns structured `TOOL_NOT_FOUND` (exit 2).
     pub fn doctor(
         &mut self,
         backend: BackendKind,
         opts: &CallOptions,
     ) -> Result<DoctorReport, ErrorInfo> {
         timeout_guard(opts, "doctor")?;
-        let start = Instant::now();
+        let environment = self.environment_report();
 
+        if backend != BackendKind::Fake {
+            return self.doctor_environment_backend(backend, opts, environment);
+        }
+
+        let start = Instant::now();
         let descriptor = self
             .registry
             .describe(backend)
             .ok_or_else(|| ErrorInfo::backend_unimplemented(backend.as_str()))?;
-        let mut backend_impl = self.registry.open(backend, &ProbeSelector::default())?;
+        let selector = ProbeSelector {
+            serial: opts.probe.clone(),
+            target_part: opts.target.clone(),
+        };
+        let mut backend_impl = self.registry.open(backend, &selector)?;
         let capabilities = backend_impl.capabilities();
         let target = backend_impl
             .target_info()
@@ -206,7 +316,10 @@ impl Daemon {
             .probe_serial()
             .map(str::to_owned)
             .or_else(|| descriptor.serial.clone());
-        let probe_key = probe_key_for(backend, probe_serial.as_deref());
+        let probe_key = probe_key_for(
+            backend,
+            normalized_identity(probe_serial.as_deref()).as_deref(),
+        );
 
         let mut checks = Vec::new();
         checks.push(DoctorCheck {
@@ -301,9 +414,7 @@ impl Daemon {
 
         let backend_name = backend_impl.backend_name().to_owned();
         let mut warnings = backend_impl.backend_warnings();
-        if backend == BackendKind::Fake {
-            warnings.insert(0, FAKE_WARNING.to_owned());
-        }
+        warnings.insert(0, FAKE_WARNING.to_owned());
         let session_id = opts.session.clone().unwrap_or_else(SessionId::generate);
         let meta = EvidenceMeta {
             session_id: session_id.clone(),
@@ -346,6 +457,227 @@ impl Daemon {
             capabilities,
             target,
             checks,
+            environment,
+            evidence,
+        })
+    }
+
+    fn doctor_environment_backend(
+        &self,
+        backend: BackendKind,
+        opts: &CallOptions,
+        environment: EnvironmentReport,
+    ) -> Result<DoctorReport, ErrorInfo> {
+        timeout_guard(opts, "doctor")?;
+        let target = TargetInfo::gd32f303ve();
+        let mut checks = Vec::new();
+        checks.push(DoctorCheck {
+            name: "fake_backend".to_owned(),
+            status: if environment.fake_available {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if environment.fake_available {
+                "FakeBackend 可用（--backend fake，无硬件模拟 GD32F303VE）".to_owned()
+            } else {
+                "FakeBackend 未注册".to_owned()
+            },
+        });
+
+        checks.push(DoctorCheck {
+            name: "probe_rs_backend".to_owned(),
+            status: if environment.probe_rs.error.is_some() {
+                CheckStatus::Warn
+            } else {
+                CheckStatus::Pass
+            },
+            detail: match (&environment.probe_rs.error, &environment.probe_rs.warning) {
+                (Some(err), _) => format!(
+                    "probe-rs {} 已编译，但探针枚举报错：{err}",
+                    environment.probe_rs.probe_rs_version
+                ),
+                (None, Some(warning)) => format!(
+                    "probe-rs {} 已编译，探针枚举 {} 个（{warning}）",
+                    environment.probe_rs.probe_rs_version, environment.probe_rs.count
+                ),
+                (None, None) => format!(
+                    "probe-rs {} 已编译（features: builtin-targets, cmsisdap_v1, builtin-formats），枚举到 {} 个探针",
+                    environment.probe_rs.probe_rs_version, environment.probe_rs.count
+                ),
+            },
+        });
+
+        let jlink_check = |lookup: &crate::reports::ToolInfo, role: &str| DoctorCheck {
+            name: role.to_owned(),
+            status: if lookup.found {
+                CheckStatus::Pass
+            } else {
+                CheckStatus::Warn
+            },
+            detail: if lookup.found {
+                format!(
+                    "{} 已找到：{}（来源：{}）",
+                    lookup.name,
+                    lookup.path.as_deref().unwrap_or("-"),
+                    lookup.source.as_deref().unwrap_or("-")
+                )
+            } else {
+                format!("{} 未找到：{}", lookup.name, lookup.install_hint)
+            },
+        };
+        checks.push(jlink_check(
+            &environment.jlink_gdb_server,
+            "jlink_gdb_server",
+        ));
+        checks.push(jlink_check(&environment.jlink_exe, "jlink_exe"));
+        checks.push(jlink_check(&environment.openocd, "openocd"));
+        checks.push(DoctorCheck {
+            name: "driver_policy".to_owned(),
+            status: CheckStatus::Pass,
+            detail: environment.driver_guidance.explanation.clone(),
+        });
+        checks.push(DoctorCheck {
+            name: "safety_policy".to_owned(),
+            status: CheckStatus::Pass,
+            detail: format!(
+                "defaults: L2={} | L3={} | L4={} | M1 flags: {}",
+                environment.safety_policy_defaults.l2,
+                environment.safety_policy_defaults.l3,
+                environment.safety_policy_defaults.l4,
+                environment.safety_policy_defaults.m1_flags
+            ),
+        });
+
+        let (backend_info, capabilities) = match backend {
+            BackendKind::Auto => (
+                BackendInfo {
+                    kind: BackendKind::Auto,
+                    name: "auto".to_owned(),
+                    implementation: "EmbedPilotAutoRouter".to_owned(),
+                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    serial: None,
+                    transport: "selector-routing".to_owned(),
+                    description: "按 selector/枚举结果路由：CMSIS-DAP -> probe-rs，J-Link -> jlink-gdb-server，ST-Link/兜底 -> openocd；绝不会自动切换 USB 驱动".to_owned(),
+                },
+                ep_core::ProbeCapabilities::default(),
+            ),
+            BackendKind::ProbeRs => {
+                let descriptor = self
+                    .registry
+                    .describe(backend)
+                    .ok_or_else(|| ErrorInfo::backend_unimplemented(backend.as_str()))?;
+                (
+                    BackendInfo {
+                        kind: descriptor.kind,
+                        name: descriptor.backend_name,
+                        implementation: descriptor.implementation,
+                        version: descriptor.version,
+                        serial: None,
+                        transport: descriptor.transport,
+                        description: descriptor.description,
+                    },
+                    descriptor.capabilities,
+                )
+            }
+            BackendKind::JLinkGdbServer => {
+                if !environment.jlink_gdb_server.found {
+                    return Err(ErrorInfo::tool_not_found(
+                        &environment.jlink_gdb_server.name,
+                        environment.jlink_gdb_server.install_hint.clone(),
+                    ));
+                }
+                checks.push(DoctorCheck {
+                    name: "connect".to_owned(),
+                    status: CheckStatus::Pass,
+                    detail: "JLinkGDBServerCL.exe 路径自检通过（doctor 不启动真实 GDB Server，不占用租约）".to_owned(),
+                });
+                let descriptor = self
+                    .registry
+                    .describe(backend)
+                    .ok_or_else(|| ErrorInfo::backend_unimplemented(backend.as_str()))?;
+                (
+                    BackendInfo {
+                        kind: descriptor.kind,
+                        name: descriptor.backend_name,
+                        implementation: descriptor.implementation,
+                        version: descriptor.version,
+                        serial: opts.probe.clone(),
+                        transport: descriptor.transport,
+                        description: descriptor.description,
+                    },
+                    descriptor.capabilities,
+                )
+            }
+            BackendKind::OpenOcd => {
+                if !environment.openocd.found {
+                    return Err(ErrorInfo::tool_not_found(
+                        &environment.openocd.name,
+                        environment.openocd.install_hint.clone(),
+                    ));
+                }
+                checks.push(DoctorCheck {
+                    name: "connect".to_owned(),
+                    status: CheckStatus::Pass,
+                    detail: "openocd 路径自检通过（doctor 不启动真实 OpenOCD 子进程，不占用租约）".to_owned(),
+                });
+                let descriptor = self
+                    .registry
+                    .describe(backend)
+                    .ok_or_else(|| ErrorInfo::backend_unimplemented(backend.as_str()))?;
+                (
+                    BackendInfo {
+                        kind: descriptor.kind,
+                        name: descriptor.backend_name,
+                        implementation: descriptor.implementation,
+                        version: descriptor.version,
+                        serial: opts.probe.clone(),
+                        transport: descriptor.transport,
+                        description: descriptor.description,
+                    },
+                    descriptor.capabilities,
+                )
+            }
+            BackendKind::Fake => unreachable!("fake handled above"),
+        };
+
+        let session_id = opts.session.clone().unwrap_or_else(SessionId::generate);
+        let mut warnings = Vec::new();
+        if let Some(warning) = &environment.probe_rs.warning {
+            warnings.push(warning.clone());
+        }
+        if let Some(err) = &environment.probe_rs.error {
+            warnings.push(format!("探针枚举错误：{err}"));
+        }
+        let meta = EvidenceMeta {
+            session_id: session_id.clone(),
+            stop_id: StopId::ZERO,
+            probe_serial: None,
+            target_part: target.part.clone(),
+            backend_kind: backend,
+            backend_name: backend_info.name.clone(),
+            warnings,
+        };
+        let evidence = build_evidence(
+            &meta,
+            EvidenceData::Inline(json!({
+                "backend_kind": backend.as_str(),
+                "probes_enumerated": environment.probe_rs.count,
+                "jlink_gdb_server_found": environment.jlink_gdb_server.found,
+                "openocd_found": environment.openocd.found,
+                "winusb_auto_switch": environment.driver_guidance.winusb_auto_switch,
+            })),
+            Vec::new(),
+        )?;
+
+        Ok(DoctorReport {
+            session_id,
+            stop_id: StopId::ZERO,
+            backend: backend_info,
+            capabilities,
+            target,
+            checks,
+            environment,
             evidence,
         })
     }
@@ -353,7 +685,7 @@ impl Daemon {
     /// ## `connect`
     ///
     /// Open a backend session, acquire the single-owner probe lease and halt the
-    /// target at its reset vector (`stop_id = 1` for a fresh fake session).
+    /// target at its reset vector (or preserve current PC in attach-only mode).
     pub fn connect(
         &mut self,
         backend: BackendKind,
@@ -371,6 +703,9 @@ impl Daemon {
             let lease = self.leases.acquire(&probe_key, &session_id)?;
             if let Some(record) = self.sessions.get_mut(&session_id) {
                 record.lease_id = lease.lease_id.clone();
+                if opts.attach_only {
+                    record.attach_only = true;
+                }
             }
             let meta = self.evidence_meta(&session_id)?;
             let record = self.session(&session_id)?;
@@ -391,18 +726,45 @@ impl Daemon {
                 target: record.target.clone(),
                 probe_serial: record.probe_serial.clone(),
                 lease,
+                attach_only: record.attach_only,
                 evidence,
             };
             check_elapsed(start, opts, "connect")?;
             return Ok(report);
         }
 
+        let selector_raw = opts.probe.as_deref().unwrap_or("");
+        let (effective_backend, enum_warning) = if backend == BackendKind::Auto {
+            let enumeration = self.enumerator.enumerate().map_err(|err| {
+                ErrorInfo::probe_not_found(
+                    format!("自动路由配置探针枚举失败：{err}"),
+                    "检查 USB/驱动后运行 `embedpilot doctor --json`，或显式指定 `--backend`",
+                )
+            })?;
+            let effective =
+                resolve_effective_backend(BackendKind::Auto, selector_raw, &enumeration.probes)?;
+            (effective, enumeration.warning)
+        } else {
+            let effective = resolve_effective_backend(backend, selector_raw, &[])?;
+            (effective, None)
+        };
+
         let descriptor = self
             .registry
-            .describe(backend)
-            .ok_or_else(|| ErrorInfo::backend_unimplemented(backend.as_str()))?;
-        let mut backend_impl = self.registry.open(backend, &ProbeSelector::default())?;
-        let probe_key = probe_key_for(backend, descriptor.serial.as_deref());
+            .describe(effective_backend)
+            .ok_or_else(|| ErrorInfo::backend_unimplemented(effective_backend.as_str()))?;
+        let selector = ProbeSelector {
+            serial: opts.probe.clone(),
+            target_part: opts.target.clone(),
+        };
+        let mut backend_impl = self.registry.open(effective_backend, &selector)?;
+        let identity = backend_impl
+            .probe_serial()
+            .map(str::to_owned)
+            .or_else(|| normalized_identity(opts.probe.as_deref()))
+            .or_else(|| descriptor.serial.clone())
+            .unwrap_or_else(|| "default".to_owned());
+        let probe_key = probe_key_for(effective_backend, Some(&identity));
         let lease = match self.leases.acquire(&probe_key, &session_id) {
             Ok(lease) => lease,
             Err(err) => {
@@ -410,6 +772,9 @@ impl Daemon {
                 return Err(err);
             }
         };
+        backend_impl.set_attach_only(opts.attach_only);
+        backend_impl.set_timeout(opts.timeout);
+
         let connect_info = match backend_impl.connect() {
             Ok(info) => info,
             Err(err) => {
@@ -429,20 +794,26 @@ impl Daemon {
         let probe_serial = backend_impl
             .probe_serial()
             .map(str::to_owned)
+            .or_else(|| opts.probe.clone())
             .or_else(|| descriptor.serial.clone());
         let backend_name = backend_impl.backend_name().to_owned();
-        let mut warnings = backend_impl.backend_warnings();
-        if backend == BackendKind::Fake {
-            warnings.insert(0, FAKE_WARNING.to_owned());
+        let mut extra_warnings = Vec::new();
+        if let Some(warning) = enum_warning {
+            extra_warnings.push(warning);
         }
+        let mut meta_warnings = backend_impl.backend_warnings();
+        if effective_backend == BackendKind::Fake {
+            meta_warnings.insert(0, FAKE_WARNING.to_owned());
+        }
+        meta_warnings.extend(extra_warnings.iter().cloned());
         let meta = EvidenceMeta {
             session_id: session_id.clone(),
             stop_id: stop.stop_id,
             probe_serial: probe_serial.clone(),
             target_part: target.part.clone(),
-            backend_kind: backend,
+            backend_kind: effective_backend,
             backend_name: backend_name.clone(),
-            warnings,
+            warnings: meta_warnings,
         };
         let evidence = match build_evidence(
             &meta,
@@ -451,6 +822,7 @@ impl Daemon {
                 "pc": stop.pc,
                 "stop_reason": stop.reason,
                 "lease_id": lease.lease_id,
+                "attach_only": opts.attach_only,
             })),
             Vec::new(),
         ) {
@@ -473,7 +845,7 @@ impl Daemon {
         };
         let record = SessionRecord {
             session_id: session_id.clone(),
-            backend_kind: backend,
+            backend_kind: effective_backend,
             probe_key,
             probe_serial: probe_serial.clone(),
             backend: backend_impl,
@@ -481,6 +853,8 @@ impl Daemon {
             backend_info: backend_info.clone(),
             lease_id: lease.lease_id.clone(),
             last_stop_reason: Some(stop.reason),
+            attach_only: opts.attach_only,
+            extra_warnings,
         };
         self.sessions.insert(session_id.clone(), record);
 
@@ -492,6 +866,7 @@ impl Daemon {
             target,
             probe_serial,
             lease,
+            attach_only: opts.attach_only,
             evidence,
         })
     }
@@ -782,9 +1157,6 @@ impl Daemon {
     }
 
     /// ## `diagnose`
-    ///
-    /// M0 returns raw fault registers + stacked exception frame as evidence.
-    /// Bit-field decoding, PC-to-source mapping and ranked hypotheses land in M2.
     pub fn diagnose(
         &mut self,
         backend: BackendKind,
@@ -868,9 +1240,6 @@ impl Daemon {
     }
 
     /// ## `read-mem`
-    ///
-    /// Small reads (<= [`INLINE_READ_MAX_BYTES`]) return hex inline; larger reads
-    /// are stored as artifact files and returned as `{ summary, file, artifact_id }`.
     pub fn read_memory(
         &mut self,
         backend: BackendKind,
@@ -927,9 +1296,8 @@ impl Daemon {
 
     /// ## `write-mem`
     ///
-    /// L2 (RAM) requires confirmation and L3 (Flash) is denied by default; the
-    /// safety gate runs before any backend call. With an explicit allow policy
-    /// (tests/M4 configuration) the write is performed and verified by readback.
+    /// L2 (RAM) requires `--confirm` in M1; L3 (Flash) requires `--confirm-flash`
+    /// (default denied). L4 escapes are always denied.
     pub fn write_memory(
         &mut self,
         backend: BackendKind,
@@ -941,7 +1309,7 @@ impl Daemon {
             address,
             length: u32::try_from(data.len()).unwrap_or(u32::MAX),
         };
-        self.enforce_write_policy(backend, opts.session.as_ref(), &action)?;
+        self.enforce_write_policy(backend, opts, &action)?;
 
         timeout_guard(opts, "write-mem")?;
         let start = Instant::now();
@@ -985,7 +1353,9 @@ impl Daemon {
     /// ## `flash`
     ///
     /// L3 persistent destructive operation. Default policy denies it (exit 4);
-    /// `--dry-run` uses [`Daemon::plan`] instead. The flash algorithm is M1 work.
+    /// in M1 an explicit `--confirm-flash` high-risk flag allows the execution
+    /// path (M4 replaces it with limit-file + parameter-bound token).
+    #[allow(clippy::too_many_arguments)]
     pub fn flash_program(
         &mut self,
         backend: BackendKind,
@@ -993,40 +1363,180 @@ impl Daemon {
         address: u32,
         length: u32,
         opts: &CallOptions,
-    ) -> Result<(), ErrorInfo> {
+    ) -> Result<FlashReport, ErrorInfo> {
         let action = Action::FlashProgram {
-            file,
+            file: file.clone(),
             address,
             length,
         };
-        self.enforce_write_policy(backend, opts.session.as_ref(), &action)?;
+        self.enforce_write_policy(backend, opts, &action)?;
         timeout_guard(opts, "flash")?;
-        Err(ErrorInfo::feature_unimplemented("flash program", "M1"))
+        let start = Instant::now();
+        let session_id = self.resolve_session(backend, opts)?;
+        self.ensure_lease(&session_id)?;
+        let stop_before = self.session(&session_id)?.stop_id();
+
+        let data = fs::read(&file).map_err(|err| {
+            ErrorInfo::invalid_argument(format!("无法读取固件文件 `{file}`：{err}"))
+        })?;
+        if data.is_empty() {
+            return Err(ErrorInfo::invalid_argument(format!(
+                "固件文件 `{file}` 为空，拒绝烧录"
+            )));
+        }
+        let format = FirmwareFormat::detect(&file, &data);
+        let request = FlashProgramRequest {
+            file_path: file.clone(),
+            format,
+            address,
+            length: u32::try_from(data.len()).unwrap_or(u32::MAX),
+            data,
+        };
+        let result = {
+            let record = self.session_mut(&session_id)?;
+            if !record.backend.capabilities().flash_program {
+                return Err(ErrorInfo::unsupported_capability("flash_program"));
+            }
+            record.backend.flash_program(&request)?
+        };
+        let stop_after = self.session(&session_id)?.stop_id();
+        if let Some(record) = self.sessions.get_mut(&session_id) {
+            if stop_after != stop_before {
+                record.last_stop_reason = Some(StopReason::Reset);
+            }
+        }
+        let meta = self.evidence_meta(&session_id)?;
+        check_elapsed(start, opts, "flash")?;
+        let evidence = build_evidence(
+            &meta,
+            EvidenceData::Inline(json!({
+                "action": "flash",
+                "file": file,
+                "address": address,
+                "bytes_written": result.bytes_written,
+                "verified": result.verified,
+                "stop_id": stop_after,
+            })),
+            result.warnings.clone(),
+        )?;
+        Ok(FlashReport {
+            session_id,
+            stop_id: stop_after,
+            file,
+            address,
+            bytes_written: result.bytes_written,
+            verified: result.verified,
+            warnings: result.warnings,
+            evidence,
+        })
     }
 
-    /// ## `erase`
+    /// ## `erase` (range)
     pub fn flash_erase(
         &mut self,
         backend: BackendKind,
         address: u32,
         length: u32,
         opts: &CallOptions,
-    ) -> Result<(), ErrorInfo> {
+    ) -> Result<EraseReport, ErrorInfo> {
         let action = Action::FlashErase { address, length };
-        self.enforce_write_policy(backend, opts.session.as_ref(), &action)?;
+        self.enforce_write_policy(backend, opts, &action)?;
         timeout_guard(opts, "erase")?;
-        Err(ErrorInfo::feature_unimplemented("flash erase", "M1"))
+        let start = Instant::now();
+        if length == 0 {
+            return Err(ErrorInfo::invalid_argument("erase 长度必须大于 0"));
+        }
+        let session_id = self.resolve_session(backend, opts)?;
+        self.ensure_lease(&session_id)?;
+        let stop_before = self.session(&session_id)?.stop_id();
+        {
+            let record = self.session_mut(&session_id)?;
+            if !record.target.contains_flash(address, length as usize) {
+                return Err(ErrorInfo::memory_out_of_range(
+                    address,
+                    length as usize,
+                    "超出目标 Flash 映射范围",
+                ));
+            }
+            if !record.backend.capabilities().flash_program {
+                return Err(ErrorInfo::unsupported_capability("flash_erase"));
+            }
+            record.backend.flash_erase(address, length)?;
+        }
+        let stop_after = self.session(&session_id)?.stop_id();
+        if let Some(record) = self.sessions.get_mut(&session_id) {
+            if stop_after != stop_before {
+                record.last_stop_reason = Some(StopReason::Reset);
+            }
+        }
+        let meta = self.evidence_meta(&session_id)?;
+        check_elapsed(start, opts, "erase")?;
+        let evidence = build_evidence(
+            &meta,
+            EvidenceData::Inline(json!({
+                "action": "erase",
+                "address": address,
+                "length": length,
+                "stop_id": stop_after,
+            })),
+            Vec::new(),
+        )?;
+        Ok(EraseReport {
+            session_id,
+            stop_id: stop_after,
+            chip_erase: false,
+            address: Some(address),
+            length: Some(length),
+            verified: true,
+            evidence,
+        })
     }
 
+    /// ## `erase --all` (chip erase)
     pub fn chip_erase(
         &mut self,
         backend: BackendKind,
         opts: &CallOptions,
-    ) -> Result<(), ErrorInfo> {
+    ) -> Result<EraseReport, ErrorInfo> {
         let action = Action::ChipErase;
-        self.enforce_write_policy(backend, opts.session.as_ref(), &action)?;
+        self.enforce_write_policy(backend, opts, &action)?;
         timeout_guard(opts, "erase")?;
-        Err(ErrorInfo::feature_unimplemented("chip erase", "M1"))
+        let start = Instant::now();
+        let session_id = self.resolve_session(backend, opts)?;
+        self.ensure_lease(&session_id)?;
+        let stop_before = self.session(&session_id)?.stop_id();
+        {
+            let record = self.session_mut(&session_id)?;
+            if !record.backend.capabilities().flash_program {
+                return Err(ErrorInfo::unsupported_capability("chip_erase"));
+            }
+            record.backend.chip_erase()?;
+        }
+        let stop_after = self.session(&session_id)?.stop_id();
+        if let Some(record) = self.sessions.get_mut(&session_id) {
+            if stop_after != stop_before {
+                record.last_stop_reason = Some(StopReason::Reset);
+            }
+        }
+        let meta = self.evidence_meta(&session_id)?;
+        check_elapsed(start, opts, "erase")?;
+        let evidence = build_evidence(
+            &meta,
+            EvidenceData::Inline(json!({
+                "action": "chip_erase",
+                "stop_id": stop_after,
+            })),
+            Vec::new(),
+        )?;
+        Ok(EraseReport {
+            session_id,
+            stop_id: stop_after,
+            chip_erase: true,
+            address: None,
+            length: None,
+            verified: true,
+            evidence,
+        })
     }
 
     /// ## `break set`
@@ -1036,11 +1546,8 @@ impl Daemon {
         address: u32,
         opts: &CallOptions,
     ) -> Result<SetBreakpointReport, ErrorInfo> {
-        self.enforce_write_policy(
-            backend,
-            opts.session.as_ref(),
-            &Action::SetBreakpoint { address },
-        )?;
+        let action = Action::SetBreakpoint { address };
+        self.enforce_write_policy(backend, opts, &action)?;
         timeout_guard(opts, "break set")?;
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
@@ -1088,11 +1595,8 @@ impl Daemon {
         address: u32,
         opts: &CallOptions,
     ) -> Result<ClearBreakpointReport, ErrorInfo> {
-        self.enforce_write_policy(
-            backend,
-            opts.session.as_ref(),
-            &Action::ClearBreakpoint { address },
-        )?;
+        let action = Action::ClearBreakpoint { address };
+        self.enforce_write_policy(backend, opts, &action)?;
         timeout_guard(opts, "break clear")?;
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
@@ -1164,9 +1668,6 @@ impl Daemon {
     }
 
     /// ## `--dry-run` plan
-    ///
-    /// Classify a mutating action through the same safety gate without opening a
-    /// session, touching the backend or modifying fake state.
     pub fn plan(
         &self,
         backend: BackendKind,
@@ -1183,8 +1684,7 @@ impl Daemon {
             safety,
             target,
             session_id: session.cloned(),
-            note: "dry-run：未访问或修改目标；安全判定与真实执行使用同一 daemon 安全拦截器（L0/L1 允许，L2 需确认，L3/L4 默认拒绝）"
-                .to_owned(),
+            note: "dry-run：未访问或修改目标；M1 策略：L2 需显式 --confirm，L3 默认拒绝（仅高风险 --confirm-flash 放行测试/HIL 路径），L4 始终拒绝；M4 升级为限位文件与参数绑定确认令牌".to_owned(),
         }
     }
 
@@ -1196,18 +1696,54 @@ impl Daemon {
     fn enforce_write_policy(
         &self,
         backend: BackendKind,
-        session: Option<&SessionId>,
+        opts: &CallOptions,
         action: &Action,
     ) -> Result<(), ErrorInfo> {
-        let target = self.target_for_plan(backend, session);
+        let target = self.target_for_plan(backend, opts.session.as_ref());
         let assessment = self.classifier.classify(action, target.as_ref());
-        match assessment.decision {
-            SafetyDecision::Allow => Ok(()),
-            SafetyDecision::RequireConfirmation => Err(ErrorInfo::confirmation_required(
-                action.name(),
-                assessment.level,
-            )),
-            SafetyDecision::Deny => Err(ErrorInfo::safety_denied(action.name(), assessment.level)),
+        match assessment.level {
+            ep_safety::SafetyLevel::L0 | ep_safety::SafetyLevel::L1 => {
+                if assessment.decision == SafetyDecision::Allow {
+                    Ok(())
+                } else {
+                    Err(ErrorInfo::safety_denied(action.name(), assessment.level))
+                }
+            }
+            ep_safety::SafetyLevel::L2 => match assessment.decision {
+                SafetyDecision::Allow => Ok(()),
+                SafetyDecision::RequireConfirmation => {
+                    if opts.confirm {
+                        Ok(())
+                    } else {
+                        Err(ErrorInfo::confirmation_required(
+                            action.name(),
+                            assessment.level,
+                        ))
+                    }
+                }
+                SafetyDecision::Deny => {
+                    Err(ErrorInfo::safety_denied(action.name(), assessment.level))
+                }
+            },
+            ep_safety::SafetyLevel::L3 => match assessment.decision {
+                SafetyDecision::Allow => Ok(()),
+                SafetyDecision::Deny | SafetyDecision::RequireConfirmation => {
+                    if opts.confirm_flash {
+                        Ok(())
+                    } else if assessment.decision == SafetyDecision::RequireConfirmation {
+                        Err(ErrorInfo::confirmation_required(
+                            action.name(),
+                            assessment.level,
+                        ))
+                    } else {
+                        Err(ErrorInfo::safety_denied(action.name(), assessment.level))
+                    }
+                }
+            },
+            // L4 host escape hatches stay disabled in M1.
+            ep_safety::SafetyLevel::L4 => {
+                Err(ErrorInfo::safety_denied(action.name(), assessment.level))
+            }
         }
     }
 
@@ -1234,17 +1770,17 @@ impl Daemon {
                 return Ok(requested.clone());
             }
             if backend == BackendKind::Fake && self.registry.get(BackendKind::Fake).is_some() {
-                return self.materialize_fake_session(Some(requested.clone()));
+                return self.materialize_fake_session(Some(requested.clone()), opts);
             }
-            return Err(self.backend_unavailable_error(backend));
+            return Err(ErrorInfo::session_not_found(requested));
         }
 
         match self.sessions.len() {
             0 => {
                 if backend == BackendKind::Fake && self.registry.get(BackendKind::Fake).is_some() {
-                    self.materialize_fake_session(None)
+                    self.materialize_fake_session(None, opts)
                 } else {
-                    Err(self.backend_unavailable_error(backend))
+                    Err(ErrorInfo::not_connected())
                 }
             }
             1 => Ok(self
@@ -1257,22 +1793,29 @@ impl Daemon {
         }
     }
 
-    /// M0 single-shot helper: materialize an ephemeral fake session when the CLI
-    /// process has no in-memory session for `--session` yet. M1 replaces this
-    /// with session lookup over the persistent daemon.
+    /// Single-shot helper: materialize a fake session when a CLI invocation
+    /// targets `--backend fake` without a prior `connect`.
     fn materialize_fake_session(
         &mut self,
         requested: Option<SessionId>,
+        opts: &CallOptions,
     ) -> Result<SessionId, ErrorInfo> {
         let descriptor = self
             .registry
             .describe(BackendKind::Fake)
             .ok_or_else(|| ErrorInfo::backend_unimplemented("fake"))?;
+        let selector = ProbeSelector {
+            serial: opts.probe.clone(),
+            target_part: opts.target.clone(),
+        };
+        let mut backend = self.registry.open(BackendKind::Fake, &selector)?;
+        let probe_serial = backend
+            .probe_serial()
+            .map(str::to_owned)
+            .or_else(|| opts.probe.clone())
+            .or_else(|| descriptor.serial.clone());
+        let probe_key = probe_key_for(BackendKind::Fake, probe_serial.as_deref());
         let session_id = requested.unwrap_or_else(SessionId::generate);
-        let probe_key = probe_key_for(BackendKind::Fake, descriptor.serial.as_deref());
-        let mut backend = self
-            .registry
-            .open(BackendKind::Fake, &ProbeSelector::default())?;
         let lease = self.leases.acquire(&probe_key, &session_id)?;
         let connect_info = match backend.connect() {
             Ok(info) => info,
@@ -1281,10 +1824,6 @@ impl Daemon {
                 return Err(err);
             }
         };
-        let probe_serial = backend
-            .probe_serial()
-            .map(str::to_owned)
-            .or_else(|| descriptor.serial.clone());
         let target = connect_info.target;
         let backend_info = BackendInfo {
             kind: descriptor.kind,
@@ -1305,22 +1844,11 @@ impl Daemon {
             backend_info,
             lease_id: lease.lease_id,
             last_stop_reason: Some(connect_info.stop.reason),
+            attach_only: opts.attach_only,
+            extra_warnings: Vec::new(),
         };
         self.sessions.insert(session_id.clone(), record);
         Ok(session_id)
-    }
-
-    fn backend_unavailable_error(&self, backend: BackendKind) -> ErrorInfo {
-        if backend == BackendKind::Auto || self.registry.get(backend).is_none() {
-            ErrorInfo::backend_unimplemented(backend.as_str())
-        } else {
-            ErrorInfo::new(
-                codes::SESSION_NOT_FOUND,
-                ErrorCategory::Usage,
-                format!("会话不存在，且后端 `{backend}` 未启用自动建链"),
-            )
-            .next_action("先执行 `embedpilot connect` 建立会话")
-        }
     }
 
     fn session(&self, id: &SessionId) -> Result<&SessionRecord, ErrorInfo> {
@@ -1335,22 +1863,9 @@ impl Daemon {
             .ok_or_else(|| ErrorInfo::session_not_found(id))
     }
 
-    fn ensure_lease(&self, session_id: &SessionId) -> Result<(), ErrorInfo> {
-        let record = self.session(session_id)?;
-        if self
-            .leases
-            .is_held_by(&record.probe_key, &record.session_id)
-        {
-            Ok(())
-        } else {
-            Err(ErrorInfo::new(
-                codes::LEASE_REQUIRED,
-                ErrorCategory::Probe,
-                format!("会话 {session_id} 未持有探针租约或租约已过期"),
-            )
-            .retryable(true)
-            .next_action("重新执行 `embedpilot connect` 获取或续期探针租约"))
-        }
+    fn ensure_lease(&mut self, session_id: &SessionId) -> Result<(), ErrorInfo> {
+        let probe_key = self.session(session_id)?.probe_key.clone();
+        self.leases.renew(&probe_key, session_id).map(|_| ())
     }
 
     fn evidence_meta(&self, session_id: &SessionId) -> Result<EvidenceMeta, ErrorInfo> {
@@ -1358,6 +1873,11 @@ impl Daemon {
         let mut warnings = record.backend.backend_warnings();
         if record.backend_kind == BackendKind::Fake {
             warnings.insert(0, FAKE_WARNING.to_owned());
+        }
+        for warning in &record.extra_warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
         }
         Ok(EvidenceMeta {
             session_id: record.session_id.clone(),
@@ -1373,6 +1893,15 @@ impl Daemon {
 
 fn probe_key_for(kind: BackendKind, serial: Option<&str>) -> String {
     format!("{}:{}", kind.as_str(), serial.unwrap_or("default"))
+}
+
+fn normalized_identity(raw: Option<&str>) -> Option<String> {
+    raw.and_then(|value| {
+        let (_, serial) = split_selector(value);
+        serial
+            .map(|sn| sn.trim().to_owned())
+            .filter(|sn| !sn.is_empty())
+    })
 }
 
 fn timeout_guard(opts: &CallOptions, label: &str) -> Result<(), ErrorInfo> {

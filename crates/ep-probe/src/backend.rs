@@ -36,6 +36,48 @@ pub struct BreakpointInfo {
     pub index: usize,
 }
 
+/// Firmware container format for flash programming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FirmwareFormat {
+    Bin,
+    Elf,
+    Hex,
+}
+
+impl FirmwareFormat {
+    /// Detect format from file extension and/or leading magic bytes.
+    pub fn detect(file_path: &str, data: &[u8]) -> Self {
+        let lower = file_path.to_ascii_lowercase();
+        if lower.ends_with(".elf") || data.starts_with(&[0x7f, b'E', b'L', b'F']) {
+            Self::Elf
+        } else if lower.ends_with(".hex") || lower.ends_with(".ihex") {
+            Self::Hex
+        } else {
+            Self::Bin
+        }
+    }
+}
+
+/// Request passed to [`ProbeBackend::flash_program`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlashProgramRequest {
+    pub file_path: String,
+    pub format: FirmwareFormat,
+    pub address: u32,
+    pub length: u32,
+    pub data: Vec<u8>,
+}
+
+/// Result of a flash programming attempt.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FlashProgramResult {
+    pub bytes_written: usize,
+    pub verified: bool,
+    pub target_address: u32,
+    pub warnings: Vec<String>,
+}
+
 /// Descriptor of an available probe/backend produced before opening a session.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProbeDescriptor {
@@ -131,6 +173,32 @@ pub trait ProbeBackend: Send {
     /// Backend-level warnings to attach to evidence (e.g. simulated dropped data).
     fn backend_warnings(&self) -> Vec<String> {
         Vec::new()
+    }
+
+    /// Configure attach-only semantics before [`ProbeBackend::connect`].
+    ///
+    /// Attach-only backends must not erase flash or reset the target on connect.
+    fn set_attach_only(&mut self, _attach_only: bool) {}
+
+    /// Apply the caller's timeout budget to backend transport operations.
+    fn set_timeout(&mut self, _timeout: std::time::Duration) {}
+
+    /// Program a firmware image into target flash (L3; policy enforced by daemon).
+    fn flash_program(
+        &mut self,
+        _request: &FlashProgramRequest,
+    ) -> Result<FlashProgramResult, ErrorInfo> {
+        Err(ErrorInfo::unsupported_capability("flash_program"))
+    }
+
+    /// Erase a target flash range (L3; policy enforced by daemon).
+    fn flash_erase(&mut self, _address: u32, _length: u32) -> Result<(), ErrorInfo> {
+        Err(ErrorInfo::unsupported_capability("flash_erase"))
+    }
+
+    /// Erase the whole target flash (L3; policy enforced by daemon).
+    fn chip_erase(&mut self) -> Result<(), ErrorInfo> {
+        Err(ErrorInfo::unsupported_capability("chip_erase"))
     }
 }
 

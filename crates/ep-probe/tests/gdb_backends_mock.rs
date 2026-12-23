@@ -1,0 +1,444 @@
+mod support;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+use ep_core::{codes, ErrorCategory, TargetRunState};
+use ep_probe::{
+    BackendFactory, FirmwareFormat, FlashProgramRequest, GdbServerLauncher, JLinkConfig,
+    JLinkGdbServerFactory, OpenOcdConfig, OpenOcdFactory, ProbeSelector,
+};
+use support::{temp_test_dir, MockFlashExecutor, MockFlashMode, MockLauncher, MockServerConfig};
+
+const TARGET: &str = "GD32F303VE";
+const RESET_PC: u32 = 0x0800_0400;
+
+fn jlink_config(
+    dir: &std::path::Path,
+    launcher: Arc<MockLauncher>,
+    executor: Arc<MockFlashExecutor>,
+) -> JLinkConfig {
+    JLinkConfig {
+        log_dir: dir.join("logs"),
+        ready_timeout: Duration::from_secs(3),
+        rsp_timeout: Duration::from_secs(3),
+        launcher: Some(launcher as Arc<dyn GdbServerLauncher>),
+        flash_executor: Some(executor),
+        ..JLinkConfig::default()
+    }
+}
+
+fn flash_request(path: &std::path::Path) -> FlashProgramRequest {
+    FlashProgramRequest {
+        file_path: path.display().to_string(),
+        format: FirmwareFormat::Bin,
+        address: 0x0800_0000,
+        length: 4,
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    }
+}
+
+#[test]
+fn jlink_backend_connect_control_memory_breakpoints_and_attach_only() {
+    let dir = temp_test_dir("jlink-basic");
+    let launcher = MockLauncher::new(MockServerConfig {
+        reject_z1: true,
+        ..MockServerConfig::default()
+    });
+    let executor = MockFlashExecutor::new(MockFlashMode::Success);
+    let config = jlink_config(&dir, launcher.clone(), executor);
+    let factory = JLinkGdbServerFactory::with_config(config.clone());
+    let mut backend = factory
+        .open(&ProbeSelector {
+            serial: Some("jlink:JL-TEST".to_owned()),
+            target_part: None,
+        })
+        .unwrap();
+    assert_eq!(backend.backend_name(), "JLinkGdbServerBackend");
+    assert_eq!(backend.probe_serial(), Some("JL-TEST"));
+    assert!(backend.capabilities().flash_program);
+    assert!(!backend.capabilities().trace.swo_itm);
+
+    let connected = backend.connect().unwrap();
+    assert_eq!(connected.target.part, TARGET);
+    assert_eq!(connected.stop.stop_id.get(), 1);
+    assert_eq!(connected.stop.pc, RESET_PC);
+    assert_eq!(connected.stop.reason, ep_core::StopReason::Connect);
+
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 1);
+    let joined = recs[0].args.join(" ");
+    assert!(joined.contains("-device GD32F303VE"), "{joined}");
+    assert!(joined.contains("-if SWD"), "{joined}");
+    assert!(joined.contains("-speed 4000"), "{joined}");
+    assert!(
+        joined.contains(&format!("-port {}", recs[0].port)),
+        "{joined}"
+    );
+    assert!(joined.contains("-nogui"), "{joined}");
+    assert!(joined.contains("-silent"), "{joined}");
+    assert!(joined.contains("-localhostonly"), "{joined}");
+    assert!(joined.contains("-SelectEmuBySN JL-TEST"), "{joined}");
+    assert!(!joined.contains("-noreset"), "{joined}");
+    assert!(!joined.contains("0.0.0.0"), "{joined}");
+    assert_eq!(recs[0].log_stem, "jlink-gdbserver");
+    assert!(recs[0].port > 0);
+    assert!(recs[0].ready_timeout <= Duration::from_secs(3));
+
+    // Step: PC +2, stop generation increments.
+    let step = backend.step().unwrap();
+    assert_eq!(step.stop_id.get(), 2);
+    assert_eq!(step.pc, RESET_PC + 2);
+    assert_eq!(step.reason, ep_core::StopReason::Step);
+
+    // Memory write/read through RSP M/m packets.
+    backend
+        .write_memory(0x2000_0000, &[0xCA, 0xFE, 0xBA, 0xBE])
+        .unwrap();
+    assert_eq!(
+        backend.read_memory(0x2000_0000, 4).unwrap(),
+        vec![0xCA, 0xFE, 0xBA, 0xBE]
+    );
+
+    // Hardware breakpoint rejected by mock -> Z0 software fallback round-trip.
+    let bp = backend.set_breakpoint(0x0800_0411).unwrap();
+    assert_eq!(bp.address, 0x0800_0410);
+    assert_eq!(backend.list_breakpoints().unwrap(), vec![0x0800_0410]);
+    backend.clear_breakpoint(0x0800_0411).unwrap();
+    assert!(backend.list_breakpoints().unwrap().is_empty());
+    let err = backend.clear_breakpoint(0x0800_0410).unwrap_err();
+    assert_eq!(err.code, "BREAKPOINT_NOT_FOUND");
+
+    // Fault registers read from mock SCS memory (zeros by default).
+    let fault = backend.read_fault_registers().unwrap();
+    assert_eq!(fault.cfsr, 0);
+    assert!(backend.read_exception_frame().unwrap().is_none());
+
+    // Reset -> new stop generation at reset vector.
+    let reset = backend.reset().unwrap();
+    assert_eq!(reset.stop_id.get(), 3);
+    assert_eq!(reset.pc, RESET_PC);
+    assert_eq!(reset.reason, ep_core::StopReason::Reset);
+
+    // Resume -> running (no stop bump), then interrupt/halt -> stop bump.
+    backend.resume().unwrap();
+    assert_eq!(backend.run_state(), TargetRunState::Running);
+    let halted = backend.halt().unwrap();
+    assert_eq!(halted.stop_id.get(), 4);
+    assert_eq!(halted.reason, ep_core::StopReason::HaltRequested);
+    assert_eq!(halted.pc, RESET_PC);
+    assert_eq!(backend.run_state(), TargetRunState::Halted);
+
+    // Disconnect stops the supervised GDB server.
+    backend.disconnect().unwrap();
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+    assert!(!recs[0].server_alive.load(Ordering::SeqCst));
+    let err = backend.halt().unwrap_err();
+    assert_eq!(err.code, "NOT_CONNECTED");
+    drop(backend);
+
+    // Attach-only: -noreset is passed and the current PC is preserved (no reset).
+    let attach_launcher = MockLauncher::new(MockServerConfig {
+        initial_pc: 0x0800_1234,
+        reset_pc: RESET_PC,
+        ..MockServerConfig::default()
+    });
+    let attach_config = jlink_config(
+        &dir,
+        attach_launcher.clone(),
+        MockFlashExecutor::new(MockFlashMode::Success),
+    );
+    let mut attach_backend = JLinkGdbServerFactory::with_config(attach_config)
+        .open(&ProbeSelector::default())
+        .unwrap();
+    attach_backend.set_attach_only(true);
+    let info = attach_backend.connect().unwrap();
+    assert_eq!(info.stop.pc, 0x0800_1234);
+    let recs = attach_launcher.records();
+    assert_eq!(recs.len(), 1);
+    assert!(recs[0].args.iter().any(|arg| arg == "-noreset"));
+    attach_backend.disconnect().unwrap();
+    assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jlink_flash_coordinates_server_pause_official_script_and_restart() {
+    let dir = temp_test_dir("jlink-flash");
+    let firmware_path = dir.join("app.bin");
+    fs::write(&firmware_path, [0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+
+    let launcher = MockLauncher::new(MockServerConfig::default());
+    let executor = MockFlashExecutor::new(MockFlashMode::Success);
+    let config = jlink_config(&dir, launcher.clone(), executor.clone());
+    let mut backend = JLinkGdbServerFactory::with_config(config)
+        .open(&ProbeSelector {
+            serial: Some("jlink:JL-1".to_owned()),
+            target_part: None,
+        })
+        .unwrap();
+    let connected = backend.connect().unwrap();
+    assert_eq!(connected.stop.stop_id.get(), 1);
+    assert_eq!(launcher.launch_count(), 1);
+
+    let request = flash_request(&firmware_path);
+    let result = backend.flash_program(&request).unwrap();
+    assert_eq!(result.bytes_written, 4);
+    assert!(result.verified);
+    assert_eq!(result.target_address, 0x0800_0000);
+    assert!(
+        result.warnings.iter().any(|w| w.contains("J-Link")),
+        "warnings={:?}",
+        result.warnings
+    );
+
+    // Flash script ran through the official JLink.exe executor.
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].label, "flash");
+    assert_eq!(calls[0].jlink_exe, PathBuf::from("JLink.exe"));
+    let script = &calls[0].script;
+    let escaped_path = request.file_path.replace('\\', "/");
+    assert!(script.contains("device GD32F303VE"), "{script}");
+    assert!(script.contains("si SWD"), "{script}");
+    assert!(script.contains("speed 4000"), "{script}");
+    assert!(script.contains("SelectEmuBySN JL-1"), "{script}");
+    assert!(
+        script.contains(&format!("loadfile \"{escaped_path}\" 0x08000000")),
+        "{script}"
+    );
+    assert!(
+        script.contains(&format!("verify \"{escaped_path}\" 0x08000000")),
+        "{script}"
+    );
+    assert!(script.lines().any(|line| line == "r"), "{script}");
+    assert!(script.lines().any(|line| line == "g"), "{script}");
+    assert!(script.ends_with("exit\n"), "{script}");
+
+    // Old server was stopped before JLink.exe; a fresh server was launched and
+    // the session is reattached with a new stop generation.
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 2);
+    assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+    assert!(!recs[0].server_alive.load(Ordering::SeqCst));
+    assert!(recs[1].server_alive.load(Ordering::SeqCst));
+    assert_eq!(backend.current_stop_id().get(), 2);
+    assert_eq!(backend.run_state(), TargetRunState::Halted);
+    assert_eq!(backend.read_core_registers().unwrap().pc, RESET_PC);
+
+    // Range erase script + coordinated restart.
+    backend.flash_erase(0x0800_0400, 0x1000).unwrap();
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].label, "erase");
+    assert!(
+        calls[1]
+            .script
+            .lines()
+            .any(|line| line == "erase 0x08000400 0x080013FF"),
+        "{}",
+        calls[1].script
+    );
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 3);
+    assert!(recs[1].server_stopped.load(Ordering::SeqCst));
+    assert!(recs[2].server_alive.load(Ordering::SeqCst));
+    assert_eq!(backend.current_stop_id().get(), 3);
+
+    // Chip erase script.
+    backend.chip_erase().unwrap();
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].label, "chip_erase");
+    assert!(
+        calls[2].script.lines().any(|line| line == "erase"),
+        "{}",
+        calls[2].script
+    );
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 4);
+    assert!(recs[2].server_stopped.load(Ordering::SeqCst));
+    assert!(recs[3].server_alive.load(Ordering::SeqCst));
+    assert_eq!(backend.current_stop_id().get(), 4);
+
+    backend.disconnect().unwrap();
+    let recs = launcher.records();
+    assert!(recs[3].server_stopped.load(Ordering::SeqCst));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jlink_flash_failure_never_claims_success_and_restores_session() {
+    for mode in [
+        MockFlashMode::NonZeroExit,
+        MockFlashMode::UnconfirmedOutput,
+        MockFlashMode::ExecutorError,
+    ] {
+        let dir = temp_test_dir("jlink-flash-fail");
+        let firmware_path = dir.join("app.bin");
+        fs::write(&firmware_path, [1, 2, 3, 4]).unwrap();
+        let launcher = MockLauncher::new(MockServerConfig::default());
+        let executor = MockFlashExecutor::new(mode);
+        let config = jlink_config(&dir, launcher.clone(), executor.clone());
+        let mut backend = JLinkGdbServerFactory::with_config(config)
+            .open(&ProbeSelector::default())
+            .unwrap();
+        assert_eq!(backend.connect().unwrap().stop.stop_id.get(), 1);
+
+        let err = backend
+            .flash_program(&flash_request(&firmware_path))
+            .unwrap_err();
+        assert_eq!(err.exit_code().as_i32(), 2);
+        if mode == MockFlashMode::ExecutorError {
+            assert_eq!(err.category, ErrorCategory::Probe);
+            assert_eq!(err.code, codes::GDB_RSP_ERROR, "mode={mode:?} err={err}");
+        } else {
+            assert_eq!(err.category, ErrorCategory::Target);
+            assert_eq!(
+                err.code,
+                codes::FLASH_VERIFY_FAILED,
+                "mode={mode:?} err={err}"
+            );
+        }
+        assert!(!err.message.is_empty());
+
+        // Session was restored even on failure (server restarted + reattached).
+        let recs = launcher.records();
+        assert_eq!(recs.len(), 2, "mode={mode:?}");
+        assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+        assert!(recs[1].server_alive.load(Ordering::SeqCst));
+        assert_eq!(backend.current_stop_id().get(), 2, "mode={mode:?}");
+        assert_eq!(backend.run_state(), TargetRunState::Halted);
+        assert_eq!(backend.read_core_registers().unwrap().pc, RESET_PC);
+
+        // Erase paths apply the same strict validation + restore.
+        let err = backend.chip_erase().unwrap_err();
+        if mode == MockFlashMode::ExecutorError {
+            assert_eq!(err.code, codes::GDB_RSP_ERROR);
+        } else {
+            assert_eq!(err.code, codes::FLASH_VERIFY_FAILED);
+        }
+        let recs = launcher.records();
+        assert_eq!(recs.len(), 3, "mode={mode:?}");
+        assert!(recs[2].server_alive.load(Ordering::SeqCst));
+        assert_eq!(backend.current_stop_id().get(), 3, "mode={mode:?}");
+
+        backend.disconnect().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn jlink_backend_reports_abnormal_gdb_server_exit() {
+    let dir = temp_test_dir("jlink-dead");
+    let launcher = MockLauncher::new(MockServerConfig::default());
+    let config = jlink_config(
+        &dir,
+        launcher.clone(),
+        MockFlashExecutor::new(MockFlashMode::Success),
+    );
+    let mut backend = JLinkGdbServerFactory::with_config(config)
+        .open(&ProbeSelector::default())
+        .unwrap();
+    backend.connect().unwrap();
+    let recs = launcher.records();
+    // Simulate the supervised GDB Server dying unexpectedly.
+    recs[0].server_alive.store(false, Ordering::SeqCst);
+    let err = backend.halt().unwrap_err();
+    assert_eq!(err.code, codes::GDB_SERVER_EXITED);
+    assert_eq!(err.category, ErrorCategory::Probe);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(err.retryable);
+    drop(backend);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn openocd_backend_writes_temp_cfg_binds_loopback_and_reuses_rsp_foundation() {
+    let dir = temp_test_dir("openocd");
+    let launcher = MockLauncher::new(MockServerConfig::default());
+    let config = OpenOcdConfig {
+        log_dir: dir.join("logs"),
+        interface: "cmsis-dap".to_owned(),
+        adapter_serial: Some("E66338921234".to_owned()),
+        swd_khz: 4000,
+        ready_timeout: Duration::from_secs(3),
+        rsp_timeout: Duration::from_secs(3),
+        launcher: Some(launcher.clone() as Arc<dyn GdbServerLauncher>),
+        ..OpenOcdConfig::default()
+    };
+    let mut backend = OpenOcdFactory::with_config(config)
+        .open(&ProbeSelector {
+            serial: Some("cmsisdap:E66338921234".to_owned()),
+            target_part: None,
+        })
+        .unwrap();
+    assert_eq!(backend.backend_name(), "OpenOcdBackend");
+    assert_eq!(backend.probe_serial(), Some("E66338921234"));
+    assert!(!backend.capabilities().flash_program);
+
+    let connected = backend.connect().unwrap();
+    assert_eq!(connected.stop.stop_id.get(), 1);
+    assert_eq!(connected.stop.pc, RESET_PC);
+
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].program, PathBuf::from("openocd"));
+    assert_eq!(recs[0].args.len(), 2);
+    assert_eq!(recs[0].args[0], "-f");
+    let cfg_path = PathBuf::from(&recs[0].args[1]);
+    assert!(cfg_path.is_file(), "temp cfg should exist while connected");
+    let cfg = fs::read_to_string(&cfg_path).unwrap();
+    for line in [
+        "adapter driver cmsis-dap",
+        "transport select swd",
+        "adapter speed 4000",
+        "adapter serial \"E66338921234\"",
+        "bindto 127.0.0.1",
+        &format!("gdb_port {}", recs[0].port),
+        "telnet_port disabled",
+        "tcl_port disabled",
+    ] {
+        assert!(cfg.contains(line), "cfg missing `{line}`:\n{cfg}");
+    }
+    assert!(!cfg.contains("0.0.0.0"));
+    assert!(cfg.contains("swd newdap"));
+    assert!(cfg.contains("target create"));
+
+    // Same GDB RSP session foundation drives execution/memory/breakpoints.
+    let step = backend.step().unwrap();
+    assert_eq!(step.stop_id.get(), 2);
+    assert_eq!(step.pc, RESET_PC + 2);
+    backend.write_memory(0x2000_0010, &[1, 2, 3, 4]).unwrap();
+    assert_eq!(
+        backend.read_memory(0x2000_0010, 4).unwrap(),
+        vec![1, 2, 3, 4]
+    );
+    let bp = backend.set_breakpoint(0x0800_0410).unwrap();
+    assert_eq!(bp.address, 0x0800_0410);
+    assert_eq!(backend.list_breakpoints().unwrap(), vec![0x0800_0410]);
+    let reset = backend.reset().unwrap();
+    assert_eq!(reset.stop_id.get(), 3);
+    assert_eq!(reset.pc, RESET_PC);
+
+    // Flash requires an explicit flash bank; generic cfg must not fake success.
+    let request = flash_request(&dir.join("app.bin"));
+    let err = backend.flash_program(&request).unwrap_err();
+    assert_eq!(err.code, codes::UNSUPPORTED_CAPABILITY);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    let err = backend.flash_erase(0x0800_0000, 0x1000).unwrap_err();
+    assert_eq!(err.code, codes::UNSUPPORTED_CAPABILITY);
+
+    backend.disconnect().unwrap();
+    assert!(!cfg_path.exists(), "temp cfg must be removed on disconnect");
+    assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+    drop(backend);
+    let _ = fs::remove_dir_all(&dir);
+}

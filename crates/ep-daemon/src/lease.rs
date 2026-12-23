@@ -100,6 +100,49 @@ impl LeaseTable {
             .retain(|_, lease| lease.session_id != *session_id);
     }
 
+    /// Renew an existing lease owned by `session_id` (operation-driven renewal).
+    pub fn renew(
+        &mut self,
+        probe_key: &str,
+        session_id: &SessionId,
+    ) -> Result<ProbeLease, ErrorInfo> {
+        let now = now_unix_ms();
+        self.expire(now);
+        let ttl_ms = self.ttl_secs.saturating_mul(1_000);
+        match self.leases.get_mut(probe_key) {
+            Some(existing) if existing.session_id == *session_id => {
+                existing.expires_at_ms = now.saturating_add(ttl_ms);
+                Ok(existing.clone())
+            }
+            Some(_) => Err(ErrorInfo::probe_busy(probe_key)),
+            None => Err(ep_core::ErrorInfo::new(
+                ep_core::codes::LEASE_REQUIRED,
+                ep_core::ErrorCategory::Probe,
+                format!("会话 {session_id} 未持有探针 `{probe_key}` 的租约或已过期"),
+            )
+            .retryable(true)
+            .next_action("重新执行 `embedpilot connect` 获取或续期探针租约")),
+        }
+    }
+
+    /// Snapshot of all currently unexpired leases.
+    pub fn list_active(&self) -> Vec<ProbeLease> {
+        let now = now_unix_ms();
+        let mut leases: Vec<ProbeLease> = self
+            .leases
+            .values()
+            .filter(|lease| lease.expires_at_ms > now)
+            .cloned()
+            .collect();
+        leases.sort_by(|a, b| a.probe_key.cmp(&b.probe_key));
+        leases
+    }
+
+    /// Release every lease (used during daemon shutdown).
+    pub fn clear(&mut self) {
+        self.leases.clear();
+    }
+
     /// Return the active holder of `probe_key`, ignoring expired leases.
     pub fn holder(&self, probe_key: &str) -> Option<&ProbeLease> {
         let now = now_unix_ms();
