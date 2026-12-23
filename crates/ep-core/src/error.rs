@@ -40,10 +40,22 @@ pub mod codes {
     pub const SESSION_REQUIRED: &str = "SESSION_REQUIRED";
     pub const STALE_STOP_ID: &str = "STALE_STOP_ID";
     pub const INTERNAL_ERROR: &str = "INTERNAL_ERROR";
+    pub const TOOL_NOT_FOUND: &str = "TOOL_NOT_FOUND";
+    pub const DRIVER_MISMATCH: &str = "DRIVER_MISMATCH";
+    pub const GDB_RSP_ERROR: &str = "GDB_RSP_ERROR";
+    pub const GDB_SERVER_EXITED: &str = "GDB_SERVER_EXITED";
+    pub const PROBE_NOT_FOUND: &str = "PROBE_NOT_FOUND";
+    pub const FLASH_VERIFY_FAILED: &str = "FLASH_VERIFY_FAILED";
+    pub const DAEMON_UNAVAILABLE: &str = "DAEMON_UNAVAILABLE";
+    pub const PROTOCOL_ERROR: &str = "PROTOCOL_ERROR";
+    pub const TARGET_VOLTAGE_LOW: &str = "TARGET_VOLTAGE_LOW";
+    pub const TARGET_NOT_SUPPORTED: &str = "TARGET_NOT_SUPPORTED";
+    pub const RESET_PC_INVALID: &str = "RESET_PC_INVALID";
+    pub const PROBE_ERROR: &str = "PROBE_ERROR";
 }
 
-/// Default guidance for M0 skeleton gaps.
-pub const M0_NEXT_ACTION: &str = "当前为 M0 骨架，请使用 --backend fake 或等待 M1";
+/// Default guidance for unimplemented skeleton/placeholder paths.
+pub const M0_NEXT_ACTION: &str = "M1 已提供 fake / probe-rs / jlink-gdb-server / openocd 后端；无硬件请使用 --backend fake，M2+ 能力见 --help";
 
 /// Error classification used to derive process exit codes and grouping for Agents.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -179,6 +191,7 @@ impl ErrorInfo {
             }
             "fake" => "fake 后端未注册或不可用".to_owned(),
             "probe-rs" => "probe-rs 真实硬件后端尚未实现（计划里程碑：M1）".to_owned(),
+            "jlink-gdb-server" => "J-Link GDB Server 后端尚未实现（计划里程碑：M1）".to_owned(),
             "openocd" => "OpenOCD 后备后端尚未实现（计划里程碑：M1）".to_owned(),
             other => format!("后端 `{other}` 尚未实现"),
         };
@@ -186,15 +199,16 @@ impl ErrorInfo {
             .next_action(M0_NEXT_ACTION)
     }
 
-    /// Structured error for a P0 command that is only a stub in the M0 skeleton.
+    /// Structured error for a P0 command that is only a placeholder in the
+    /// current milestone.
     pub fn feature_unimplemented(feature: &str, milestone: &str) -> Self {
         Self::new(
             codes::BACKEND_UNIMPLEMENTED,
             ErrorCategory::Probe,
-            format!("`{feature}` 在 M0 骨架中尚未实现（计划里程碑：{milestone}）"),
+            format!("`{feature}` 尚未实现（计划里程碑：{milestone}）"),
         )
         .next_action(format!(
-            "当前为 M0 骨架；请使用 --backend fake 运行已接通命令，或等待 {milestone} 提供 {feature}"
+            "当前里程碑可直接使用已接通命令（可加 --backend fake 无硬件体验），或等待 {milestone} 提供 {feature}"
         ))
     }
 
@@ -321,7 +335,9 @@ impl ErrorInfo {
             format!("动作 `{action}` 属 {level}，需要确认后执行"),
         )
         .requires_confirmation(true)
-        .next_action("先用 --dry-run 查看计划动作与安全分类；M4 将提供绑定操作参数的确认令牌，M0 不执行 L2+ 写入")
+        .next_action(
+            "先用 --dry-run 查看计划动作与安全分类；M1 中 L2 需显式加 --confirm 后重试，M4 将升级为绑定操作参数哈希的确认令牌",
+        )
     }
 
     pub fn safety_denied(action: &str, level: SafetyLevel) -> Self {
@@ -334,13 +350,63 @@ impl ErrorInfo {
             ),
         )
         .next_action(
-            "先用 --dry-run 预览计划动作与安全分类；L3/L4 需在 M4 限位文件中显式开启并完成人工确认",
+            "先用 --dry-run 预览计划动作与安全分类；M1 中 L3 默认拒绝、仅显式 --confirm-flash 高风险标志放行测试/HIL，L4 始终禁用；M4 升级为限位文件 + 人工确认令牌",
         )
     }
 
     pub fn internal(message: impl Into<String>) -> Self {
         Self::new(codes::INTERNAL_ERROR, ErrorCategory::Probe, message)
             .next_action("这是内部错误；请保留 --json 输出并报告给维护者")
+    }
+
+    pub fn tool_not_found(tool: &str, install_hint: impl Into<String>) -> Self {
+        Self::new(
+            codes::TOOL_NOT_FOUND,
+            ErrorCategory::Probe,
+            format!("找不到外部工具 `{tool}`"),
+        )
+        .next_action(install_hint)
+    }
+
+    pub fn driver_mismatch(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::DRIVER_MISMATCH, ErrorCategory::Probe, message).next_action(next_action)
+    }
+
+    pub fn gdb_rsp(message: impl Into<String>) -> Self {
+        Self::new(codes::GDB_RSP_ERROR, ErrorCategory::Probe, message).next_action(
+            "检查 GDB Server 日志文件与目标连接；必要时执行一次 disconnect 后重新 connect",
+        )
+    }
+
+    pub fn gdb_server_exited(message: impl Into<String>) -> Self {
+        Self::new(codes::GDB_SERVER_EXITED, ErrorCategory::Probe, message)
+            .retryable(true)
+            .next_action(
+                "查看 GDB Server 日志文件；执行 `embedpilot disconnect` 释放租约后重新 `connect`",
+            )
+    }
+
+    pub fn probe_not_found(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::PROBE_NOT_FOUND, ErrorCategory::Probe, message)
+            .retryable(true)
+            .next_action(next_action)
+    }
+
+    pub fn flash_verify_failed(message: impl Into<String>) -> Self {
+        Self::new(codes::FLASH_VERIFY_FAILED, ErrorCategory::Target, message)
+            .next_action("确认写入文件、起始地址与目标器件匹配；检查日志与供电后重试")
+    }
+
+    pub fn daemon_unavailable(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::DAEMON_UNAVAILABLE, ErrorCategory::Probe, message)
+            .retryable(true)
+            .next_action(next_action)
+    }
+
+    pub fn protocol_error(message: impl Into<String>) -> Self {
+        Self::new(codes::PROTOCOL_ERROR, ErrorCategory::Probe, message)
+            .retryable(true)
+            .next_action("确认本地 CLI 与 daemon 版本一致，并重启 daemon")
     }
 }
 

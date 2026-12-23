@@ -68,6 +68,8 @@ pub enum BackendKind {
     Fake,
     #[serde(rename = "probe-rs")]
     ProbeRs,
+    #[serde(rename = "jlink-gdb-server")]
+    JLinkGdbServer,
     #[serde(rename = "openocd")]
     OpenOcd,
 }
@@ -78,6 +80,7 @@ impl BackendKind {
             Self::Auto => "auto",
             Self::Fake => "fake",
             Self::ProbeRs => "probe-rs",
+            Self::JLinkGdbServer => "jlink-gdb-server",
             Self::OpenOcd => "openocd",
         }
     }
@@ -242,7 +245,12 @@ mod tests {
             serde_json::to_value(BackendKind::OpenOcd).unwrap(),
             "openocd"
         );
+        assert_eq!(
+            serde_json::to_value(BackendKind::JLinkGdbServer).unwrap(),
+            "jlink-gdb-server"
+        );
         assert_eq!(serde_json::to_value(BackendKind::Fake).unwrap(), "fake");
         assert_eq!(BackendKind::Auto.as_str(), "auto");
+        assert_eq!(BackendKind::JLinkGdbServer.as_str(), "jlink-gdb-server");
     }
 }
