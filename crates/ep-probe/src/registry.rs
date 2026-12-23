@@ -9,6 +9,9 @@ use ep_core::{BackendKind, ErrorInfo};
 
 use crate::backend::{BackendFactory, ProbeBackend, ProbeDescriptor, ProbeSelector};
 use crate::fake::FakeBackendFactory;
+use crate::jlink::JLinkGdbServerFactory;
+use crate::openocd::OpenOcdFactory;
+use crate::probers::ProbeRsBackendFactory;
 
 /// Registry of probe backend factories keyed by [`BackendKind`].
 pub struct BackendRegistry {
@@ -55,10 +58,14 @@ impl BackendRegistry {
 }
 
 impl Default for BackendRegistry {
-    /// Default registry used in M0: only `FakeBackend` is registered.
+    /// Default M1 registry: fake simulator, probe-rs (CMSIS-DAP), J-Link GDB
+    /// Server (official driver) and OpenOCD fallback.
     fn default() -> Self {
         let mut registry = Self::new();
         registry.register(Box::new(FakeBackendFactory::new()));
+        registry.register(Box::new(ProbeRsBackendFactory::new()));
+        registry.register(Box::new(JLinkGdbServerFactory::new()));
+        registry.register(Box::new(OpenOcdFactory::new()));
         registry
     }
 }

@@ -3,8 +3,8 @@ use std::time::Duration;
 use ep_core::{BackendKind, ErrorCategory, ExitCode, StopReason, TargetRunState};
 use ep_probe::fake::{FakeConfig, HardFaultInjection, DEFAULT_BREAKPOINT_LIMIT};
 use ep_probe::{
-    BackendFactory, BackendRegistry, FakeBackend, FakeBackendFactory, ProbeBackend, ProbeSelector,
-    SwoSource, TraceSource,
+    BackendFactory, BackendRegistry, FakeBackend, FakeBackendFactory, FirmwareFormat,
+    FlashProgramRequest, ProbeBackend, ProbeSelector, SwoSource, TraceSource,
 };
 
 fn connected_fake() -> FakeBackend {
@@ -369,15 +369,43 @@ fn unsupported_capabilities_return_structured_errors() {
 }
 
 #[test]
-fn registry_registers_fake_and_reports_unimplemented_backends() {
+fn registry_registers_m1_backends_and_reports_unimplemented_auto() {
     let registry = BackendRegistry::default();
-    assert_eq!(registry.registered_kinds(), vec![BackendKind::Fake]);
+    assert_eq!(
+        registry.registered_kinds(),
+        vec![
+            BackendKind::Fake,
+            BackendKind::JLinkGdbServer,
+            BackendKind::OpenOcd,
+            BackendKind::ProbeRs,
+        ]
+    );
 
     let descriptor = registry.describe(BackendKind::Fake).unwrap();
     assert_eq!(descriptor.kind, BackendKind::Fake);
     assert_eq!(descriptor.implementation, "FakeBackend");
     assert_eq!(descriptor.target.part, "GD32F303VE");
     assert_eq!(descriptor.capabilities.hardware_breakpoints, 6);
+    assert!(descriptor.capabilities.flash_program);
+
+    let probe_rs = registry.describe(BackendKind::ProbeRs).unwrap();
+    assert_eq!(probe_rs.backend_name, "probe-rs");
+    assert_eq!(probe_rs.implementation, "ProbeRsBackend");
+    assert!(probe_rs.capabilities.swd);
+    assert!(probe_rs.capabilities.halt_resume);
+
+    let jlink = registry.describe(BackendKind::JLinkGdbServer).unwrap();
+    assert_eq!(jlink.backend_name, "jlink-gdb-server");
+    assert_eq!(jlink.implementation, "JLinkGdbServerBackend");
+    assert!(jlink.capabilities.swd);
+    assert!(jlink.capabilities.flash_program);
+
+    let openocd = registry.describe(BackendKind::OpenOcd).unwrap();
+    assert_eq!(openocd.backend_name, "openocd");
+    assert_eq!(openocd.implementation, "OpenOcdBackend");
+    assert!(openocd.capabilities.swd);
+    // Flash programming requires an explicit flash bank config.
+    assert!(!openocd.capabilities.flash_program);
 
     let mut backend = registry
         .open(BackendKind::Fake, &ProbeSelector::default())
@@ -386,20 +414,30 @@ fn registry_registers_fake_and_reports_unimplemented_backends() {
     assert_eq!(backend.probe_serial(), Some("FAKE-GD32F303VE-0001"));
     backend.connect().unwrap();
 
-    for kind in [
-        BackendKind::Auto,
-        BackendKind::ProbeRs,
-        BackendKind::OpenOcd,
-    ] {
-        let err = registry
-            .open(kind, &ProbeSelector::default())
-            .err()
-            .unwrap();
-        assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
-        assert_eq!(err.category, ErrorCategory::Probe);
-        assert_eq!(err.exit_code().as_i32(), 2);
-        assert!(err.next_action.contains("--backend fake"));
-    }
+    // Auto is resolved by the daemon router, not a concrete registered backend.
+    let err = registry
+        .open(BackendKind::Auto, &ProbeSelector::default())
+        .err()
+        .unwrap();
+    assert_eq!(err.code, "BACKEND_UNIMPLEMENTED");
+    assert_eq!(err.category, ErrorCategory::Probe);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(err.next_action.contains("--backend fake"));
+
+    // Opening probe-rs with a J-Link selector fails with DRIVER_MISMATCH guidance.
+    let err = registry
+        .open(
+            BackendKind::ProbeRs,
+            &ProbeSelector {
+                serial: Some("jlink:JL-0001".to_owned()),
+                target_part: None,
+            },
+        )
+        .err()
+        .expect("jlink selector under probe-rs must be rejected");
+    assert_eq!(err.code, "DRIVER_MISMATCH");
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(err.next_action.contains("jlink-gdb-server"));
 
     let custom = BackendRegistry::default();
     let backend = custom
@@ -424,6 +462,51 @@ fn registry_registers_fake_and_reports_unimplemented_backends() {
         .err()
         .unwrap();
     assert_eq!(err.code, "INVALID_ARGUMENT");
+}
+
+#[test]
+fn fake_flash_program_erase_and_chip_erase_update_image_and_stop_id() {
+    let mut backend = connected_fake();
+    let before = backend.current_stop_id();
+    let program = FlashProgramRequest {
+        file_path: "app.bin".to_owned(),
+        format: FirmwareFormat::Bin,
+        address: 0x0800_2000,
+        length: 4,
+        data: vec![0xDE, 0xAD, 0xBE, 0xEF],
+    };
+    let result = backend.flash_program(&program).unwrap();
+    assert_eq!(result.bytes_written, 4);
+    assert!(result.verified);
+    assert_eq!(result.target_address, 0x0800_2000);
+    assert!(!result.warnings.is_empty());
+    assert_eq!(backend.current_stop_id().get(), before.get() + 1);
+    assert_eq!(
+        backend.read_memory(0x0800_2000, 4).unwrap(),
+        vec![0xDE, 0xAD, 0xBE, 0xEF]
+    );
+
+    backend.flash_erase(0x0800_2000, 4).unwrap();
+    assert_eq!(
+        backend.read_memory(0x0800_2000, 4).unwrap(),
+        vec![0xFF, 0xFF, 0xFF, 0xFF]
+    );
+
+    backend.chip_erase().unwrap();
+    assert_eq!(backend.read_memory(0x0800_0000, 4).unwrap(), vec![0xFF; 4]);
+
+    // Out-of-range flash requests are structured target errors.
+    let bad = FlashProgramRequest {
+        file_path: "bad.bin".to_owned(),
+        format: FirmwareFormat::Bin,
+        address: 0x0807_FFFE,
+        length: 4,
+        data: vec![1, 2, 3, 4],
+    };
+    let err = backend.flash_program(&bad).unwrap_err();
+    assert_eq!(err.code, "MEMORY_OUT_OF_RANGE");
+    let err = backend.flash_erase(0x2000_0000, 16).unwrap_err();
+    assert_eq!(err.code, "MEMORY_OUT_OF_RANGE");
 }
 
 #[test]
