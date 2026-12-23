@@ -1,0 +1,13 @@
+[package]
+name = "ep-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "EmbedPilot probe abstraction (ProbeBackend trait, BackendFactory registry, FakeBackend for M0)"
+
+[dependencies]
+ep-core.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
