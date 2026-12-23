@@ -8,31 +8,50 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use ep_core::BackendKind;
 
-const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固件调试 CLI（P0 / M0 工程骨架）。
+const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固件调试 CLI（P0 / M1 本地常驻 daemon + 双探针后端最小闭环）。
 
 架构与当前里程碑：
-  所有命令都通过 ep-daemon 门面执行；M0 仅内置内存态 FakeBackend（模拟 GD32F303VE：
-  Cortex-M4、512KB Flash @0x08000000、64KB SRAM @0x20000000），不访问真实探针。
-  probe-rs / OpenOCD 真实后端将在 M1 接入；MCP 在 P1 提供。M0 的 daemon 是单进程
-  内存态：--backend fake 下未指定 --session 时自动创建临时会话，状态不跨 CLI 调用持久化。
+  所有命令都通过本地常驻 daemon 的 JSON-RPC 执行（Windows 命名管道 `\\.\pipe\embedpilot-<用户名>-<哈希>`，
+  跨平台预留 Unix domain socket）。普通命令默认在未找到 daemon 时自动拉起后台常驻 daemon 并等待就绪；
+  使用 --pipe <NAME> 或环境变量 EMBEDPILOT_DAEMON_PIPE 可指定隔离端点，--no-auto-daemon（或环境变量
+  EMBEDPILOT_NO_AUTO_DAEMON=1）可禁用自动拉起以便测试。会话（session_id）、目标状态与 stop_id 跨不同
+  CLI 进程持久保持，需通过 --session / EMBEDPILOT_SESSION 携带；doctor 与无会话只读命令仍支持免会话调用。
+
+后端策略（2026-12-23 拍板的 M1 双后端组合，免 WinUSB 优先）：
+  --backend fake             内置虚拟 GD32F303VE 模拟器（无需真实探针）
+  --backend jlink-gdb-server J-Link 默认后端：托管 SEGGER 官方 JLinkGDBServerCL.exe + GDB RSP（保留官方驱动，免 WinUSB）
+  --backend probe-rs         CMSIS-DAP 默认后端：probe-rs 0.32.0（v1 HID 在 Windows 免 WinUSB，同序列号优先 v2 Bulk）
+  --backend openocd          通用兜底：复用共享 GDB RSP 底座与子进程监督
+  --backend auto             按 selector/枚举结果自动路由：CMSIS-DAP -> probe-rs，J-Link -> jlink-gdb-server，ST-Link/兜底 -> openocd
+  EmbedPilot 绝不自动切换 WinUSB 驱动，也绝不执行 Zadig/pnputil；把官方驱动 J-Link 传给 probe-rs 会返回结构化
+  DRIVER_MISMATCH（exit 2）并建议改用 `--backend jlink-gdb-server`。
 
 全局参数（可放在子命令前或后）：
-  --json                  stdout 只输出机器可读 JSON；错误同样是合法 JSON（人类日志走 stderr）。
-  --session <ID>          显式会话句柄；也可用环境变量 EMBEDPILOT_SESSION。
-  --timeout <SECONDS>     命令超时秒数，默认 30；设为 0 表示零时间预算（立即模拟超时，退出码 3）。
-  --dry-run               写操作预演：返回计划动作与安全分类，不访问或修改目标（对只读命令无效果）。
-  --backend <BACKEND>     auto | fake | probe-rs | openocd；默认 auto（M0 下仅 fake 可用）。
-  --events <FORMAT>       预留长操作事件流，目前仅接受 ndjson（flash/rtt/serial/sample；M0 仅校验取值）。
+  --json                   stdout 只输出机器可读 JSON；错误同样是合法 JSON（人类日志走 stderr）。
+  --session <ID>           显式会话句柄；也可用环境变量 EMBEDPILOT_SESSION。跨 CLI 进程保持连接/状态/stop_id。
+  --timeout <SECONDS>      命令超时秒数，默认 30；设为 0 表示零时间预算（立即返回 TIMEOUT，退出码 3）。
+  --dry-run                写操作预演：返回计划动作与安全分类，不访问或修改目标（对只读命令无效果）。
+  --backend <BACKEND>      auto | fake | probe-rs | jlink-gdb-server | openocd；默认 auto。
+  --probe <SELECTOR>       探针序列号或规范化 selector（如 cmsisdap:<SN> / jlink:<SN> / stlink:<SN>）。
+  --target <PART>          覆盖目标器件型号（默认 GD32F303VE）。
+  --attach-only            仅附着目标：不擦 Flash、不自动复位目标（透传至 GDB Server -noreset / 后端 halt）。
+  --confirm                M1 显式确认 L2 运行时状态写入（如写 RAM）；未加确认返回 exit 4。M4 升级为绑定操作参数哈希的确认令牌。
+  --confirm-flash          M1 显式高风险确认 L3 Flash 烧录/擦除（默认策略拒绝）；M4 升级为限位文件 + 人工确认令牌。L4 逃逸默认禁用且无放行开关。
+  --pipe <NAME>            daemon 本地 IPC 管道/套接字名（也可用环境变量 EMBEDPILOT_DAEMON_PIPE）。
+  --no-auto-daemon         禁用 CLI 自动拉起 daemon（测试用；也可用环境变量 EMBEDPILOT_NO_AUTO_DAEMON=1）。
+  --events <FORMAT>        预留长操作事件流，目前仅接受 ndjson。
 
 退出码约定（固定）：
   0  成功
   1  用法/参数错误（含未知命令、缺失必填参数、非法数值）
-  2  探针或目标错误（含未实现后端的 BACKEND_UNIMPLEMENTED、内存越界、目标运行中）
+  2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / 内存越界 / 目标运行中；
+     未到里程碑的占位命令仍返回 BACKEND_UNIMPLEMENTED）
   3  超时（TIMEOUT）
   4  被安全策略拒绝或需要确认（SAFETY_DENIED / CONFIRMATION_REQUIRED）
 
-安全分级：L0 只读；L1 执行状态改变；L2 运行时状态写入（需确认）；L3 持久破坏性（默认拒绝）；
-L4 宿主逃逸（默认拒绝）。完整限位与确认令牌在 M4 接入；M0 默认拒绝 L2+ 实际写入。
+安全分级：
+  L0 只读；L1 执行状态改变；L2 运行时状态写入（M1 需 --confirm）；L3 持久破坏性（默认拒绝，仅 --confirm-flash 放行）；
+  L4 宿主逃逸（默认禁用）。所有安全拦截强制在 daemon 调用路径上执行，不靠 prompt 劝告。
 
 输出约定：--json 下成功结果为单个 JSON 对象；错误为
   {"code","category","message","retryable","next_action","requires_confirmation"}。
@@ -41,105 +60,140 @@ L4 宿主逃逸（默认拒绝）。完整限位与确认令牌在 M4 接入；M
   {"summary","file","artifact_id"} 引用返回，不把大段内存 dump 塞进默认 JSON。
 
 示例：
+  embedpilot daemon start --json
+  embedpilot daemon status --json
+  embedpilot daemon run              # 前台服务循环（供后台拉起与排障）
+  embedpilot --pipe embedpilot-dev daemon run
+  embedpilot doctor --json
   embedpilot doctor --backend fake --json
-  embedpilot halt --backend fake --json
-  embedpilot write-mem --address 0x20000000 --data deadbeef --backend fake --dry-run --json
-  embedpilot read-mem --address 0x08000000 --length 16 --backend fake --json
+  embedpilot connect --backend fake --session sess-demo --json
+  embedpilot state --backend fake --session sess-demo --json
+  embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --confirm --json
+  embedpilot flash --backend fake --file build/app.bin --confirm-flash --json
+  embedpilot disconnect --backend fake --session sess-demo --json
+  embedpilot daemon stop --json
 "#;
 
 const DOCTOR_LONG: &str = r#"用途：
-  一键只读自检：查询后端身份、能力位图、目标内存映射与探针租约状态，并生成 Evidence 元数据。
+  一键只读自检：报告当前后端信息、能力位图、目标内存映射与探针租约状态，并始终附带环境诊断（environment）：
+  - fake 可用性（--backend fake 模拟器）
+  - probe-rs 0.32.0 后端编译状态与探针枚举结果（无探针时正常列出 0 个，不 panic）
+  - JLinkGDBServerCL.exe 与 JLink.exe 查找结果/路径（按 EMBEDPILOT_JLINK_* -> PATH -> 常见安装目录；未安装给出安装提示）
+  - openocd 查找结果/路径（按 EMBEDPILOT_OPENOCD -> PATH；未安装给出安装提示）
+  - J-Link 官方驱动 vs WinUSB 说明（只做检测与提示，绝不自动切换驱动）
+  - 安全策略默认值（L2 --confirm、L3 默认拒绝 + --confirm-flash、L4 禁用）
 
 参数约束：
-  无命令专属参数；使用全局 --backend/--session/--timeout/--json。--timeout 0 返回超时（exit 3）。
+  无命令专属参数；使用全局 --backend/--probe/--target/--session/--pipe/--timeout/--json。--timeout 0 返回超时（exit 3）。
+  --backend fake：执行 FakeBackend 打开/连接/能力查询（不占租约），checks 全通过。
+  --backend auto（或默认）：仅做主机环境自检，不要求探针或 SEGGER/OpenOCD 已安装，始终 exit 0。
+  --backend probe-rs：报告 probe-rs 编译与枚举结果，无探针时以 Warn 检查项报告 0 个探针，仍 exit 0。
+  --backend jlink-gdb-server / --backend openocd：对应可执行文件缺失时返回结构化 TOOL_NOT_FOUND（exit 2）与安装指引。
 
 安全级别 / 目标状态：
   L0（只读），不修改目标或 Fake 内存；doctor 不占用探针租约。
 
 JSON 返回与退出码：
-  成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, checks, evidence }。
-  backend 未实现（auto/probe-rs/openocd）返回 BACKEND_UNIMPLEMENTED，exit 2。
-  M0 必须使用 --backend fake 才能成功。
+  成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, checks, environment, evidence }。
+  工具缺失（显式指定 jlink-gdb-server/openocd 时）返回 TOOL_NOT_FOUND，exit 2；用法错 1；超时 3。
 
 示例：
+  embedpilot doctor --json
   embedpilot doctor --backend fake --json
-  embedpilot doctor --backend fake
+  embedpilot doctor --backend jlink-gdb-server --json
 "#;
 
 const CONNECT_LONG: &str = r#"用途：
-  建立调试会话：打开后端、获取单拥有者探针租约，并将目标停机在复位向量（Fake 下 stop_id=1、PC=0x08000400）。
+  建立跨 CLI 进程持久保持的调试会话：在常驻 daemon 中打开后端、获取探针单拥有者租约，并将目标停机在复位向量
+  （或按 --attach-only 仅停止当前执行点而不复位/不擦 Flash）。
 
 参数约束：
-  --session <ID> 可指定会话 ID（省略则生成）；同一 daemon 内同一探针被其他会话持有时返回
-  PROBE_BUSY（exit 2）。--dry-run 只返回计划动作（L1）与安全分类，不打开会话。
+  --backend fake|probe-rs|jlink-gdb-server|openocd|auto；默认 auto 按 selector/枚举结果路由（CMSIS-DAP -> probe-rs，
+  J-Link -> jlink-gdb-server，ST-Link/兜底 -> openocd）。
+  --probe <SELECTOR> 可指定序列号或规范化 selector（如 cmsisdap:<SN>、jlink:<SN>、stlink:<SN>）。
+  --target <PART> 覆盖目标器件型号（默认 GD32F303VE）。
+  --attach-only 透传 attach-only 语义（不擦 Flash、不自动复位；J-Link 传 -noreset）。
+  --session <ID> 可指定会话 ID（省略则生成并在返回中给出 session_id）。同一 daemon 内同一探针被其他会话持有时
+  返回 PROBE_BUSY（exit 2, retryable=true）；不同探针序列号可并行会话。--dry-run 只返回计划动作（L1）与安全分类。
 
 安全级别 / 目标状态：
-  L1（改变执行状态/会话生命周期）；默认放行（审计日志在 M4 落地）；连接后目标进入 halted。
+  L1（改变执行状态/会话生命周期）；默认放行并写审计（审计日志在 M4 落地）；连接后目标进入 halted。
 
 JSON 返回与退出码：
-  成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, probe_serial,
-  lease, evidence }。未实现后端 BACKEND_UNIMPLEMENTED exit 2；超时 exit 3。
+  成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, probe_serial, lease, attach_only, evidence }。
+  TOOL_NOT_FOUND / PROBE_NOT_FOUND / PROBE_BUSY / DRIVER_MISMATCH 等探针错误 exit 2；超时 exit 3；用法错 exit 1。
 
 示例：
   embedpilot connect --backend fake --session sess-demo --json
+  embedpilot connect --backend jlink-gdb-server --probe <serial> --attach-only --session s1 --json
   embedpilot connect --backend fake --dry-run --json
 "#;
 
 const DISCONNECT_LONG: &str = r#"用途：
-  关闭会话、断开后端并释放探针租约。
+  关闭会话、断开后端并释放 daemon 中由该会话持有的探针租约；释放后其他会话可接管同一探针。
 
 参数约束：
-  --session <ID> 指定会话（或 EMBEDPILOT_SESSION）；M0 --backend fake 下不存在该会话时会先建立
-  临时会话再断开，保证单次调用幂等成功。
+  --session <ID> 指定会话（或 EMBEDPILOT_SESSION）；跨 CLI 进程调用时需携带 connect 返回的 session_id。
+  为兼容单次 --backend fake 用法，不存在该会话时会先建立临时会话再断开，保证单次调用幂等成功。
 
 安全级别 / 目标状态：
-  L1（会话生命周期/执行状态）；默认放行；释放租约后目标不再由本会话控制。
+  L1（会话生命周期/执行状态）；默认放行；释放租约与后端句柄，并清理 J-Link/OpenOCD 子进程。
 
 JSON 返回与退出码：
   成功 exit 0；--json 返回 { session_id, stop_id, disconnected, evidence }。
-  未实现后端 BACKEND_UNIMPLEMENTED exit 2；超时 exit 3。
+  SESSION_NOT_FOUND exit 1；超时 exit 3。
 
 示例：
   embedpilot disconnect --backend fake --session sess-demo --json
-  embedpilot disconnect --backend fake --dry-run --json
+  embedpilot disconnect --session sess-demo --json
 "#;
 
 const FLASH_LONG: &str = r#"用途：
-  将固件文件烧录到目标 Flash（M1 实现 probe-rs/OpenOCD 烧录；M0 仅提供计划与安全门骨架）。
+  将固件文件（.bin / .elf / .hex）烧录到目标 Flash。
 
 参数约束：
-  --file <FILE> 必填，固件路径（.bin/.elf/.hex）；--address <ADDR> 可选，默认 0x08000000。
-  --dry-run 预览动作与安全分类；--events ndjson 预留。
+  --file <FILE> 必填，固件路径；--address <ADDR> 可选，默认 0x08000000。
+  J-Link 后端（jlink-gdb-server）会协调占用探针的 GDB Server：暂停/断开 RSP → 运行官方 JLink.exe 批处理
+  脚本（loadfile/verify/r/g/exit）并严格校验输出 → 重新拉起 GDB Server 恢复会话并更新 stop_id；
+  probe-rs 后端使用内置/CMSIS-Pack（EMBEDPILOT_PROBE_RS_TARGET_YAML）Flash 算法并开启校验；
+  OpenOCD 后端仅在配置了 Flash bank 且可回读校验时执行；FakeBackend 执行模拟烧录。
+  --confirm-flash 必填（高风险确认）；--dry-run 预览动作与安全分类；--events ndjson 预留。
 
 安全级别 / 目标状态：
-  L3（持久破坏性，修改 Flash）：默认拒绝（exit 4，SAFETY_DENIED）；需 M4 限位文件显式开启 +
-  确认令牌。--dry-run 返回计划与 L3 判定（exit 0），不读取或修改目标。
+  L3（持久破坏性，修改 Flash）：默认拒绝（exit 4，SAFETY_DENIED）；M1 需显式提供 --confirm-flash 高风险标志
+  方可在测试/HIL 路径放行执行；M4 升级为限位文件显式开启 + 绑定参数的确认令牌。
 
 JSON 返回与退出码：
-  安全拒绝 exit 4；未实现后端 BACKEND_UNIMPLEMENTED exit 2；超时 exit 3；参数错误 exit 1。
+  默认拒绝 exit 4；文件缺失/参数错 exit 1；探针/工具/目标错或校验无法确认 exit 2；超时 exit 3；
+  成功 exit 0，--json 返回 { session_id, stop_id, file, address, bytes_written, verified, warnings, evidence }。
   --dry-run 成功 exit 0，返回 { dry_run, command, action, safety, target, session_id, note }。
 
 示例：
   embedpilot flash --backend fake --file build/app.bin --dry-run --json
-  embedpilot flash --backend fake --file build/app.bin --json   # exit 4（L3 默认拒绝）
+  embedpilot flash --backend fake --file build/app.bin --confirm-flash --session s1 --json
+  embedpilot flash --backend jlink-gdb-server --file build/app.bin --confirm-flash --session s1 --json
 "#;
 
 const ERASE_LONG: &str = r#"用途：
-  擦除目标 Flash（M1 实现）：支持全片擦除或指定地址范围擦除。
+  擦除目标 Flash：支持 --all 全片擦除或 --address + --length 指定范围擦除。
 
 参数约束：
   --all 全片擦除；或同时提供 --address <ADDR> 与 --length <BYTES>。两者不可混用；都不提供为用法错（exit 1）。
+  --confirm-flash 必填（高风险确认）；--dry-run 预览动作与安全分类。
 
 安全级别 / 目标状态：
-  L3（持久破坏性）：默认拒绝（exit 4，SAFETY_DENIED）；需 M4 限位配置与确认令牌。
-  --dry-run 返回计划动作（chip_erase / flash_erase）与 L3 判定（exit 0），不触碰目标。
+  L3（持久破坏性）：默认拒绝（exit 4，SAFETY_DENIED）；M1 需显式提供 --confirm-flash 方可在测试/HIL 路径放行；
+  M4 升级为限位文件显式开启 + 确认令牌。擦除后后端会校验结果（无法确认时返回失败而非假装成功）。
 
 JSON 返回与退出码：
-  安全拒绝 exit 4；用法错 exit 1；--dry-run 成功 exit 0。
+  安全拒绝 exit 4；用法错 exit 1；范围越界/工具缺失/校验失败 exit 2；超时 exit 3；
+  成功 exit 0，返回 { session_id, stop_id, chip_erase, address, length, verified, evidence }。
+  --dry-run 返回计划动作（chip_erase / flash_erase）与 L3 判定（exit 0），不触碰目标。
 
 示例：
   embedpilot erase --backend fake --all --dry-run --json
-  embedpilot erase --backend fake --address 0x08000000 --length 0x10000 --dry-run --json
+  embedpilot erase --backend fake --all --confirm-flash --session s1 --json
+  embedpilot erase --backend fake --address 0x08000000 --length 0x10000 --confirm-flash --session s1 --json
 "#;
 
 const RUN_LONG: &str = r#"用途：
@@ -282,20 +336,116 @@ const WRITE_MEM_LONG: &str = r#"用途：
 
 参数约束：
   --address <ADDR> 必填；--data <HEX> 必填，十六进制字节串（如 deadbeef，可带 0x 前缀，需偶数长度）。
-  --dry-run 返回计划动作与安全分类（exit 0），不访问或修改 Fake 状态。
+  M1 写入确认：SRAM（L2）需显式 --confirm；M4 将升级为绑定操作参数哈希的确认令牌。
+  Flash 区间（L3）默认拒绝，仅在显式 --confirm-flash 高风险标志存在时放行；L4 逃逸始终禁用。
+  --dry-run 返回计划动作与安全分类（exit 0），不访问或修改状态。
 
 安全级别 / 目标状态：
-  SRAM 写入为 L2：需要确认令牌（M4 提供），M0 默认返回 CONFIRMATION_REQUIRED（exit 4，
-  requires_confirmation=true），不执行写入。Flash 区间为 L3：默认拒绝（SAFETY_DENIED，exit 4）。
+  SRAM 写入为 L2：未加 --confirm 返回 CONFIRMATION_REQUIRED（exit 4，requires_confirmation=true），
+  加 --confirm 后执行并回读校验。Flash 区间为 L3：默认返回 SAFETY_DENIED（exit 4），仅 --confirm-flash 放行。
   安全拦截在 daemon 入口先于后端执行。
 
 JSON 返回与退出码：
   默认拒绝/需确认 exit 4；--dry-run 成功 exit 0，返回 { dry_run, command, action, safety, target,
-  session_id, note }。参数错误 exit 1；超时 exit 3。
+  session_id, note }。参数错误 exit 1；越界 exit 2；超时 exit 3；成功返回 { session_id, stop_id,
+  address, length, bytes_written, verified, evidence }。
 
 示例：
   embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --dry-run --json
+  embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --confirm --session s1 --json
   embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --json   # exit 4
+"#;
+
+const DAEMON_LONG: &str = r#"用途：
+  管理 EmbedPilot 本地常驻 daemon（单实例、会话/租约/stop_id 跨 CLI 进程持久化）。
+  普通调试命令默认在 daemon 未运行时自动拉起后台 daemon 并等待就绪；daemon 子命令用于显式管理生命周期。
+
+参数约束：
+  子命令：start（幂等启动）、status（查询状态/会话/租约/安全策略默认值）、stop（优雅退出并清理子进程与租约）、
+  run（前台运行服务循环，供后台拉起与调试）。
+  全局 --pipe <NAME> / 环境变量 EMBEDPILOT_DAEMON_PIPE 指定隔离端点；--json 输出结构化 JSON。
+
+安全级别 / 目标状态：
+  L1（管理本地进程生命周期，不直接修改目标或探针状态；stop 会断开会话并释放租约与子进程）。
+
+JSON 返回与退出码：
+  成功 exit 0；参数错误 exit 1；端点不可用或启动/停止失败 exit 2；超时 exit 3。
+
+示例：
+  embedpilot daemon start --json
+  embedpilot daemon status --json
+  embedpilot daemon stop --json
+"#;
+
+const DAEMON_START_LONG: &str = r#"用途：
+  启动后台常驻 daemon（独立进程，不继承 CLI 标准输入输出）。若该端点已有 daemon 在运行则幂等返回已运行状态。
+
+参数约束：
+  使用全局 --pipe / EMBEDPILOT_DAEMON_PIPE 指定端点（默认按用户名与主机哈希生成 Windows 命名管道名）；
+  启动后会等待 daemon 就绪（有界重试）。--json 输出 { endpoint, pid, started, already_running }。
+
+安全级别 / 目标状态：
+  L1（进程生命周期），不访问目标或探针硬件。
+
+JSON 返回与退出码：
+  成功 exit 0；参数错误 exit 1；启动失败/超时不可用 exit 2。
+
+示例：
+  embedpilot daemon start --json
+  embedpilot --pipe embedpilot-test-1 daemon start --json
+"#;
+
+const DAEMON_STATUS_LONG: &str = r#"用途：
+  查询 daemon 运行状态：PID、端点、协议版本、运行时长、活跃会话、探针租约与安全策略默认值。
+
+参数约束：
+  使用全局 --pipe / EMBEDPILOT_DAEMON_PIPE；未运行时返回 running=false（exit 0）便于脚本探测。
+
+安全级别 / 目标状态：
+  L0（只读），不访问目标、不占用租约。
+
+JSON 返回与退出码：
+  成功 exit 0；--json 返回 { running, pid, endpoint, protocol_version, uptime_ms, version,
+  active_sessions, active_leases, safety_policy_defaults }。参数错误 exit 1。
+
+示例：
+  embedpilot daemon status --json
+  embedpilot --pipe embedpilot-test-1 daemon status --json
+"#;
+
+const DAEMON_STOP_LONG: &str = r#"用途：
+  请求 daemon 优雅退出：断开所有会话、释放探针租约、停止 GDB Server/外部子进程并退出。
+  若 daemon 未运行则幂等返回 was_running=false（exit 0）。
+
+参数约束：
+  使用全局 --pipe / EMBEDPILOT_DAEMON_PIPE；已关闭的测试/手动 daemon 应通过本命令清理。
+
+安全级别 / 目标状态：
+  L1（进程生命周期与租约释放）；不会修改目标 Flash。
+
+JSON 返回与退出码：
+  成功 exit 0；--json 返回 { endpoint, stopped, was_running }。参数错误 exit 1。
+
+示例：
+  embedpilot daemon stop --json
+  embedpilot --pipe embedpilot-test-1 daemon stop --json
+"#;
+
+const DAEMON_RUN_LONG: &str = r#"用途：
+  在前台运行 daemon 本地 IPC 服务循环（供 `daemon start` / CLI 自动拉起在后台调用，也可手动排障运行）。
+
+参数约束：
+  使用全局 --pipe / EMBEDPILOT_DAEMON_PIPE；收到 `shutdown` RPC 或进程终止时清理会话/租约并退出。
+  同一端点只允许单实例；端点已被占用时返回退出码 2。
+
+安全级别 / 目标状态：
+  L1（本地服务进程）；本身不访问探针，仅在客户端 RPC 经安全门后操作目标。
+
+JSON 返回与退出码：
+  成功退出 exit 0；端点占用/监听失败 exit 2；参数错误 exit 1。
+
+示例：
+  embedpilot --pipe embedpilot-dev daemon run
 "#;
 
 const SVD_LONG: &str = r#"用途：
@@ -589,7 +739,7 @@ JSON 返回与退出码：
 #[command(
     name = "embedpilot",
     version,
-    about = "EmbedPilot：面向 AI Agent 的嵌入式调试 CLI（P0 / M0 骨架）",
+    about = "EmbedPilot：面向 AI Agent 的嵌入式调试 CLI（P0 / M1）",
     long_about = TOP_LONG_ABOUT,
     color = clap::ColorChoice::Never,
     propagate_version = true,
@@ -627,9 +777,37 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// 后端选择：auto | fake | probe-rs | openocd（M0 仅 fake 可用）
+    /// 后端选择：auto | fake | probe-rs | jlink-gdb-server | openocd
     #[arg(long, global = true, value_enum, default_value_t = BackendArg::Auto, value_name = "BACKEND")]
     pub backend: BackendArg,
+
+    /// 探针序列号或规范化 selector（如 cmsisdap:<SN> / jlink:<SN> / stlink:<SN>）
+    #[arg(long, global = true, value_name = "SELECTOR")]
+    pub probe: Option<String>,
+
+    /// 覆盖目标器件型号（默认 GD32F303VE）
+    #[arg(long, global = true, value_name = "PART")]
+    pub target: Option<String>,
+
+    /// 仅附着目标：不擦 Flash、不自动复位
+    #[arg(long, global = true)]
+    pub attach_only: bool,
+
+    /// M1 显式确认 L2 运行时写入（如写 RAM）；M4 升级为绑定参数哈希的确认令牌
+    #[arg(long, global = true)]
+    pub confirm: bool,
+
+    /// M1 显式高风险确认 L3 Flash 烧录/擦除（默认拒绝）；M4 升级为限位文件 + 确认令牌
+    #[arg(long, global = true)]
+    pub confirm_flash: bool,
+
+    /// daemon 本地 IPC 管道/套接字名（也可用环境变量 EMBEDPILOT_DAEMON_PIPE）
+    #[arg(long, global = true, value_name = "NAME")]
+    pub pipe: Option<String>,
+
+    /// 禁用 CLI 自动拉起 daemon（测试用；也可用环境变量 EMBEDPILOT_NO_AUTO_DAEMON=1）
+    #[arg(long, global = true)]
+    pub no_auto_daemon: bool,
 
     /// 预留长操作事件流格式，目前仅接受 ndjson
     #[arg(long, global = true, value_name = "FORMAT", value_parser = ["ndjson"])]
@@ -639,14 +817,17 @@ pub struct GlobalArgs {
 /// Backend selection accepted on the CLI.
 #[derive(ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendArg {
-    /// M1+ real probe auto-detection (M0: BACKEND_UNIMPLEMENTED)
+    /// Auto-route by selector/probe: CMSIS-DAP -> probe-rs, J-Link -> jlink-gdb-server, ST-Link -> openocd
     Auto,
-    /// In-memory FakeBackend simulating GD32F303VE (M0 usable backend)
+    /// In-memory FakeBackend simulating GD32F303VE (no hardware)
     Fake,
-    /// probe-rs real hardware backend (M1, not implemented in M0)
+    /// probe-rs 0.32.0 hardware backend (CMSIS-DAP v1 HID / v2 Bulk)
     #[value(name = "probe-rs")]
     ProbeRs,
-    /// OpenOCD fallback backend (M1, not implemented in M0)
+    /// SEGGER official JLinkGDBServerCL.exe over GDB RSP (official driver, no WinUSB)
+    #[value(name = "jlink-gdb-server")]
+    JLinkGdbServer,
+    /// OpenOCD generic fallback via shared GDB RSP foundation
     #[value(name = "openocd")]
     OpenOcd,
 }
@@ -657,6 +838,7 @@ impl From<BackendArg> for BackendKind {
             BackendArg::Auto => BackendKind::Auto,
             BackendArg::Fake => BackendKind::Fake,
             BackendArg::ProbeRs => BackendKind::ProbeRs,
+            BackendArg::JLinkGdbServer => BackendKind::JLinkGdbServer,
             BackendArg::OpenOcd => BackendKind::OpenOcd,
         }
     }
@@ -744,6 +926,35 @@ pub enum Commands {
     /// EmbedPilot Skill 安装（M4 实现）
     #[command(about = "EmbedPilot Skill 安装（M4 实现）", long_about = SKILL_LONG)]
     Skill(SkillArgs),
+
+    /// 管理常驻本地 daemon：start / status / stop / run
+    #[command(about = "管理常驻本地 daemon：start / status / stop / run", long_about = DAEMON_LONG)]
+    Daemon(DaemonArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct DaemonArgs {
+    #[command(subcommand)]
+    pub command: DaemonCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DaemonCommand {
+    /// 启动后台常驻 daemon（幂等：已在运行则报告已运行）
+    #[command(about = "启动后台常驻 daemon（幂等）", long_about = DAEMON_START_LONG)]
+    Start,
+
+    /// 查询 daemon 运行状态、活跃会话与探针租约
+    #[command(about = "查询 daemon 运行状态、活跃会话与探针租约", long_about = DAEMON_STATUS_LONG)]
+    Status,
+
+    /// 请求 daemon 优雅退出并清理会话/租约与子进程
+    #[command(about = "请求 daemon 优雅退出并清理会话/租约与子进程", long_about = DAEMON_STOP_LONG)]
+    Stop,
+
+    /// 前台运行 daemon 服务循环（供后台拉起与调试）
+    #[command(about = "前台运行 daemon 服务循环（供后台拉起与调试）", long_about = DAEMON_RUN_LONG)]
+    Run,
 }
 
 #[derive(Args, Debug)]

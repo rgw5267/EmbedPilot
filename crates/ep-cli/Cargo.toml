@@ -16,5 +16,11 @@ serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+# Explicit-handle-list CreateProcess wrapper so the detached daemon never
+# inherits the CLI caller's stdout/stderr pipes on Windows (safe API, no unsafe
+# in this workspace).
+win-custody = "0.1.7"
+
 [lints]
 workspace = true
