@@ -103,6 +103,11 @@ pub trait ProbeBackend: Send {
     /// Short backend name, e.g. `"FakeBackend"` / `"ProbeRsBackend"`.
     fn backend_name(&self) -> &str;
 
+    /// Optional downcast hook used by daemon test/debug hooks (FakeBackend only).
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        None
+    }
+
     /// Probe serial, if known.
     fn probe_serial(&self) -> Option<&str> {
         None

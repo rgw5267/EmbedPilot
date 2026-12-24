@@ -13,7 +13,7 @@ pub mod lease;
 pub mod reports;
 
 pub use artifact::ArtifactStore;
-pub use daemon::{CallOptions, Daemon, INLINE_READ_MAX_BYTES};
+pub use daemon::{CallOptions, Daemon, FakeHookParams, INLINE_READ_MAX_BYTES};
 pub use ep_safety::{
     Action, SafetyAssessment, SafetyClassifier, SafetyDecision, SafetyLevel, SafetyPolicy,
 };
@@ -25,7 +25,8 @@ pub use lease::{LeaseTable, ProbeLease, DEFAULT_LEASE_TTL_SECS};
 pub use reports::{
     BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport, DaemonStartReport,
     DaemonStatusReport, DaemonStopReport, DiagnoseReport, DisconnectReport, DoctorCheck,
-    DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FlashReport, PlanReport,
-    ProbeEnumerationSummary, ProbeInfo, ReadMemoryReport, SafetyPolicySummary, SetBreakpointReport,
-    StateReport, TargetControlReport, ToolInfo, WriteMemoryReport,
+    DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FaultSummary, FlashReport,
+    PeriphReadReport, PeriphRegisterValue, PlanReport, ProbeEnumerationSummary, ProbeInfo,
+    ReadMemoryReport, SafetyPolicySummary, SetBreakpointReport, StateReport, SvdGetReport,
+    SvdListReport, SymbolReport, TargetControlReport, ToolInfo, WriteMemoryReport,
 };

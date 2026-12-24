@@ -12,20 +12,26 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use ep_core::{
-    codes, BackendInfo, BackendKind, ErrorCategory, ErrorInfo, Evidence, EvidenceData, SessionId,
-    StopId, StopInfo, StopReason, TargetInfo, TargetRunState,
+    codes, BackendInfo, BackendKind, ErrorCategory, ErrorInfo, Evidence, EvidenceData,
+    FaultRegisters, SessionId, StopId, StopInfo, StopReason, TargetInfo, TargetRunState,
 };
+use ep_probe::fake::{FaultScenario, HardFaultMode};
 use ep_probe::routing::split_selector;
 use ep_probe::{
-    resolve_effective_backend, BackendRegistry, FirmwareFormat, FlashProgramRequest, ProbeBackend,
-    ProbeEnumerator, ProbeSelector, RealProbeEnumerator,
+    resolve_effective_backend, BackendRegistry, FakeBackend, FirmwareFormat, FlashProgramRequest,
+    ProbeBackend, ProbeEnumerator, ProbeSelector, RealProbeEnumerator,
 };
 use ep_safety::{Action, SafetyClassifier, SafetyDecision, SafetyPolicy};
+use ep_target::{
+    decode_register, find_peripheral, find_register, load_elf_file, load_svd_file,
+    resolve_svd_path, FaultDiagnosisInput, LoadedElf, SvdDevice, VariableReadContext,
+    DEFAULT_VAR_DEPTH, MAX_VAR_DEPTH,
+};
 use serde_json::json;
 
 use crate::artifact::ArtifactStore;
@@ -33,9 +39,10 @@ use crate::environment::{collect_environment, safety_policy_summary};
 use crate::lease::{LeaseTable, ProbeLease};
 use crate::reports::{
     BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport, DiagnoseReport,
-    DisconnectReport, DoctorCheck, DoctorReport, EnvironmentReport, EraseReport, FlashReport,
-    PlanReport, ReadMemoryReport, SafetyPolicySummary, SetBreakpointReport, StateReport,
-    TargetControlReport, WriteMemoryReport,
+    DisconnectReport, DoctorCheck, DoctorReport, EnvironmentReport, EraseReport, FaultSummary,
+    FlashReport, PeriphReadReport, PeriphRegisterValue, PlanReport, ReadMemoryReport,
+    SafetyPolicySummary, SetBreakpointReport, StateReport, SymbolReport, TargetControlReport,
+    WriteMemoryReport,
 };
 
 /// Reads up to this many bytes are returned inline as hex in `--json`.
@@ -63,6 +70,12 @@ pub struct CallOptions {
     pub confirm_flash: bool,
     /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
     pub probe_open: bool,
+    /// Optional ELF/AXF/OUT firmware path for symbols/DWARF/flash comparison.
+    pub elf: Option<String>,
+    /// Optional CMSIS-SVD path.
+    pub svd: Option<String>,
+    /// Variable expansion depth (default 3, max 5).
+    pub depth: Option<u8>,
 }
 
 impl Default for CallOptions {
@@ -76,6 +89,9 @@ impl Default for CallOptions {
             confirm: false,
             confirm_flash: false,
             probe_open: false,
+            elf: None,
+            svd: None,
+            depth: None,
         }
     }
 }
@@ -135,6 +151,24 @@ impl CallOptions {
         self.probe_open = probe_open;
         self
     }
+
+    #[must_use]
+    pub fn elf(mut self, elf: Option<String>) -> Self {
+        self.elf = elf;
+        self
+    }
+
+    #[must_use]
+    pub fn svd(mut self, svd: Option<String>) -> Self {
+        self.svd = svd;
+        self
+    }
+
+    #[must_use]
+    pub fn depth(mut self, depth: Option<u8>) -> Self {
+        self.depth = depth;
+        self
+    }
 }
 
 struct SessionRecord {
@@ -149,6 +183,10 @@ struct SessionRecord {
     last_stop_reason: Option<StopReason>,
     attach_only: bool,
     extra_warnings: Vec<String>,
+    elf_path: Option<PathBuf>,
+    elf_cache: Option<Arc<LoadedElf>>,
+    svd_path: Option<PathBuf>,
+    svd_cache: Option<Arc<SvdDevice>>,
 }
 
 impl SessionRecord {
@@ -921,6 +959,14 @@ impl Daemon {
             transport: descriptor.transport,
             description: descriptor.description,
         };
+        let (elf_path, elf_cache, svd_path, svd_cache) = match self.load_optional_artifacts(opts) {
+            Ok(artifacts) => artifacts,
+            Err(err) => {
+                let _ = backend_impl.disconnect();
+                self.leases.release(&probe_key, &session_id);
+                return Err(err);
+            }
+        };
         let record = SessionRecord {
             session_id: session_id.clone(),
             backend_kind: effective_backend,
@@ -933,6 +979,10 @@ impl Daemon {
             last_stop_reason: Some(stop.reason),
             attach_only: opts.attach_only,
             extra_warnings,
+            elf_path,
+            elf_cache,
+            svd_path,
+            svd_cache,
         };
         self.sessions.insert(session_id.clone(), record);
 
@@ -1160,6 +1210,13 @@ impl Daemon {
     }
 
     /// ## `state`
+    ///
+    /// Read a single-`stop_id` snapshot: core registers, fault registers,
+    /// exception frame, CFI stack trace, stack-top locals (when `--elf` is
+    /// loaded) and fault summary. If the target is running, returns
+    /// `run_state="running"`, `registers=null` and a warning instead of an
+    /// inconsistent snapshot. If `stop_id` or run state changes mid-read,
+    /// returns `MIXED_STOP_STATE` (exit 2).
     pub fn state(
         &mut self,
         backend: BackendKind,
@@ -1170,7 +1227,53 @@ impl Daemon {
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        let run_state = self.session(&session_id)?.run_state();
+        let run_before = self.session(&session_id)?.run_state();
+
+        if run_before == TargetRunState::Running {
+            let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
+                Ok(list) => list,
+                Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
+                Err(err) => return Err(err),
+            };
+            check_snapshot_state(self.session(&session_id)?, stop_before, run_before, "state")?;
+            let stop_after = self.session(&session_id)?.stop_id();
+            let stop_reason = self.session(&session_id)?.last_stop_reason;
+            let warning = "目标运行中，读取完整现场请先 halt".to_owned();
+            let warnings = vec![warning];
+            let meta = self.evidence_meta(&session_id)?;
+            check_elapsed(start, opts, "state")?;
+            let evidence = build_evidence(
+                &meta,
+                EvidenceData::Inline(json!({
+                    "state": "running",
+                    "run_state": "running",
+                    "stop_id": stop_after,
+                    "registers": null,
+                    "warnings": warnings,
+                })),
+                warnings.clone(),
+            )?;
+            return Ok(StateReport {
+                session_id,
+                stop_id: stop_after,
+                state: TargetRunState::Running,
+                run_state: TargetRunState::Running,
+                stop_reason,
+                registers: None,
+                fault_registers: None,
+                exception_frame: None,
+                breakpoints,
+                warnings,
+                elf_path: None,
+                svd_path: None,
+                pc_resolution: None,
+                stack_trace: None,
+                locals: Vec::new(),
+                fault_summary: None,
+                elf_check: None,
+                evidence,
+            });
+        }
 
         let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
             Ok(list) => list,
@@ -1178,63 +1281,188 @@ impl Daemon {
             Err(err) => return Err(err),
         };
 
-        let (registers, fault_registers, exception_frame) = if run_state == TargetRunState::Halted {
+        let (regs, fault_regs_opt, frame) = {
             let record = self.session_mut(&session_id)?;
             let regs = record.backend.read_core_registers()?;
+            check_snapshot_state(record, stop_before, run_before, "state")?;
             let fault = match record.backend.read_fault_registers() {
                 Ok(fault) => Some(fault),
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
+            check_snapshot_state(record, stop_before, run_before, "state")?;
             let frame = match record.backend.read_exception_frame() {
                 Ok(frame) => frame,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
-            (Some(regs), fault, frame)
-        } else {
-            (None, None, None)
+            check_snapshot_state(record, stop_before, run_before, "state")?;
+            (regs, fault, frame)
         };
 
-        let stop_after = self.session(&session_id)?.stop_id();
-        if stop_after != stop_before {
-            return Err(ErrorInfo::stale_stop_id(stop_before, stop_after));
+        let target = self.session(&session_id)?.target.clone();
+        let elf = self.ensure_elf(&session_id, opts)?;
+        let svd_pair = self.ensure_svd(Some(&session_id), opts, false)?;
+        let svd = svd_pair.as_ref().map(|(_, dev)| Arc::clone(dev));
+        let svd_path = svd_pair
+            .as_ref()
+            .map(|(path, _)| path.display().to_string());
+        let elf_path = elf
+            .as_ref()
+            .map(|e| e.image_info().path.display().to_string());
+
+        let fault_regs = fault_regs_opt.unwrap_or_default();
+        let mut extra_warnings = Vec::new();
+        if fault_regs_opt.is_none() {
+            extra_warnings.push("后端不支持故障寄存器读取，fault_registers 以 0 表示".to_owned());
         }
+
+        let (diagnosis, locals, elf_check) = {
+            let record = self.session_mut(&session_id)?;
+            let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
+                check_snapshot_state(record, stop_before, run_before, "state")?;
+                let data = record.backend.read_memory(addr, len)?;
+                check_snapshot_state(record, stop_before, run_before, "state")?;
+                Ok(data)
+            };
+            let diagnosis = ep_target::diagnose_fault(FaultDiagnosisInput {
+                registers: &regs,
+                fault: &fault_regs,
+                read_memory: &mut read_mem,
+                elf: elf.as_deref(),
+                svd: svd.as_deref(),
+                ram_base: target.ram_base,
+                ram_size: target.ram_size,
+            });
+            let elf_check = if let Some(elf) = &elf {
+                Some(elf.compare_flash(target.flash_base, target.flash_size, &mut read_mem)?)
+            } else {
+                None
+            };
+            let mut locals = Vec::new();
+            if let Some(elf) = &elf {
+                let top_pc = diagnosis
+                    .stack_trace
+                    .frames
+                    .first()
+                    .map(|f| f.pc)
+                    .unwrap_or(regs.pc & !1);
+                let names = elf.list_local_variables(top_pc);
+                let depth = opts.depth.unwrap_or(DEFAULT_VAR_DEPTH).min(MAX_VAR_DEPTH);
+                for name in names.into_iter().take(12) {
+                    let mut ctx = VariableReadContext {
+                        pc: top_pc,
+                        sp: regs.sp,
+                        frame_pointer: regs.r7,
+                        registers: Some(&regs),
+                        cfa: None,
+                        depth,
+                        read_memory: &mut read_mem,
+                    };
+                    if let Ok(value) = elf.read_variable(&name, &mut ctx) {
+                        locals.push(value);
+                    }
+                }
+            }
+            (diagnosis, locals, elf_check)
+        };
+
+        check_snapshot_state(self.session(&session_id)?, stop_before, run_before, "state")?;
+        let stop_after = self.session(&session_id)?.stop_id();
         let stop_reason = self.session(&session_id)?.last_stop_reason;
+
+        extra_warnings.extend(diagnosis.warnings.iter().cloned());
+        if let Some(check) = &elf_check {
+            for warning in &check.warnings {
+                if !extra_warnings.contains(warning) {
+                    extra_warnings.push(warning.clone());
+                }
+            }
+            if !check.elf_matches_target {
+                let detail = check
+                    .first_mismatch
+                    .as_ref()
+                    .map(|m| {
+                        format!(
+                            "first mismatch @0x{:08X} expected={} actual={}",
+                            m.address, m.expected_hex, m.actual_hex
+                        )
+                    })
+                    .unwrap_or_else(|| "no flash segment compared".to_owned());
+                extra_warnings.push(format!(
+                    "ELF_TARGET_MISMATCH: 目标 Flash 与 ELF 不一致（mismatches={}，{detail}）",
+                    check.mismatches_count
+                ));
+            }
+        }
+        let mut warnings = Vec::new();
+        for warning in &extra_warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
+
+        let fault_summary = Some(FaultSummary {
+            stop_id: stop_before,
+            active_fault: diagnosis.active_fault,
+            exception_name: diagnosis.exception.name.clone(),
+            exception_number: diagnosis.exception.number,
+            top_hypothesis_code: diagnosis.hypotheses.first().map(|h| h.code.clone()),
+            top_hypothesis_summary: diagnosis.hypotheses.first().map(|h| h.summary.clone()),
+            hypotheses_count: diagnosis.hypotheses.len(),
+        });
+        let pc_resolution = diagnosis.fault_location.current_pc_resolution.clone();
+        let stack_trace = Some(diagnosis.stack_trace.clone());
+
         let meta = self.evidence_meta(&session_id)?;
         check_elapsed(start, opts, "state")?;
-
-        let pc = registers.as_ref().map(|regs| regs.pc);
-        let fault_detected = fault_registers
-            .as_ref()
-            .is_some_and(ep_core::FaultRegisters::has_fault)
-            || stop_reason == Some(StopReason::HardFault);
-        let evidence = build_evidence(
-            &meta,
-            EvidenceData::Inline(json!({
-                "state": run_state,
-                "stop_reason": stop_reason,
-                "pc": pc,
-                "fault_detected": fault_detected,
-                "breakpoints": breakpoints,
-            })),
-            Vec::new(),
-        )?;
+        let data = json!({
+            "state": TargetRunState::Halted,
+            "run_state": TargetRunState::Halted,
+            "stop_id": stop_after,
+            "stop_reason": stop_reason,
+            "pc": regs.pc,
+            "fault_detected": diagnosis.active_fault,
+            "fault_summary": fault_summary,
+            "pc_resolution": pc_resolution,
+            "stack_trace": stack_trace,
+            "locals": locals,
+            "elf_path": elf_path,
+            "svd_path": svd_path,
+            "elf_check": elf_check,
+            "warnings": warnings,
+        });
+        let evidence =
+            self.build_evidence_auto(&meta, data, extra_warnings, "state snapshot evidence")?;
 
         Ok(StateReport {
             session_id,
             stop_id: stop_after,
-            state: run_state,
+            state: TargetRunState::Halted,
+            run_state: TargetRunState::Halted,
             stop_reason,
-            registers,
-            fault_registers,
-            exception_frame,
+            registers: Some(regs),
+            fault_registers: Some(fault_regs),
+            exception_frame: frame,
             breakpoints,
+            warnings,
+            elf_path,
+            svd_path,
+            pc_resolution,
+            stack_trace,
+            locals,
+            fault_summary,
+            elf_check,
             evidence,
         })
     }
 
     /// ## `diagnose`
+    ///
+    /// Evidence-first Cortex-M fault diagnosis under a single `stop_id`:
+    /// bit-decoded CFSR/HFSR/DFSR, hardware exception frame, stacked PC/LR
+    /// source mapping, CFI stack trace, BFAR/MMFAR SVD lookup and at most
+    /// three ranked hypotheses with concrete next-step CLI commands.
     pub fn diagnose(
         &mut self,
         backend: BackendKind,
@@ -1245,8 +1473,8 @@ impl Daemon {
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        let run_state = self.session(&session_id)?.run_state();
-        if run_state != TargetRunState::Halted {
+        let run_before = self.session(&session_id)?.run_state();
+        if run_before != TargetRunState::Halted {
             return Err(ErrorInfo::new(
                 codes::TARGET_RUNNING,
                 ErrorCategory::Target,
@@ -1260,61 +1488,448 @@ impl Daemon {
         let (registers, fault_registers, exception_frame) = {
             let record = self.session_mut(&session_id)?;
             let regs = record.backend.read_core_registers()?;
+            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
             let fault = match record.backend.read_fault_registers() {
                 Ok(fault) => fault,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => {
                     extra_warnings
                         .push("后端不支持故障寄存器读取，fault_registers 以 0 表示".to_owned());
-                    ep_core::FaultRegisters::default()
+                    FaultRegisters::default()
                 }
                 Err(err) => return Err(err),
             };
+            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
             let frame = match record.backend.read_exception_frame() {
                 Ok(frame) => frame,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
+            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
             (regs, fault, frame)
         };
 
+        let target = self.session(&session_id)?.target.clone();
+        let elf = self.ensure_elf(&session_id, opts)?;
+        let svd_pair = self.ensure_svd(Some(&session_id), opts, false)?;
+        let svd = svd_pair.as_ref().map(|(_, dev)| Arc::clone(dev));
+        let svd_path = svd_pair
+            .as_ref()
+            .map(|(path, _)| path.display().to_string());
+        let elf_path = elf
+            .as_ref()
+            .map(|e| e.image_info().path.display().to_string());
+
+        let (diagnosis, elf_check) = {
+            let record = self.session_mut(&session_id)?;
+            let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
+                check_snapshot_state(record, stop_before, run_before, "diagnose")?;
+                let data = record.backend.read_memory(addr, len)?;
+                check_snapshot_state(record, stop_before, run_before, "diagnose")?;
+                Ok(data)
+            };
+            let diagnosis = ep_target::diagnose_fault(FaultDiagnosisInput {
+                registers: &registers,
+                fault: &fault_registers,
+                read_memory: &mut read_mem,
+                elf: elf.as_deref(),
+                svd: svd.as_deref(),
+                ram_base: target.ram_base,
+                ram_size: target.ram_size,
+            });
+            let elf_check = if let Some(elf) = &elf {
+                Some(elf.compare_flash(target.flash_base, target.flash_size, &mut read_mem)?)
+            } else {
+                None
+            };
+            (diagnosis, elf_check)
+        };
+
+        check_snapshot_state(
+            self.session(&session_id)?,
+            stop_before,
+            run_before,
+            "diagnose",
+        )?;
         let stop_after = self.session(&session_id)?.stop_id();
-        if stop_after != stop_before {
-            return Err(ErrorInfo::stale_stop_id(stop_before, stop_after));
-        }
         let stop_reason = self.session(&session_id)?.last_stop_reason;
+
+        extra_warnings.extend(diagnosis.warnings.iter().cloned());
+        if let Some(check) = &elf_check {
+            for warning in &check.warnings {
+                if !extra_warnings.contains(warning) {
+                    extra_warnings.push(warning.clone());
+                }
+            }
+            if !check.elf_matches_target {
+                extra_warnings.push(format!(
+                    "ELF_TARGET_MISMATCH: 目标 Flash 与 ELF 不一致（mismatches={}）",
+                    check.mismatches_count
+                ));
+            }
+        }
+        let mut warnings = Vec::new();
+        for warning in &extra_warnings {
+            if !warnings.contains(warning) {
+                warnings.push(warning.clone());
+            }
+        }
+
+        let fault_detected = diagnosis.active_fault;
         let meta = self.evidence_meta(&session_id)?;
         check_elapsed(start, opts, "diagnose")?;
+        let data = json!({
+            "fault_detected": fault_detected,
+            "active_fault": diagnosis.active_fault,
+            "stop_id": stop_after,
+            "pc": registers.pc,
+            "cfsr": format!("0x{:08X}", fault_registers.cfsr),
+            "hfsr": format!("0x{:08X}", fault_registers.hfsr),
+            "bfar": format!("0x{:08X}", fault_registers.bfar),
+            "exception_frame_present": diagnosis.exception_frame.is_some(),
+            "diagnosis": diagnosis,
+            "elf_check": elf_check,
+            "warnings": warnings,
+        });
+        let evidence =
+            self.build_evidence_auto(&meta, data, extra_warnings, "diagnose evidence")?;
 
-        let fault_detected = fault_registers.has_fault()
-            || stop_reason == Some(StopReason::HardFault)
-            || exception_frame.is_some();
-        let evidence = build_evidence(
-            &meta,
-            EvidenceData::Inline(json!({
-                "fault_detected": fault_detected,
-                "stop_id": stop_after,
-                "pc": registers.pc,
-                "cfsr": format!("0x{:08X}", fault_registers.cfsr),
-                "hfsr": format!("0x{:08X}", fault_registers.hfsr),
-                "bfar": format!("0x{:08X}", fault_registers.bfar),
-                "exception_frame_present": exception_frame.is_some(),
-            })),
-            extra_warnings,
-        )?;
-
+        let report_frame =
+            exception_frame.or_else(|| diagnosis.exception_frame.as_ref().map(|f| f.frame));
         Ok(DiagnoseReport {
             session_id,
             stop_id: stop_after,
-            state: run_state,
+            state: TargetRunState::Halted,
+            run_state: TargetRunState::Halted,
             stop_reason,
             fault_detected,
+            active_fault: diagnosis.active_fault,
             fault_registers,
-            exception_frame,
+            exception_frame: report_frame,
             pc: Some(registers.pc),
-            note: "M0 仅返回原始故障寄存器与异常栈帧；逐位解码、PC→源码行与排序假设将在 M2 实现"
-                .to_owned(),
+            note: diagnosis.summary.clone(),
+            diagnosis: Some(diagnosis),
+            elf_path,
+            svd_path,
+            elf_check,
+            warnings,
             evidence,
         })
+    }
+
+    /// ## `symbol` (with session; offline path is handled directly by CLI)
+    pub fn symbol(
+        &mut self,
+        backend: BackendKind,
+        name: Option<String>,
+        address: Option<u32>,
+        opts: &CallOptions,
+    ) -> Result<SymbolReport, ErrorInfo> {
+        timeout_guard(opts, "symbol")?;
+        match (&name, address) {
+            (Some(_), Some(_)) | (None, None) => {
+                return Err(ErrorInfo::invalid_argument_with_next(
+                    "symbol 必须且只能指定 --name <SYMBOL> 或 --address <HEX> 之一",
+                    "示例：embedpilot symbol --elf build/app.axf --name main --json",
+                ));
+            }
+            _ => {}
+        }
+        let session_id = self.resolve_session(backend, opts)?;
+        self.ensure_lease(&session_id)?;
+        let Some(elf) = self.ensure_elf(&session_id, opts)? else {
+            return Err(ErrorInfo::invalid_argument_with_next(
+                "symbol 需要 --elf 指定 ELF/AXF 文件",
+                "示例：embedpilot symbol --elf build/app.axf --name main --json",
+            ));
+        };
+        let stop_before = self.session(&session_id)?.stop_id();
+        let run_before = self.session(&session_id)?.run_state();
+        let target = self.session(&session_id)?.target.clone();
+
+        let (query, symbol, resolution) = if let Some(name) = &name {
+            let Some(sym) = elf.find_symbol(name).cloned() else {
+                return Err(ErrorInfo::symbol_not_found(name));
+            };
+            let resolution = elf.resolve_address(sym.address & !1);
+            (format!("name:{name}"), Some(sym), resolution)
+        } else {
+            let addr = address.unwrap_or(0);
+            let resolution = elf.resolve_address(addr);
+            (
+                format!("address:0x{addr:08X}"),
+                resolution.symbol.clone(),
+                resolution,
+            )
+        };
+
+        let mut warnings = resolution.warnings.clone();
+        let mut elf_check = None;
+        if run_before == TargetRunState::Halted {
+            let record = self.session_mut(&session_id)?;
+            let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
+                check_snapshot_state(record, stop_before, run_before, "symbol")?;
+                let data = record.backend.read_memory(addr, len)?;
+                check_snapshot_state(record, stop_before, run_before, "symbol")?;
+                Ok(data)
+            };
+            let report = elf.compare_flash(target.flash_base, target.flash_size, &mut read_mem)?;
+            for w in &report.warnings {
+                if !warnings.contains(w) {
+                    warnings.push(w.clone());
+                }
+            }
+            elf_check = Some(report);
+            check_snapshot_state(
+                self.session(&session_id)?,
+                stop_before,
+                run_before,
+                "symbol",
+            )?;
+        } else {
+            warnings.push("目标运行中，跳过 elf_matches_target 检查；请先 halt".to_owned());
+        }
+        let stop_after = self.session(&session_id)?.stop_id();
+        let elf_path = elf.image_info().path.display().to_string();
+        Ok(SymbolReport {
+            elf_path,
+            query,
+            name,
+            address,
+            symbol_offset: Some(resolution.symbol_offset),
+            symbol,
+            function: resolution.function,
+            location: resolution.location.clone(),
+            line_info_available: resolution.line_info_available,
+            inline_frames: resolution
+                .location
+                .map(|loc| loc.inline_frames)
+                .unwrap_or_default(),
+            warnings,
+            session_id: Some(session_id),
+            stop_id: Some(stop_after),
+            elf_check,
+        })
+    }
+
+    /// ## `periph` (online read + SVD field decoding)
+    pub fn periph_read(
+        &mut self,
+        backend: BackendKind,
+        peripheral_name: &str,
+        register_name: Option<&str>,
+        opts: &CallOptions,
+    ) -> Result<PeriphReadReport, ErrorInfo> {
+        timeout_guard(opts, "periph")?;
+        let session_id = self.resolve_session(backend, opts)?;
+        self.ensure_lease(&session_id)?;
+        let stop_before = self.session(&session_id)?.stop_id();
+        let run_before = self.session(&session_id)?.run_state();
+        if run_before != TargetRunState::Halted {
+            return Err(ErrorInfo::new(
+                codes::TARGET_RUNNING,
+                ErrorCategory::Target,
+                "目标正在运行，无法稳定读取外设寄存器",
+            )
+            .retryable(true)
+            .next_action("先执行 `embedpilot halt` 再执行 `embedpilot periph`"));
+        }
+
+        let Some((svd_path, svd)) = self.ensure_svd(Some(&session_id), opts, true)? else {
+            return Err(ErrorInfo::svd_not_found(
+                "未找到可用的 SVD 文件",
+                "用 --svd <FILE> 指定 SVD 文件，或设置环境变量 EMBEDPILOT_SVD / EMBEDPILOT_CMSIS_PACK_DIR",
+            ));
+        };
+        let Some(periph) = find_peripheral(&svd, peripheral_name) else {
+            return Err(ErrorInfo::peripheral_not_found(peripheral_name));
+        };
+        let periph = periph.clone();
+        let mut warnings = Vec::new();
+        let selected_regs: Vec<_> = if let Some(reg_name) = register_name {
+            let Some(reg) = find_register(&periph, reg_name) else {
+                return Err(ErrorInfo::register_not_found(&periph.name, reg_name));
+            };
+            vec![reg.clone()]
+        } else {
+            if periph.registers.len() > 32 {
+                warnings.push(format!(
+                    "外设 `{}` 共有 {} 个寄存器，单次最多读取 32 个（已截断）",
+                    periph.name,
+                    periph.registers.len()
+                ));
+            }
+            periph.registers.iter().take(32).cloned().collect()
+        };
+
+        let mut values = Vec::with_capacity(selected_regs.len());
+        for reg in &selected_regs {
+            let address = periph.base_address.wrapping_add(reg.address_offset);
+            let byte_len = (usize::from(reg.size_bits.max(8)) / 8).clamp(1, 4);
+            let read_result = {
+                let record = self.session_mut(&session_id)?;
+                check_snapshot_state(record, stop_before, run_before, "periph")?;
+                let res = record.backend.read_memory(address, byte_len);
+                check_snapshot_state(record, stop_before, run_before, "periph")?;
+                res
+            };
+            match read_result {
+                Ok(bytes) => {
+                    let mut buf = [0u8; 4];
+                    for (i, b) in bytes.iter().take(4).enumerate() {
+                        buf[i] = *b;
+                    }
+                    let raw = u32::from_le_bytes(buf);
+                    let decoded = decode_register(reg, raw);
+                    values.push(PeriphRegisterValue {
+                        name: reg.name.clone(),
+                        address,
+                        address_offset: reg.address_offset,
+                        raw_value: Some(raw),
+                        raw_hex: Some(format!("0x{raw:08X}")),
+                        decoded: Some(decoded),
+                        read_error: None,
+                    });
+                }
+                Err(err) => {
+                    if selected_regs.len() == 1 {
+                        return Err(err);
+                    }
+                    warnings.push(format!(
+                        "读取寄存器 `{}.{}` @0x{address:08X} 失败：{}",
+                        periph.name, reg.name, err.message
+                    ));
+                    values.push(PeriphRegisterValue {
+                        name: reg.name.clone(),
+                        address,
+                        address_offset: reg.address_offset,
+                        raw_value: None,
+                        raw_hex: None,
+                        decoded: None,
+                        read_error: Some(err.message),
+                    });
+                }
+            }
+        }
+        check_snapshot_state(
+            self.session(&session_id)?,
+            stop_before,
+            run_before,
+            "periph",
+        )?;
+        let stop_after = self.session(&session_id)?.stop_id();
+        let meta = self.evidence_meta(&session_id)?;
+        let data = json!({
+            "stop_id": stop_after,
+            "svd_file": svd_path.display().to_string(),
+            "peripheral": periph.name,
+            "base_address": periph.base_address,
+            "registers": values,
+            "warnings": warnings,
+        });
+        let evidence =
+            self.build_evidence_auto(&meta, data, warnings.clone(), "periph read evidence")?;
+        Ok(PeriphReadReport {
+            session_id: Some(session_id),
+            stop_id: Some(stop_after),
+            svd_file: svd_path.display().to_string(),
+            peripheral: periph.name,
+            base_address: periph.base_address,
+            registers: values,
+            warnings,
+            evidence: Some(evidence),
+        })
+    }
+
+    /// Test/debug-only hook for FakeBackend fault injection and mixed-state
+    /// simulation. Never touches real probes.
+    pub fn debug_fake_hook(
+        &mut self,
+        params: FakeHookParams,
+    ) -> Result<serde_json::Value, ErrorInfo> {
+        let session_id = if let Some(id) = params.session.clone() {
+            id
+        } else {
+            match self.sessions.len() {
+                0 => return Err(ErrorInfo::not_connected()),
+                1 => self
+                    .sessions
+                    .keys()
+                    .next()
+                    .expect("sessions.len() == 1")
+                    .clone(),
+                _ => return Err(ErrorInfo::session_required()),
+            }
+        };
+        let record = self.session_mut(&session_id)?;
+        if record.backend_kind != BackendKind::Fake {
+            return Err(ErrorInfo::unsupported_capability("debug_fake_hook"));
+        }
+        let fake = record
+            .backend
+            .as_any_mut()
+            .and_then(|any| any.downcast_mut::<FakeBackend>())
+            .ok_or_else(|| ErrorInfo::unsupported_capability("debug_fake_hook"))?;
+        match params.action.as_str() {
+            "inject_fault" => {
+                let mode = match params.mode.as_deref().unwrap_or("preciserr_bfar") {
+                    "preciserr_bfar" | "busfault" => HardFaultMode::PreciserrBfar,
+                    "divzero" | "div_by_zero" | "divide_by_zero" => HardFaultMode::DivideByZero,
+                    "invstate" => HardFaultMode::UsageFaultInvState,
+                    "undefinstr" | "undef" => HardFaultMode::UsageFaultUndefInstr,
+                    "invpc" => HardFaultMode::UsageFaultInvPc,
+                    "nocp" => HardFaultMode::UsageFaultNoCp,
+                    "unaligned" => HardFaultMode::Unaligned,
+                    "stacking_error" | "stkerr" => HardFaultMode::StackingError,
+                    "memmanage" | "mmarvalid" => HardFaultMode::MemManageMmarValid,
+                    "forced_only" => HardFaultMode::ForcedOnly,
+                    "none" => HardFaultMode::None,
+                    other => {
+                        return Err(ErrorInfo::invalid_argument(format!(
+                            "未知故障模式 `{other}`"
+                        )));
+                    }
+                };
+                let mut scenario = FaultScenario::from_mode(mode);
+                scenario.stacked_pc = params.stacked_pc;
+                scenario.stacked_lr = params.stacked_lr;
+                scenario.bfar = params.bfar;
+                scenario.mmfar = params.mmfar;
+                scenario.ccr = params.ccr;
+                scenario.cpacr = params.cpacr;
+                scenario.shcsr = params.shcsr;
+                if let Some(n) = params.exception_number {
+                    scenario.exception_number = n;
+                }
+                if let Some(v) = params.use_psp {
+                    scenario.use_psp = v;
+                }
+                if let Some(v) = params.extended_fp {
+                    scenario.extended_fp = v;
+                }
+                let stop = fake.inject_fault_scenario(&scenario)?;
+                if let Some(rec) = self.sessions.get_mut(&session_id) {
+                    rec.last_stop_reason = Some(stop.reason);
+                }
+                Ok(json!({
+                    "stop_id": stop.stop_id,
+                    "reason": stop.reason,
+                    "pc": stop.pc,
+                }))
+            }
+            "bump_stop_id_after_reads" => {
+                fake.arm_stop_id_bump_after_reads(params.reads.unwrap_or(1));
+                Ok(
+                    json!({ "armed": "bump_stop_id_after_reads", "reads": params.reads.unwrap_or(1) }),
+                )
+            }
+            "resume_after_reads" => {
+                fake.arm_resume_after_reads(params.reads.unwrap_or(1));
+                Ok(json!({ "armed": "resume_after_reads", "reads": params.reads.unwrap_or(1) }))
+            }
+            other => Err(ErrorInfo::invalid_argument(format!(
+                "未知 fake hook 动作 `{other}`"
+            ))),
+        }
     }
 
     /// ## `read-mem`
@@ -1924,6 +2539,10 @@ impl Daemon {
             last_stop_reason: Some(connect_info.stop.reason),
             attach_only: opts.attach_only,
             extra_warnings: Vec::new(),
+            elf_path: None,
+            elf_cache: None,
+            svd_path: None,
+            svd_cache: None,
         };
         self.sessions.insert(session_id.clone(), record);
         Ok(session_id)
@@ -1944,6 +2563,148 @@ impl Daemon {
     fn ensure_lease(&mut self, session_id: &SessionId) -> Result<(), ErrorInfo> {
         let probe_key = self.session(session_id)?.probe_key.clone();
         self.leases.renew(&probe_key, session_id).map(|_| ())
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn load_optional_artifacts(
+        &self,
+        opts: &CallOptions,
+    ) -> Result<
+        (
+            Option<PathBuf>,
+            Option<Arc<LoadedElf>>,
+            Option<PathBuf>,
+            Option<Arc<SvdDevice>>,
+        ),
+        ErrorInfo,
+    > {
+        let elf_path = opts.elf.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (elf_path, elf_cache) = if let Some(raw) = elf_path {
+            let loaded = load_elf_file(Path::new(raw))?;
+            let path = loaded.image_info().path.clone();
+            (Some(path), Some(Arc::new(loaded)))
+        } else {
+            (None, None)
+        };
+        let svd_raw = opts.svd.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let (svd_path, svd_cache) = if let Some(raw) = svd_raw {
+            let path = PathBuf::from(raw);
+            let dev = load_svd_file(&path)?;
+            let canonical = fs::canonicalize(&path).unwrap_or(path);
+            (Some(canonical), Some(Arc::new(dev)))
+        } else {
+            (None, None)
+        };
+        Ok((elf_path, elf_cache, svd_path, svd_cache))
+    }
+
+    fn ensure_elf(
+        &mut self,
+        session_id: &SessionId,
+        opts: &CallOptions,
+    ) -> Result<Option<Arc<LoadedElf>>, ErrorInfo> {
+        let requested = opts
+            .elf
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let record = self.session_mut(session_id)?;
+        if let Some(raw) = requested {
+            let path = PathBuf::from(&raw);
+            let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+            let needs_reload =
+                record.elf_path.as_ref() != Some(&canonical) || record.elf_cache.is_none();
+            if needs_reload {
+                let loaded = load_elf_file(&path)?;
+                record.elf_path = Some(loaded.image_info().path.clone());
+                record.elf_cache = Some(Arc::new(loaded));
+            }
+            return Ok(record.elf_cache.clone());
+        }
+        Ok(record.elf_cache.clone())
+    }
+
+    fn ensure_svd(
+        &mut self,
+        session_id: Option<&SessionId>,
+        opts: &CallOptions,
+        required: bool,
+    ) -> Result<Option<(PathBuf, Arc<SvdDevice>)>, ErrorInfo> {
+        let requested = opts
+            .svd
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        if let Some(raw) = requested {
+            let path = PathBuf::from(&raw);
+            if let Some(sid) = session_id {
+                let record = self.session_mut(sid)?;
+                let canonical = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                if record.svd_path.as_ref() != Some(&canonical) || record.svd_cache.is_none() {
+                    let dev = load_svd_file(&path)?;
+                    record.svd_path = Some(canonical);
+                    record.svd_cache = Some(Arc::new(dev));
+                }
+                let cache = record.svd_cache.clone();
+                let stored_path = record.svd_path.clone().unwrap_or(path);
+                return Ok(cache.map(|dev| (stored_path, dev)));
+            }
+            let dev = Arc::new(load_svd_file(&path)?);
+            return Ok(Some((path, dev)));
+        }
+        if let Some(sid) = session_id {
+            let record = self.session(sid)?;
+            if let (Some(path), Some(cache)) = (&record.svd_path, &record.svd_cache) {
+                return Ok(Some((path.clone(), Arc::clone(cache))));
+            }
+        }
+        let env_configured = std::env::var("EMBEDPILOT_SVD")
+            .ok()
+            .is_some_and(|v| !v.trim().is_empty())
+            || std::env::var("EMBEDPILOT_CMSIS_PACK_DIR")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+        if !env_configured && !required {
+            return Ok(None);
+        }
+        let target_part = opts.target.as_deref().unwrap_or("GD32F303VE");
+        let resolved = match resolve_svd_path(None, Some(target_part)) {
+            Ok(path) => path,
+            Err(err) if !required => {
+                let _ = err;
+                return Ok(None);
+            }
+            Err(err) => return Err(err),
+        };
+        let dev = Arc::new(load_svd_file(&resolved)?);
+        if let Some(sid) = session_id {
+            if let Some(record) = self.sessions.get_mut(sid) {
+                record.svd_path = Some(resolved.clone());
+                record.svd_cache = Some(Arc::clone(&dev));
+            }
+        }
+        Ok(Some((resolved, dev)))
+    }
+
+    fn build_evidence_auto(
+        &mut self,
+        meta: &EvidenceMeta,
+        value: serde_json::Value,
+        extra_warnings: Vec<String>,
+        summary: &str,
+    ) -> Result<Evidence, ErrorInfo> {
+        let bytes = serde_json::to_vec(&value)
+            .map_err(|err| ErrorInfo::internal(format!("evidence 序列化失败：{err}")))?;
+        if bytes.len() > ep_core::MAX_INLINE_DATA_BYTES {
+            let artifact = self
+                .artifacts
+                .store_bytes(summary.to_owned(), Some("json"), &bytes)?;
+            build_evidence(meta, EvidenceData::Artifact(artifact), extra_warnings)
+        } else {
+            build_evidence(meta, EvidenceData::Inline(value), extra_warnings)
+        }
     }
 
     fn evidence_meta(&self, session_id: &SessionId) -> Result<EvidenceMeta, ErrorInfo> {
@@ -1967,6 +2728,57 @@ impl Daemon {
             warnings,
         })
     }
+}
+
+fn check_snapshot_state(
+    record: &SessionRecord,
+    stop_before: StopId,
+    run_before: TargetRunState,
+    label: &str,
+) -> Result<(), ErrorInfo> {
+    let stop_after = record.stop_id();
+    let run_after = record.run_state();
+    if stop_after != stop_before || run_after != run_before {
+        return Err(ErrorInfo::mixed_stop_state(
+            stop_before,
+            stop_after,
+            run_after != run_before,
+            &format!("{label} 抓取期间目标状态发生变化"),
+        ));
+    }
+    Ok(())
+}
+
+/// Parameters for the test-only `debug_fake_hook` RPC.
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct FakeHookParams {
+    pub action: String,
+    #[serde(default)]
+    pub session: Option<SessionId>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub stacked_pc: Option<u32>,
+    #[serde(default)]
+    pub stacked_lr: Option<u32>,
+    #[serde(default)]
+    pub bfar: Option<u32>,
+    #[serde(default)]
+    pub mmfar: Option<u32>,
+    #[serde(default)]
+    pub ccr: Option<u32>,
+    #[serde(default)]
+    pub cpacr: Option<u32>,
+    #[serde(default)]
+    pub shcsr: Option<u32>,
+    #[serde(default)]
+    pub exception_number: Option<u16>,
+    #[serde(default)]
+    pub use_psp: Option<bool>,
+    #[serde(default)]
+    pub extended_fp: Option<bool>,
+    #[serde(default)]
+    pub reads: Option<usize>,
 }
 
 fn probe_key_for(kind: BackendKind, serial: Option<&str>) -> String {

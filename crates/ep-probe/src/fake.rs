@@ -5,6 +5,7 @@
 //! halt/running state, breakpoints, HardFault injection and a dropped-data flag.
 //! It never touches real USB or hardware.
 
+use std::any::Any;
 use std::time::Duration;
 
 use ep_core::{
@@ -32,6 +33,135 @@ pub const DEFAULT_RESET_HANDLER: u32 = 0x0800_0400;
 
 /// EXC_RETURN value: return to Thread mode using MSP with a basic stack frame.
 pub const EXC_RETURN_THREAD_MSP: u32 = 0xFFFF_FFF9;
+/// EXC_RETURN value: return to Thread mode using PSP with a basic stack frame.
+pub const EXC_RETURN_THREAD_PSP: u32 = 0xFFFF_FFFD;
+/// EXC_RETURN value: return to Thread mode using MSP with an extended FPU frame.
+pub const EXC_RETURN_THREAD_MSP_FP: u32 = 0xFFFF_FFE9;
+/// EXC_RETURN value: return to Thread mode using PSP with an extended FPU frame.
+pub const EXC_RETURN_THREAD_PSP_FP: u32 = 0xFFFF_FFED;
+
+/// Simulated SCS address range mapped into `FakeBackend::read_memory/write_memory`.
+pub const FAKE_SCS_BASE: u32 = 0xE000_ED00;
+pub const FAKE_SCS_SIZE: usize = 0x100;
+/// Simulated peripheral address range (GD32 APB/AHB window) for `periph` demos/tests.
+pub const FAKE_PERIPH_BASE: u32 = 0x4000_0000;
+pub const FAKE_PERIPH_SIZE: usize = 0x0010_0000;
+
+/// Fault scenarios injectable into [`FakeBackend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HardFaultMode {
+    /// Precise bus error with valid BFAR.
+    PreciserrBfar,
+    /// UsageFault DIVBYZERO escalated to HardFault.
+    DivideByZero,
+    /// UsageFault INVSTATE (Thumb bit error).
+    UsageFaultInvState,
+    /// UsageFault UNDEFINSTR.
+    UsageFaultUndefInstr,
+    /// UsageFault INVPC.
+    UsageFaultInvPc,
+    /// UsageFault NOCP (FPU/coprocessor disabled).
+    UsageFaultNoCp,
+    /// UsageFault UNALIGNED.
+    Unaligned,
+    /// BusFault STKERR (exception stacking error).
+    StackingError,
+    /// MemManage DACCVIOL + MMARVALID.
+    MemManageMmarValid,
+    /// Only HFSR.FORCED set (no CFSR status bits).
+    ForcedOnly,
+    /// No fault registers / thread mode.
+    None,
+}
+
+/// Rich fault injection scenario for [`FakeBackend::inject_fault_scenario`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FaultScenario {
+    pub mode: HardFaultMode,
+    pub stacked_pc: Option<u32>,
+    pub stacked_lr: Option<u32>,
+    pub bfar: Option<u32>,
+    pub mmfar: Option<u32>,
+    pub ccr: Option<u32>,
+    pub cpacr: Option<u32>,
+    pub shcsr: Option<u32>,
+    pub exception_number: u16,
+    pub use_psp: bool,
+    pub extended_fp: bool,
+}
+
+impl Default for FaultScenario {
+    fn default() -> Self {
+        Self {
+            mode: HardFaultMode::PreciserrBfar,
+            stacked_pc: None,
+            stacked_lr: None,
+            bfar: None,
+            mmfar: None,
+            ccr: None,
+            cpacr: None,
+            shcsr: None,
+            exception_number: 3,
+            use_psp: false,
+            extended_fp: false,
+        }
+    }
+}
+
+impl FaultScenario {
+    pub fn from_mode(mode: HardFaultMode) -> Self {
+        Self {
+            mode,
+            exception_number: if mode == HardFaultMode::None { 0 } else { 3 },
+            ..Self::default()
+        }
+    }
+
+    pub fn stacked_pc(mut self, pc: u32) -> Self {
+        self.stacked_pc = Some(pc);
+        self
+    }
+
+    pub fn stacked_lr(mut self, lr: u32) -> Self {
+        self.stacked_lr = Some(lr);
+        self
+    }
+
+    pub fn bfar(mut self, bfar: u32) -> Self {
+        self.bfar = Some(bfar);
+        self
+    }
+
+    pub fn mmfar(mut self, mmfar: u32) -> Self {
+        self.mmfar = Some(mmfar);
+        self
+    }
+
+    pub fn ccr(mut self, ccr: u32) -> Self {
+        self.ccr = Some(ccr);
+        self
+    }
+
+    pub fn cpacr(mut self, cpacr: u32) -> Self {
+        self.cpacr = Some(cpacr);
+        self
+    }
+
+    pub fn shcsr(mut self, shcsr: u32) -> Self {
+        self.shcsr = Some(shcsr);
+        self
+    }
+
+    pub fn use_psp(mut self, use_psp: bool) -> Self {
+        self.use_psp = use_psp;
+        self
+    }
+
+    pub fn extended_fp(mut self, extended_fp: bool) -> Self {
+        self.extended_fp = extended_fp;
+        self
+    }
+}
 
 /// Configuration for [`FakeBackend`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -89,6 +219,8 @@ impl Default for HardFaultInjection {
 enum MemoryRegion {
     Flash,
     Ram,
+    Peripheral,
+    Scs,
 }
 
 /// Cortex-M virtual probe backend.
@@ -100,12 +232,16 @@ pub struct FakeBackend {
     stop_id: StopId,
     last_stop_reason: Option<StopReason>,
     registers: CoreRegisters,
-    fault: FaultRegisters,
     exception_frame: Option<ExceptionFrame>,
     flash: Vec<u8>,
     ram: Vec<u8>,
+    peripheral: Vec<u8>,
+    scs: Vec<u8>,
     breakpoints: Vec<u32>,
     dropped_data: bool,
+    stop_id_bump_on_read: Option<usize>,
+    resume_on_read: Option<usize>,
+    read_hook_counter: usize,
 }
 
 impl Default for FakeBackend {
@@ -146,6 +282,8 @@ impl FakeBackend {
     pub fn with_config(config: FakeConfig) -> Self {
         let flash = vec![0u8; config.target.flash_size as usize];
         let ram = vec![0u8; config.target.ram_size as usize];
+        let peripheral = vec![0u8; FAKE_PERIPH_SIZE];
+        let scs = vec![0u8; FAKE_SCS_SIZE];
         let mut backend = Self {
             config,
             connected: false,
@@ -153,15 +291,75 @@ impl FakeBackend {
             stop_id: StopId::ZERO,
             last_stop_reason: None,
             registers: CoreRegisters::default(),
-            fault: FaultRegisters::default(),
             exception_frame: None,
             flash,
             ram,
+            peripheral,
+            scs,
             breakpoints: Vec::new(),
             dropped_data: false,
+            stop_id_bump_on_read: None,
+            resume_on_read: None,
+            read_hook_counter: 0,
         };
         backend.init_vector_table();
+        backend.init_scs_defaults();
         backend
+    }
+
+    fn init_scs_defaults(&mut self) {
+        // CPUID: Cortex-M4 r0p1 (0x410FC241).
+        self.write_scs_u32(0x00, 0x410F_C241);
+        // VTOR: flash base.
+        self.write_scs_u32(0x08, self.config.target.flash_base);
+        // CCR: STKALIGN enabled, DIV_0_TRP disabled by default.
+        self.write_scs_u32(0x14, 0x0000_0200);
+        // ICSR / SHCSR / CPACR default 0.
+        self.write_scs_u32(0x04, 0);
+        self.write_scs_u32(0x24, 0);
+        self.write_scs_u32(0x88, 0);
+    }
+
+    fn write_scs_u32(&mut self, offset: usize, value: u32) {
+        if let Some(slice) = self.scs.get_mut(offset..offset + 4) {
+            slice.copy_from_slice(&value.to_le_bytes());
+        }
+    }
+
+    fn read_scs_u32(&self, offset: usize) -> u32 {
+        self.scs
+            .get(offset..offset + 4)
+            .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+            .unwrap_or(0)
+    }
+
+    fn maybe_fire_read_hook(&mut self) {
+        self.read_hook_counter = self.read_hook_counter.saturating_add(1);
+        if let Some(threshold) = self.stop_id_bump_on_read {
+            if self.read_hook_counter >= threshold {
+                self.stop_id_bump_on_read = None;
+                self.stop_id = self.stop_id.next();
+            }
+        }
+        if let Some(threshold) = self.resume_on_read {
+            if self.read_hook_counter >= threshold {
+                self.resume_on_read = None;
+                self.run_state = TargetRunState::Running;
+            }
+        }
+    }
+
+    /// Test hook: bump `stop_id` after `reads` backend read calls (simulates
+    /// target changing generation mid-snapshot).
+    pub fn arm_stop_id_bump_after_reads(&mut self, reads: usize) {
+        self.stop_id_bump_on_read = Some(reads.max(1));
+        self.read_hook_counter = 0;
+    }
+
+    /// Test hook: switch target to running after `reads` backend read calls.
+    pub fn arm_resume_after_reads(&mut self, reads: usize) {
+        self.resume_on_read = Some(reads.max(1));
+        self.read_hook_counter = 0;
     }
 
     /// Initialize the Cortex-M vector table at the start of Flash:
@@ -200,6 +398,8 @@ impl FakeBackend {
         let len = match region {
             MemoryRegion::Flash => self.flash.len(),
             MemoryRegion::Ram => self.ram.len(),
+            MemoryRegion::Peripheral => self.peripheral.len(),
+            MemoryRegion::Scs => self.scs.len(),
         };
         if offset < len {
             Some(offset)
@@ -254,9 +454,16 @@ impl FakeBackend {
         self.dropped_data
     }
 
-    /// Test helper: snapshot of current fault status registers.
+    /// Test helper: snapshot of current fault status registers (from SCS memory).
     pub fn fault_registers(&self) -> FaultRegisters {
-        self.fault
+        FaultRegisters {
+            cfsr: self.read_scs_u32(0x28),
+            hfsr: self.read_scs_u32(0x2C),
+            dfsr: self.read_scs_u32(0x30),
+            mmfar: self.read_scs_u32(0x34),
+            bfar: self.read_scs_u32(0x38),
+            afsr: self.read_scs_u32(0x3C),
+        }
     }
 
     /// Test helper: snapshot of the stacked exception frame, if any.
@@ -275,13 +482,93 @@ impl FakeBackend {
         &mut self,
         injection: HardFaultInjection,
     ) -> Result<StopInfo, ErrorInfo> {
+        let pc = self.registers.pc;
+        let lr = self.registers.lr;
+        self.inject_fault_internal(injection, pc, lr, None, None, None, 3, false, false)
+    }
+
+    /// Test helper: inject a HardFault with explicit fault register values and
+    /// a custom stacked PC/LR (for mapping fault PC to a real function).
+    pub fn inject_hardfault_at(
+        &mut self,
+        injection: HardFaultInjection,
+        stacked_pc: u32,
+        stacked_lr: u32,
+    ) -> Result<StopInfo, ErrorInfo> {
+        self.inject_fault_internal(
+            injection, stacked_pc, stacked_lr, None, None, None, 3, false, false,
+        )
+    }
+
+    /// Test helper: inject a realistic fault scenario (mode + stacked PC/LR +
+    /// optional CCR/CPACR/SHCSR/PSP/FPU frame settings).
+    pub fn inject_fault_scenario(
+        &mut self,
+        scenario: &FaultScenario,
+    ) -> Result<StopInfo, ErrorInfo> {
+        let (cfsr, hfsr, bfar, mmfar) = match scenario.mode {
+            HardFaultMode::PreciserrBfar => (
+                0x0000_8200,
+                0x4000_0000,
+                scenario.bfar.unwrap_or(0x2001_0000),
+                0,
+            ),
+            HardFaultMode::DivideByZero => (0x0200_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::UsageFaultInvState => (0x0002_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::UsageFaultUndefInstr => (0x0001_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::UsageFaultInvPc => (0x0004_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::UsageFaultNoCp => (0x0008_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::Unaligned => (0x0100_0000, 0x4000_0000, 0, 0),
+            HardFaultMode::StackingError => (0x0000_1000, 0x4000_0000, 0, 0),
+            HardFaultMode::MemManageMmarValid => (
+                0x0000_0082,
+                0x4000_0000,
+                0,
+                scenario.mmfar.unwrap_or(0x4001_1400),
+            ),
+            HardFaultMode::ForcedOnly => (0, 0x4000_0000, 0, 0),
+            HardFaultMode::None => (0, 0, 0, 0),
+        };
+        let injection = HardFaultInjection {
+            cfsr,
+            hfsr,
+            dfsr: 0,
+            mmfar,
+            bfar,
+            afsr: 0,
+        };
+        let stacked_pc = scenario.stacked_pc.unwrap_or(self.registers.pc);
+        let stacked_lr = scenario.stacked_lr.unwrap_or(self.registers.lr);
+        self.inject_fault_internal(
+            injection,
+            stacked_pc,
+            stacked_lr,
+            scenario.ccr,
+            scenario.cpacr,
+            scenario.shcsr,
+            scenario.exception_number,
+            scenario.use_psp,
+            scenario.extended_fp,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inject_fault_internal(
+        &mut self,
+        injection: HardFaultInjection,
+        stacked_pc: u32,
+        stacked_lr: u32,
+        ccr: Option<u32>,
+        cpacr: Option<u32>,
+        shcsr: Option<u32>,
+        exception_number: u16,
+        use_psp: bool,
+        extended_fp: bool,
+    ) -> Result<StopInfo, ErrorInfo> {
         self.ensure_connected()?;
         self.apply_latency();
 
-        let old_pc = self.registers.pc;
-        let old_lr = self.registers.lr;
         let old_xpsr = self.registers.xpsr;
-
         let ram_base = u64::from(self.config.target.ram_base);
         let ram_end = ram_base + u64::from(self.config.target.ram_size);
         let top_of_ram = self
@@ -289,14 +576,26 @@ impl FakeBackend {
             .target
             .ram_base
             .wrapping_add(self.config.target.ram_size);
-        let mut sp = self.current_sp();
+        let frame_size: u32 = if extended_fp { 104 } else { 32 };
+        let basic_offset: usize = if extended_fp { 72 } else { 0 };
+        let active_sp = if use_psp {
+            self.registers.psp
+        } else {
+            self.registers.msp
+        };
+        let mut sp = if active_sp == 0 {
+            self.current_sp()
+        } else {
+            active_sp
+        };
         let sp64 = u64::from(sp);
-        // Ensure the 32-byte frame fits inside SRAM; fall back to top of SRAM.
-        if sp64 < ram_base + 32 || sp64 > ram_end {
+        if sp64 < ram_base + u64::from(frame_size) || sp64 > ram_end {
             sp = top_of_ram;
         }
-        let frame_addr = sp.saturating_sub(32) & !0x7;
-        if u64::from(frame_addr) >= ram_base + 32 && u64::from(frame_addr) < ram_end {
+        let frame_addr = sp.saturating_sub(frame_size) & !0x7;
+        if u64::from(frame_addr) >= ram_base + u64::from(frame_size)
+            && u64::from(frame_addr) < ram_end
+        {
             let offset = (frame_addr - self.config.target.ram_base) as usize;
             let frame = ExceptionFrame {
                 r0: self.registers.r0,
@@ -304,49 +603,87 @@ impl FakeBackend {
                 r2: self.registers.r2,
                 r3: self.registers.r3,
                 r12: self.registers.r12,
-                lr: old_lr,
-                pc: old_pc,
-                xpsr: old_xpsr,
+                lr: stacked_lr,
+                pc: stacked_pc,
+                xpsr: old_xpsr | 0x0100_0000,
             };
+            if extended_fp {
+                // Zero the FPU extended area (s0..s15, FPSCR, reserved).
+                if let Some(slice) = self.ram.get_mut(offset..offset + 72) {
+                    slice.fill(0);
+                }
+            }
             let words = [
                 frame.r0, frame.r1, frame.r2, frame.r3, frame.r12, frame.lr, frame.pc, frame.xpsr,
             ];
             for (idx, word) in words.iter().enumerate() {
-                let start = offset + idx * 4;
+                let start = offset + basic_offset + idx * 4;
                 if let Some(slice) = self.ram.get_mut(start..start + 4) {
                     slice.copy_from_slice(&word.to_le_bytes());
                 }
             }
             self.exception_frame = Some(frame);
-            if self.registers.control & 0x2 != 0 {
+            if use_psp {
                 self.registers.psp = frame_addr;
+                self.registers.sp = self.registers.msp;
             } else {
                 self.registers.msp = frame_addr;
+                self.registers.sp = frame_addr;
             }
-            self.registers.sp = frame_addr;
         }
 
-        let hardfault_handler = self
-            .read_flash_offset_u32(12)
-            .unwrap_or(self.config.hardfault_handler | 1)
-            & !1;
-        self.fault = FaultRegisters {
-            cfsr: injection.cfsr,
-            hfsr: injection.hfsr,
-            dfsr: injection.dfsr,
-            mmfar: injection.mmfar,
-            bfar: injection.bfar,
-            afsr: injection.afsr,
+        let handler = if exception_number == 0 {
+            self.registers.pc
+        } else {
+            self.read_flash_offset_u32(12)
+                .unwrap_or(self.config.hardfault_handler | 1)
+                & !1
         };
-        self.registers.lr = EXC_RETURN_THREAD_MSP;
-        self.registers.pc = hardfault_handler;
+
+        // Write fault status registers into the unified SCS memory map.
+        self.write_scs_u32(0x28, injection.cfsr);
+        self.write_scs_u32(0x2C, injection.hfsr);
+        self.write_scs_u32(0x30, injection.dfsr);
+        self.write_scs_u32(0x34, injection.mmfar);
+        self.write_scs_u32(0x38, injection.bfar);
+        self.write_scs_u32(0x3C, injection.afsr);
+        if exception_number != 0 {
+            let icsr =
+                u32::from(exception_number) | (u32::from(exception_number) << 12) | (1 << 22);
+            self.write_scs_u32(0x04, icsr);
+        } else {
+            self.write_scs_u32(0x04, 0);
+        }
+        if let Some(value) = ccr {
+            self.write_scs_u32(0x14, value);
+        }
+        if let Some(value) = cpacr {
+            self.write_scs_u32(0x88, value);
+        }
+        if let Some(value) = shcsr {
+            self.write_scs_u32(0x24, value);
+        }
+
+        let exc_return = match (use_psp, extended_fp) {
+            (false, false) => EXC_RETURN_THREAD_MSP,
+            (true, false) => EXC_RETURN_THREAD_PSP,
+            (false, true) => EXC_RETURN_THREAD_MSP_FP,
+            (true, true) => EXC_RETURN_THREAD_PSP_FP,
+        };
+        self.registers.lr = exc_return;
+        self.registers.pc = handler;
         self.registers.xpsr = old_xpsr | 0x0100_0000;
         self.run_state = TargetRunState::Halted;
         self.stop_id = self.stop_id.next();
-        self.last_stop_reason = Some(StopReason::HardFault);
+        let reason = if exception_number == 0 {
+            StopReason::HaltRequested
+        } else {
+            StopReason::HardFault
+        };
+        self.last_stop_reason = Some(reason);
         Ok(StopInfo {
             stop_id: self.stop_id,
-            reason: StopReason::HardFault,
+            reason,
             pc: self.registers.pc,
         })
     }
@@ -387,6 +724,14 @@ impl FakeBackend {
                 u64::from(self.config.target.ram_base),
                 u64::from(self.config.target.ram_base) + u64::from(self.config.target.ram_size),
             ),
+            MemoryRegion::Peripheral => (
+                u64::from(FAKE_PERIPH_BASE),
+                u64::from(FAKE_PERIPH_BASE) + FAKE_PERIPH_SIZE as u64,
+            ),
+            MemoryRegion::Scs => (
+                u64::from(FAKE_SCS_BASE),
+                u64::from(FAKE_SCS_BASE) + FAKE_SCS_SIZE as u64,
+            ),
         }
     }
 
@@ -398,36 +743,33 @@ impl FakeBackend {
         let start = u64::from(address);
         let length_u64 = length as u64;
         let detail = format!(
-            "flash=0x{:08X}..0x{:08X}, sram=0x{:08X}..0x{:08X}",
+            "flash=0x{:08X}..0x{:08X}, sram=0x{:08X}..0x{:08X}, scs=0x{:08X}..0x{:08X}",
             self.config.target.flash_base,
             self.config.target.flash_end(),
             self.config.target.ram_base,
-            self.config.target.ram_end()
+            self.config.target.ram_end(),
+            FAKE_SCS_BASE,
+            FAKE_SCS_BASE + FAKE_SCS_SIZE as u32
         );
         let end = start
             .checked_add(length_u64)
             .ok_or_else(|| ErrorInfo::memory_out_of_range(address, length, &detail))?;
 
-        let flash_start = u64::from(self.config.target.flash_base);
-        let flash_end = flash_start + u64::from(self.config.target.flash_size);
-        let ram_start = u64::from(self.config.target.ram_base);
-        let ram_end = ram_start + u64::from(self.config.target.ram_size);
-
-        if length == 0 {
-            if start >= flash_start && start < flash_end {
-                return Ok((MemoryRegion::Flash, (start - flash_start) as usize));
+        let regions = [
+            MemoryRegion::Flash,
+            MemoryRegion::Ram,
+            MemoryRegion::Peripheral,
+            MemoryRegion::Scs,
+        ];
+        for region in regions {
+            let (region_start, region_end) = self.region_bounds(region);
+            if length == 0 {
+                if start >= region_start && start < region_end {
+                    return Ok((region, (start - region_start) as usize));
+                }
+            } else if start >= region_start && end <= region_end {
+                return Ok((region, (start - region_start) as usize));
             }
-            if start >= ram_start && start < ram_end {
-                return Ok((MemoryRegion::Ram, (start - ram_start) as usize));
-            }
-            return Err(ErrorInfo::memory_out_of_range(address, length, &detail));
-        }
-
-        if start >= flash_start && end <= flash_end {
-            return Ok((MemoryRegion::Flash, (start - flash_start) as usize));
-        }
-        if start >= ram_start && end <= ram_end {
-            return Ok((MemoryRegion::Ram, (start - ram_start) as usize));
         }
         Err(ErrorInfo::memory_out_of_range(address, length, &detail))
     }
@@ -459,7 +801,13 @@ impl FakeBackend {
             lr: 0xFFFF_FFFF,
             ..CoreRegisters::default()
         };
-        self.fault = FaultRegisters::default();
+        self.write_scs_u32(0x28, 0);
+        self.write_scs_u32(0x2C, 0);
+        self.write_scs_u32(0x30, 0);
+        self.write_scs_u32(0x34, 0);
+        self.write_scs_u32(0x38, 0);
+        self.write_scs_u32(0x3C, 0);
+        self.write_scs_u32(0x04, 0);
         self.exception_frame = None;
         self.run_state = TargetRunState::Halted;
         self.stop_id = self.stop_id.next();
@@ -617,14 +965,18 @@ impl ProbeBackend for FakeBackend {
         self.ensure_connected()?;
         self.apply_latency();
         let (region, offset) = self.resolve_range(address, length)?;
-        if length == 0 {
-            return Ok(Vec::new());
-        }
-        let bytes = match region {
-            MemoryRegion::Flash => &self.flash[offset..offset + length],
-            MemoryRegion::Ram => &self.ram[offset..offset + length],
+        let bytes = if length == 0 {
+            Vec::new()
+        } else {
+            match region {
+                MemoryRegion::Flash => self.flash[offset..offset + length].to_vec(),
+                MemoryRegion::Ram => self.ram[offset..offset + length].to_vec(),
+                MemoryRegion::Peripheral => self.peripheral[offset..offset + length].to_vec(),
+                MemoryRegion::Scs => self.scs[offset..offset + length].to_vec(),
+            }
         };
-        Ok(bytes.to_vec())
+        self.maybe_fire_read_hook();
+        Ok(bytes)
     }
 
     fn write_memory(&mut self, address: u32, data: &[u8]) -> Result<(), ErrorInfo> {
@@ -638,6 +990,10 @@ impl ProbeBackend for FakeBackend {
         match region {
             MemoryRegion::Flash => self.flash[offset..offset + data.len()].copy_from_slice(data),
             MemoryRegion::Ram => self.ram[offset..offset + data.len()].copy_from_slice(data),
+            MemoryRegion::Peripheral => {
+                self.peripheral[offset..offset + data.len()].copy_from_slice(data)
+            }
+            MemoryRegion::Scs => self.scs[offset..offset + data.len()].copy_from_slice(data),
         }
         Ok(())
     }
@@ -649,7 +1005,9 @@ impl ProbeBackend for FakeBackend {
             return Err(ErrorInfo::target_running());
         }
         self.sync_sp();
-        Ok(self.registers.clone())
+        let regs = self.registers.clone();
+        self.maybe_fire_read_hook();
+        Ok(regs)
     }
 
     fn set_breakpoint(&mut self, address: u32) -> Result<BreakpointInfo, ErrorInfo> {
@@ -700,12 +1058,67 @@ impl ProbeBackend for FakeBackend {
     fn read_fault_registers(&mut self) -> Result<FaultRegisters, ErrorInfo> {
         self.ensure_connected()?;
         self.apply_latency();
-        Ok(self.fault)
+        let fault = self.fault_registers();
+        self.maybe_fire_read_hook();
+        Ok(fault)
     }
 
     fn read_exception_frame(&mut self) -> Result<Option<ExceptionFrame>, ErrorInfo> {
         self.ensure_connected()?;
-        Ok(self.exception_frame)
+        if self.run_state != TargetRunState::Halted {
+            return Ok(None);
+        }
+        let lr = self.registers.lr;
+        let strict_exc = (lr & 0xFFFF_FFE0) == 0xFFFF_FFE0
+            && matches!(lr & 0x1F, 0x01 | 0x09 | 0x0D | 0x11 | 0x19 | 0x1D);
+        if !strict_exc {
+            return Ok(None);
+        }
+        let use_psp = (lr >> 2) & 1 != 0;
+        let base = if use_psp {
+            self.registers.psp
+        } else {
+            self.registers.msp
+        };
+        let extended = (lr >> 4) & 1 == 0;
+        let (basic_offset, total) = if extended {
+            (72usize, 104usize)
+        } else {
+            (0usize, 32usize)
+        };
+        let ram_start = u64::from(self.config.target.ram_base);
+        if u64::from(base) < ram_start {
+            return Ok(None);
+        }
+        let offset = (u64::from(base) - ram_start) as usize;
+        if offset + total > self.ram.len() {
+            return Ok(None);
+        }
+        let slice = &self.ram[offset + basic_offset..offset + basic_offset + 32];
+        let word = |idx: usize| -> u32 {
+            let start = idx * 4;
+            u32::from_le_bytes([
+                slice[start],
+                slice[start + 1],
+                slice[start + 2],
+                slice[start + 3],
+            ])
+        };
+        let frame = ExceptionFrame {
+            r0: word(0),
+            r1: word(1),
+            r2: word(2),
+            r3: word(3),
+            r12: word(4),
+            lr: word(5),
+            pc: word(6),
+            xpsr: word(7),
+        };
+        Ok(Some(frame))
+    }
+
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        Some(self)
     }
 
     fn backend_warnings(&self) -> Vec<String> {

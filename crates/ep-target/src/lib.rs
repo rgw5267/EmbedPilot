@@ -1,19 +1,35 @@
 //! EmbedPilot target semantics crate.
 //!
-//! M0 only fixes module boundaries and data contracts for M1/M2 work:
-//! - [`elf`]: ELF/DWARF symbols, source locations and image freshness
-//! - [`svd`]: CMSIS-SVD device/peripheral/register/field descriptors
-//! - [`pack`]: CMSIS-Pack discovery and device/flash-algorithm lookup
-//! - [`fault`]: Cortex-M HardFault decoding and ranked hypotheses
-//!
-//! No parser or fake implementation is provided in M0 by design.
+//! Pure target-side analysis with no hardware access:
+//! - [`elf`]: ELF/DWARF symbols, source locations, variables, CFI unwind and flash comparison
+//! - [`svd`]: CMSIS-SVD device/peripheral/register/field descriptors, `derivedFrom` flattening and decoding
+//! - [`pack`]: CMSIS-Pack `.pdsc` parsing and exact-part SVD resolution
+//! - [`fault`]: Cortex-M HardFault bit decoding, exception frame extraction and ranked hypotheses
 
 pub mod elf;
 pub mod fault;
 pub mod pack;
 pub mod svd;
 
-pub use elf::{ElfImageInfo, ElfLoader, ElfSymbolSource, SourceLocation, Symbol, SymbolKind};
-pub use fault::{FaultDecoder, FaultHypothesis, FaultReport};
-pub use pack::{CmsisPackDevice, CmsisPackId, CmsisPackIndex, FlashAlgorithmRef};
-pub use svd::{SvdCatalog, SvdDevice, SvdField, SvdPeripheral, SvdRegister};
+pub use elf::{
+    load_elf_file, parse_elf_bytes, parse_map_file, AddressResolution, DefaultElfLoader,
+    ElfFlashSegment, ElfImageInfo, ElfLoader, ElfMatchReport, ElfSymbolSource, FirstMismatch,
+    InlineFrame, LoadedElf, MapFile, SourceLocation, StackFrame, StackTrace, Symbol, SymbolKind,
+    VarValue, VariableReadContext, DEFAULT_VAR_DEPTH, MAX_ARRAY_PREVIEW, MAX_STACK_FRAMES,
+    MAX_VAR_DEPTH,
+};
+pub use fault::{
+    diagnose_fault, is_exc_return, DecodedFaultRegisters, DefaultFaultDecoder, ExceptionFrameInfo,
+    ExceptionInfo, FaultBit, FaultDecoder, FaultDiagnosis, FaultDiagnosisInput, FaultHypothesis,
+    FaultLocation, FaultReport, NextAction, ScsSnapshot,
+};
+pub use pack::{
+    resolve_svd_path, CmsisPackDevice, CmsisPackId, CmsisPackIndex, DirectoryPackIndex,
+    FlashAlgorithmRef, PdscIndex, PdscMemory,
+};
+pub use svd::{
+    decode_register, find_peripheral, find_register, list_peripherals, load_svd_file,
+    lookup_address, parse_svd_bytes, parse_svd_str, AddressLookup, DecodedField, DecodedRegister,
+    DefaultSvdCatalog, PeripheralSummary, SvdAddressBlock, SvdCatalog, SvdDevice, SvdEnumValue,
+    SvdField, SvdPeripheral, SvdRegister,
+};
