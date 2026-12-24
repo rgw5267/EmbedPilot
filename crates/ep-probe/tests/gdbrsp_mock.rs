@@ -381,3 +381,45 @@ fn timeout_disconnect_and_cancel_are_structured() {
     assert_eq!(err.code, codes::INVALID_ARGUMENT);
     assert_eq!(err.exit_code().as_i32(), 1);
 }
+
+#[test]
+fn segger_monitor_single_packet_hex_and_no_trailing_ok() {
+    let server = MockGdbServer::start(MockServerConfig {
+        segger_monitor: true,
+        ..MockServerConfig::default()
+    })
+    .unwrap();
+    let mut client = connect(&server, Duration::from_secs(2));
+
+    assert!(client.query_vcont().unwrap().is_empty());
+
+    // (a) `monitor reset` returns bare hex without trailing OK; next command must not misalign.
+    let reset = client.monitor("reset").unwrap();
+    assert_eq!(reset.output, "Resetting target\r\n");
+    assert!(!reset.has_error_text());
+    assert_eq!(
+        reset.raw_reply,
+        ep_probe::gdbrsp::encode_hex(b"Resetting target\r\n")
+    );
+
+    let regs = client.read_registers_raw().unwrap();
+    assert_eq!(regs.len(), 17 * 4);
+    let stop = client.query_stop_reply().unwrap();
+    assert_eq!(stop.raw, "S05");
+    assert!(client.monitor("halt").unwrap().raw_reply == "OK");
+    assert_eq!(client.monitor("IsHalted").unwrap().output, "Halted\r\n");
+
+    // (b) `monitor reset halt` decodes J-Link's bare hex error text.
+    let bad = client.monitor("reset halt").unwrap();
+    assert_eq!(bad.output, "Expected an decimal digit (0-9)\r\n");
+    assert!(bad.has_error_text());
+    assert!(!client
+        .monitor_checked("halt", true)
+        .unwrap()
+        .has_error_text());
+
+    // Stream remains synchronized after all bare-hex / literal-OK responses.
+    assert_eq!(client.query_stop_reply().unwrap().raw, "S05");
+    let log = server.log();
+    assert!(log.requests.iter().all(|req| !req.starts_with("vCont;")));
+}

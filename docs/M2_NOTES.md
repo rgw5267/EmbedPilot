@@ -113,3 +113,9 @@ the M2 target semantics layer (`ep-target` + `FakeBackend` + `ep-daemon` +
   `.debug_frame` present, no `.debug_info` / `.debug_line`; resolves `main` via symtab
   with `DWARF_LINE_INFO_MISSING`. Note: its `.debug_frame` also has `armcc+` CIEs,
   handled by the sanitizer above.
+
+## 6. HIL 实机 GDB RSP 协议修正记录
+
+- **SEGGER `qRcmd` 回复格式差异**：J-Link GDB Server（V8.46 实测）的 `monitor` 命令不遵循 OpenOCD 的 `O<hex>...$OK` 多包流约定，而是直接返回单包 hex 编码 ASCII 文本（如 `monitor reset` 返回 `"Resetting target\r\n"` 的 hex，**无尾部 `OK`**；`monitor halt` 返回字面 `OK`）。`GdbRspClient::monitor` 现同时兼容两种风格：非 `O` 且非 `OK`/`E..` 的包若是偶数长度合法 hex 则解码进 `output` 并立即结束，避免干等 `OK` 超时或残留包错位。
+- **J-Link 不支持 `reset halt` 组合参数**：`monitor reset halt` 在 J-Link 上返回 hex 文本 `"Expected an decimal digit (0-9)\r\n"`（`monitor reset` 仅接受可选十进制复位类型）。`GdbBackendSession` 引入 `GdbServerFlavor::{JLink, OpenOcd, Generic}`：J-Link 在 `connect(ResetAndHalt)` 与 `reset()` 中依次执行 `monitor reset` → `monitor halt`；OpenOCD 继续使用 `monitor reset halt`（空回复或失败时回退 `reset` + `halt`）。
+- **复位防假成功校验**：`monitor` 返回的解码文本会做大小写不敏感的失败语义检查（`expected `、`error`、`failed`、`unknown command`、`cannot `、`could not `），命中即返回 `GDB_RSP_ERROR`（exit 2）。随后通过 `?`（`S05`/`T05`）确认 halted，并比对实际 PC 与 VTOR+4（回退 `flash_base+4`）处的复位向量；若 PC 停留在复位前旧地址且不等于复位向量，返回 `RESET_PC_INVALID`（exit 2）且不递增 `stop_id`，杜绝 HardFault 现场被误报为复位成功。

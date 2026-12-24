@@ -133,6 +133,30 @@ pub struct GdbMonitorResult {
     pub raw_reply: String,
 }
 
+impl GdbMonitorResult {
+    /// Whether decoded monitor output contains obvious failure text from
+    /// SEGGER J-Link or OpenOCD (case-insensitive).
+    pub fn has_error_text(&self) -> bool {
+        monitor_output_has_error(&self.output)
+    }
+}
+
+/// Recognize obvious monitor failure messages while ignoring normal replies
+/// such as `"Resetting target"`, `"Halted"` or `"OK"`.
+pub fn monitor_output_has_error(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "expected ",
+        "error",
+        "failed",
+        "unknown command",
+        "cannot ",
+        "could not ",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 /// TCP GDB RSP client with framing, checksum, ACK/NACK retransmission and
 /// bounded cancellation/timeout.
 pub struct GdbRspClient {
@@ -562,6 +586,10 @@ impl GdbRspClient {
     }
 
     /// Run a GDB `monitor` / `qRcmd` command and collect console output.
+    ///
+    /// Supports both OpenOCD style (`O<hex>` console chunks followed by a
+    /// final `OK`/`E..` packet) and SEGGER J-Link GDB Server style (a single
+    /// bare hex-encoded ASCII payload with no trailing `OK`, or literal `OK`).
     pub fn monitor(&mut self, command: &str) -> Result<GdbMonitorResult, ErrorInfo> {
         let deadline = Instant::now() + self.timeout;
         let payload = format!("qRcmd,{}", encode_hex(command.as_bytes()));
@@ -571,19 +599,49 @@ impl GdbRspClient {
         let raw_reply;
         loop {
             let packet = self.read_packet_with_retries(deadline)?;
-            if let Some(console_bytes) = decode_console_packet(&packet) {
-                output.push_str(&String::from_utf8_lossy(&console_bytes));
-                continue;
+            if packet == "OK" {
+                raw_reply = packet;
+                break;
+            }
+            if packet.starts_with('O') {
+                if let Some(console_bytes) = decode_console_packet(&packet) {
+                    output.push_str(&String::from_utf8_lossy(&console_bytes));
+                    continue;
+                }
             }
             if is_error_reply(&packet) {
                 return Err(ErrorInfo::gdb_rsp(format!(
                     "monitor `{command}` 失败：`{packet}`"
                 )));
             }
+            if !packet.is_empty() && packet.len() % 2 == 0 {
+                if let Ok(bytes) = decode_hex(&packet) {
+                    output.push_str(&String::from_utf8_lossy(&bytes));
+                    raw_reply = packet;
+                    break;
+                }
+            }
             raw_reply = packet;
             break;
         }
         Ok(GdbMonitorResult { output, raw_reply })
+    }
+
+    /// Run `monitor` and optionally reject replies whose decoded text carries
+    /// obvious failure semantics (`expected ...`, `error`, `failed`, etc.).
+    pub fn monitor_checked(
+        &mut self,
+        command: &str,
+        reject_error_text: bool,
+    ) -> Result<GdbMonitorResult, ErrorInfo> {
+        let result = self.monitor(command)?;
+        if reject_error_text && result.has_error_text() {
+            return Err(ErrorInfo::gdb_rsp(format!(
+                "monitor `{command}` 返回错误文本：{}",
+                result.output.trim()
+            )));
+        }
+        Ok(result)
     }
 
     /// Insert a breakpoint (`Z0` software or `Z1` hardware).

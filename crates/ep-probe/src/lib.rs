@@ -29,7 +29,11 @@ pub use backend::{
 pub use fake::{
     fake_capabilities, FakeBackend, FakeBackendFactory, FakeConfig, HardFaultInjection,
 };
-pub use gdbrsp::{GdbBreakKind, GdbMonitorResult, GdbRspClient, GdbStopReply, GdbSupported};
+pub use gdb_backend::GdbServerFlavor;
+pub use gdbrsp::{
+    monitor_output_has_error, GdbBreakKind, GdbMonitorResult, GdbRspClient, GdbStopReply,
+    GdbSupported,
+};
 pub use gdbserver::{
     allocate_loopback_port, classify_jlink_startup_stage, GdbServerLauncher, JLinkStartupStage,
     LaunchedGdbServer, ManagedServer, ServerFlavor, ServerSpec, SupervisedGdbServerLauncher,
