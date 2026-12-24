@@ -6,21 +6,10 @@
 .DS_Store
 Thumbs.db
 
-/ridgehead/
-/m1-probes/
-/m1-hil-fixes/
 /assets/
-/m2-target-fault/
 scripts/m2-fixture/build/
-/m2-rsp-fixes/
-/m3-rtt-uart-sample/
 scripts/m3-fixture/build/
 scripts/m3-fixture/m3_fixture.axf
 scripts/m3-fixture/m3_fixture.bin
 /examples/m6-selftest/build/
-/m4-safety-skill/
-/m5-web-gui/
-/m6-acceptance/
-/m6-blind/
-/m6-pipe-fix/
-/m6-job-fix/
+/artifacts/
