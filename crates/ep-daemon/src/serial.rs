@@ -40,6 +40,11 @@ pub trait SerialPortHandle: Send {
 pub trait SerialTransport: Send + Sync {
     fn open(&self, port: &str, baud: u32) -> Result<Box<dyn SerialPortHandle>, ErrorInfo>;
     fn list_ports(&self) -> Result<Vec<SerialPortInfoRecord>, ErrorInfo>;
+    /// Whether this transport is a host-side mock/simulated serial transport
+    /// (true for `MockSerialTransport`, false for native OS `serialport`).
+    fn is_mock(&self) -> bool {
+        false
+    }
 }
 
 /// Normalize a serial port name for single-owner lease comparison:
@@ -436,6 +441,10 @@ impl SerialTransport for MockSerialTransport {
     fn list_ports(&self) -> Result<Vec<SerialPortInfoRecord>, ErrorInfo> {
         let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Ok(state.ports.clone())
+    }
+
+    fn is_mock(&self) -> bool {
+        true
     }
 }
 

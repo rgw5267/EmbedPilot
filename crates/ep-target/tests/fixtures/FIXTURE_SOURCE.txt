@@ -36,25 +36,34 @@ Files in this directory:
   DIV_0_TRP enabled (SCB->CCR bit 4).
   Tasks: SensorTask (prio 2, 256 words), WorkerTask (prio 3, 512 words), FaultTask (prio 1, 256 words).
   Commands over USART0 PA9/PA10 115200 8N1 or RTT Down0:
+  USART0 RX uses USART0_IRQHandler (NVIC priority 6, USART_INT_RBNE) pushing into a 128-byte
+  ring buffer (g_rx_ring / g_rx_head / g_rx_tail / g_rx_drop_count) drained by WorkerTask every 5ms
+  (prevents 115200-baud 1-byte hardware FIFO overrun during 20ms task sleeps).
   PING -> PONG_UART / PONG_RTT; LOWSTACK -> WorkerTask consumes 900B stack burst;
-  CRASH -> wakes FaultTask to divide-by-zero inside faulty_task_div.
+  CRASH -> wakes FaultTask (FaultTask waits ulTaskNotifyTake 500ms timeout on delayed list
+  so rtos tasks reports state="blocked") to divide-by-zero inside faulty_task_div.
+  Vector table: full GD32F30X_HD table (16 core slots + 60 external IRQ slots IRQn 0..=59
+  = 76 words = 304 bytes, 0x08000000..0x08000130); USART0_IRQHandler at vector[53] offset 0xD4.
   Key ELF symbols (from fromelf -s, sizes in bytes):
-  - pxCurrentTCB             0x200008FC  size 0x4 (pointer to current TCB)
-  - pxReadyTasksLists        0x2000090C  size 0xA0 (8 x List_t = 8 x 20 bytes array)
-  - pxDelayedTaskList        0x20000900  size 0x4 (pointer to active delayed List_t)
-  - pxOverflowDelayedTaskList 0x20000908 size 0x4 (pointer to overflow delayed List_t)
-  - xDelayedTaskList1        0x200089C8  size 0x14 (List_t)
-  - xDelayedTaskList2        0x200089DC  size 0x14 (List_t)
-  - xSuspendedTaskList       0x20008A30  size 0x14 (List_t)
-  - SensorTask (fn)          0x080001A9  size 0x15A
-  - FaultTask (fn)           0x080000B5  size 0x2C
-  - WorkerTask (fn)          0x0800068D  size 0x3C
-  - faulty_task_div (fn)     0x080007AD  size 0x1E
-  - SVC_Handler (Gb, unique)      0x08000189 (port.c; vector[11]=0x08000189)
-  - PendSV_Handler (Gb, unique)   0x080000E1 (port.c; vector[14]=0x080000E1)
-  - SysTick_Handler (Gb, unique)  0x08000305 (port.c; vector[15]=0x08000305)
-  - HardFault_Handler (Wk)        0x080000AF (startup.s default loop; vector[3]=0x080000AF)
-  - g_sensor_count (Gb)           0x200008AC size 0x4
+  - g_vectors                0x08000000  size 0x130 (304B, g_vectors_end = 0x08000130)
+  - Reset_Handler (fn)       0x08000239  (vector[1] = 0x08000239, slot[1] masked = 0x08000238)
+  - pxCurrentTCB             0x2000098C  size 0x4 (pointer to current TCB)
+  - pxReadyTasksLists        0x2000099C  size 0xA0 (8 x List_t = 8 x 20 bytes array)
+  - pxDelayedTaskList        0x20000990  size 0x4 (pointer to active delayed List_t)
+  - pxOverflowDelayedTaskList 0x20000998 size 0x4 (pointer to overflow delayed List_t)
+  - xDelayedTaskList1        0x20008A58  size 0x14 (List_t)
+  - xDelayedTaskList2        0x20008A6C  size 0x14 (List_t)
+  - xSuspendedTaskList       0x20008AC0  size 0x14 (List_t)
+  - SensorTask (fn)          0x080002A1  size 0x15A
+  - FaultTask (fn)           0x080001A5  size 0x34
+  - WorkerTask (fn)          0x08000829  size 0x3C
+  - faulty_task_div (fn)     0x080009B1  size 0x1E
+  - SVC_Handler (Gb, unique)      0x08000281 (port.c; vector[11]=0x08000281)
+  - PendSV_Handler (Gb, unique)   0x080001D9 (port.c; vector[14]=0x080001D9)
+  - SysTick_Handler (Gb, unique)  0x080003FD (port.c; vector[15]=0x080003FD)
+  - USART0_IRQHandler (Gb)        0x08000785 (main.c ISR; vector[53]=0x08000785 at 0xD4)
+  - HardFault_Handler (Wk)        0x0800019F (startup.s default loop; vector[3]=0x0800019F)
+  - g_sensor_count (Gb)           0x2000093C size 0x4
   Startup correctness notes:
   - startup.s declares all default exception handlers `.weak` + `.thumb_func` so FreeRTOS
     GCC ARM_CM4F port strong global handlers override vector-table relocations (no local Lc stubs).
