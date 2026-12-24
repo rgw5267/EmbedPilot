@@ -92,12 +92,12 @@ Web GUI：变量曲线 / 命令回显 / 故障现场 / RTOS 时间线 / 操作�
 
 > **首发实机目标（2026-12-21 已定）**：**GD32F303VE**（GigaDevice GD32F303 系列，Arm Cortex-M4 @120MHz，512KB Flash / 64KB SRAM，LQFP100；Keil CMSIS Pack：GD32F30x_DFP）。架构仍按多架构与 CMSIS-Pack 器件库设计，先围绕它验证 P0。
 
-1. 探针接入（**已定：纯软件多探针路线**）：probe-rs 为主统一 J-Link / CMSIS-DAP / ST-Link + OpenOCD 备用；实现能力探测与降级（见 `08_多探针兼容设计.md`）
+1. 探针接入（纯软件路线；**2026-12-23 落地基线更新为双后端**：J-Link 默认官方 GDB Server 免 WinUSB + CMSIS-DAP 走 probe-rs，OpenOCD 兜底）：实现能力探测与降级（见 `08_多探针兼容设计.md` 与 `11` §〇）
 2. L1 内核调试 + L2 符号/SVD + L3 故障定位（含排序假设）
 3. RTT/SWO/UART 日志与正则过滤
 4. 实时变量采样与曲线（**P0 就做设备端连续采集**，这是"好用"的最大杠杆）
 5. 会话/停止代次 + 证据包
-6. 完整安全门（签字限位/确认/白名单/逃逸门控）
+6. 安全防呆、有界恢复纪律与操作审计（**2026-12-24 精简拍板**：P0 保留 L0–L4 分级与显式确认防呆、地址/擦写范围硬校验、超时有限恢复纪律与 JSONL 审计日志；参数哈希令牌与签字限位 TOML 后置到 P1 MCP 开放或仪器接入阶段，理由见 `11` §3.4）
 7. Web GUI 看曲线/日志/故障现场/审计
 8. 一键自检与安装
 9. **Agent 入口（已定，见 `10`）**：本地 daemon + `embedpilot` CLI 主入口（`--json`、分层退出码、`--help` 写全、大结果落盘回摘要+路径、`--events ndjson`、显式 `--session`/stop id）+ Skill（`embedpilot skill install`）
