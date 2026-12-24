@@ -1,0 +1,64 @@
+# EmbedPilot 实战陷阱速查（Troubleshooting）
+
+以下每一条都来自实际台架调试经验。遇到异常先按症状对号入座，不要靠盲目重试“碰运气”。
+
+## 1. RTT `NO_BLOCK_SKIP` 丢数据 / “RTT 没读到”不等于代码没执行
+
+- **现象**：`rtt read` / `rtt stream` 返回的字节不连续、日志缺段，`overflow_suspected=true`，或长时间 `bytes_read=0`。
+- **根因**：固件 SEGGER RTT 默认 Flags=0（`NO_BLOCK_SKIP`）时，环形缓冲满会**静默丢弃新写入**且目标不会阻塞等待主机；主机只能看到 `WrOff/RdOff` 边缘接近满缓冲或游标跳变，无法精确统计目标侧丢弃字节数。
+- **判读字段**：`rtt_mode`（`NO_BLOCK_SKIP` / `NO_BLOCK_TRIM` / `BLOCK_IF_FIFO_FULL`）、`overflow_suspected`、`dropped_bytes_estimate`、`warnings`、`evidence.warnings`（Fake 或模拟丢包标记）。
+- **对策**：
+  - 不要把“没读到 RTT”直接等同于“代码没执行/任务没跑”。改用 `read-mem` 读运行计数器或 `sample` 采关键状态变量交叉验证。
+  - 日志量大或高频中断打印时，优先切到 **UART 串口** `serial capture`，或在固件里增大 RTT `BUFFER_SIZE_UP` 缓冲并降低主机轮询间隔（`rtt stream --interval-ms 20`）。
+
+## 2. SWO / ITM 无硬件接口（`swo_itm=false` / `UNSUPPORTED_CAPABILITY`）
+
+- **现象**：请求 SWO 读取返回 `code="UNSUPPORTED_CAPABILITY"`（exit 2），提示 `swo_itm=false`。
+- **根因**：当前 J-Link GDB Server 路径 `trace.swo_itm = false`（本机/接线无物理 SWO/ITM 通道）。OpenOCD 兜底也需探针、接线与目标时钟分频同时支持。
+- **对策**：**不要在 J-Link GDB Server 路径反复尝试 SWO**。直接改用主机侧 RTT（`rtt read` / `rtt stream`）或物理串口（`serial capture --port COM6`）。用 `doctor --json` 的 `capabilities.trace.swo_itm` 先确认能力位图。
+
+## 3. J-Link USB 假死、超时与 `RECOVERY_EXHAUSTED`
+
+- **现象**：GDB Server 输出卡在 `Connecting to J-Link...`，或命令返回 `TIMEOUT`（exit 3）/ `GDB_SERVER_EXITED` / `GDB_RSP_ERROR`（连接断开类），随后返回 `RECOVERY_EXHAUSTED`（exit 2，`category="probe"`，`retryable=false`）。
+- **daemon 已做的自动恢复**：第一次传输超时/断连时，daemon 内部已自动做过 **至多 1 次轻量状态探测 + 至多 1 次受控重连**；仍失败或紧接再故障就会冻结该会话为 `needs_manual_recovery=true`。冻结后后续目标命令**零后端 I/O 快速失败**，防止重试风暴打挂探针。
+- **Agent 纪律（硬性）**：
+  1. **绝不写 shell 循环重连或循环重烧**（如 `while true; do embedpilot connect ...; done`）。
+  2. 先执行一次 `embedpilot disconnect --session <ID> --json`（坏会话清理永远放行，不被恢复锁卡死），检查供电/SWD 后可尝试**一次**新的 `connect`。
+  3. 若新 `connect` 仍超时或报 `GDB_SERVER_EXITED`：明确告知用户**物理拔插 J-Link USB**、检查目标板供电与排线后再继续，停止自动重试。
+- **Flash 失败不重烧**：`flash` / `erase` 失败后 daemon 绝不自动重放烧录；人工确认目标状态与范围后再决定是否重新执行。
+
+## 4. USB 驱动冲突：`DRIVER_MISMATCH`（J-Link 官方驱动 vs WinUSB）
+
+- **现象**：把处于 SEGGER 官方驱动下的 J-Link 传给 `--backend probe-rs`，返回 `code="DRIVER_MISMATCH"`（exit 2）。
+- **对策**：J-Link 改用 `--backend jlink-gdb-server`（保留 SEGGER 官方驱动、免 WinUSB）；CMSIS-DAP 探针用 `--backend probe-rs`。
+- **红线**：EmbedPilot 绝不自动跑 Zadig / `pnputil` 切驱动，Agent **也绝不要建议或自动执行 Zadig 切 WinUSB**（切了会让 SEGGER 官方工具全部失效）。
+
+## 5. 串口串台与占用冲突：`SERIAL_PORT_BUSY`
+
+- **现象**：`serial capture` 收不到目标日志或收到乱码；或者打开串口报 `SERIAL_PORT_BUSY`（exit 2，`retryable=true`）。
+- **串台根因**：`COM3` 常是 J-Link 自带 VCOM（虚拟串口），而目标板独立 USB 转串口芯片（如 CH340）可能是 `COM6`。
+  - 对策：先跑 `embedpilot serial list --json`，看 `name`、`usb_vid`、`usb_pid`、`product`、`manufacturer`（如 CH340 的 VID `0x1A86`）选对物理目标串口。
+- **占用冲突根因**：同一规范化串口同一时刻只允许一个活动租约（前一个 `serial capture` 后台任务未结束，或别的会话还挂着）。
+  - 对策：对持有串口的会话执行 `embedpilot serial stop --session <ID> --json` 或 `disconnect` 释放端口租约，不要并发抢同一 COM 口。端口租约在 capture 完成/取消、`serial stop` 或会话 `disconnect` 时释放。
+
+## 6. `MIXED_STOP_STATE` / `STALE_STOP_ID`（停止代次不一致）
+
+- **现象**：`state`、`diagnose`、`periph`、`symbol` 返回 `MIXED_STOP_STATE`（exit 2，`retryable=true`）或写后检查报 `STALE_STOP_ID`。
+- **根因**：一次复合快照抓取中途目标被外部复位、跑飞、中断进入异常或别的会话操作导致 `stop_id` / 运行状态变化；EmbedPilot 拒绝拼装“跨代次的寄存器+栈+变量”。
+- **对策**：执行 `embedpilot halt --session <ID> --json` 让目标稳定停机，再重新执行 `state` / `diagnose`（不要拿上一次旧 `stop_id` 的局部结果拼凑结论）。
+
+## 7. 断点不命中、变量 `optimized_out` 与 `DWARF_LINE_INFO_MISSING`
+
+- **先看 `break set` 返回的 `precheck` 结构**：
+  - `precheck.elf_matches_target == false` 且 `precheck.warnings` 含 `ELF_FLASH_MISMATCH`：**代码改了但没重新烧录**，断点地址对应的 Flash 内容与 ELF 不一致。先 `embedpilot flash --file ... --confirm-flash --session <ID>` 重烧再设断点。
+  - `precheck.in_code_section == false`：地址不在 ELF 已知代码段/函数符号区间（可能被 `--gc-sections` 回收、被 `-O2` 内联消除，或地址传错）。用 `symbol --elf build/app.elf --name <FUNC>` 查函数真实地址。
+- **`-O2` 优化影响**：`-O2` 下函数内联、代码重排、局部变量优化掉是正常现象（硬件断点本身可以设，不阻断）。若需稳定单步、准确源码行与局部变量展开，用 `-O0 -g` 编译调试固件。
+- **`DWARF_LINE_INFO_MISSING` warning**：ELF 缺 `.debug_line`（常见于纯 release 或未加 `-g` 构建）。断点仍可设，但行号回退到符号表最近符号+偏移；传带 `-g` 编译的 `--elf <FILE>` 获取完整源码映射。
+- **超上限**：Cortex-M FPB 硬件比较器通常 6 个。报 `BREAKPOINT_LIMIT`（exit 2）时先 `break list` 再 `break clear --address <ADDR>` 清理不用的断点。
+
+## 8. `--attach-only` 与普通 `connect` 的区别、异常退出后清理
+
+- **普通 `connect`**：默认复位目标并停机在复位向量（适合从零开始调试新烧固件）。
+- **`--attach-only`**：透传 `-noreset`（J-Link GDB Server）/ attach-only 模式，不擦 Flash、不自动复位目标，只附着并停机在**当前 PC**（适合保留现场、排查运行一段时间后才出现的偶发卡死）。
+  - 注意：`--attach-only` 下若目标运行状态未变，`state` 可能显示 `run_state="running"`（执行 `halt` 后即可读全量寄存器）；若连接时目标已在异常态，结合 `diagnose` 看故障栈帧。
+- **GDB Server 异常退出后的清理**：如果之前 daemon 或 GDB Server 异常退出，先执行 `disconnect --session <ID>` 确保旧句柄、子进程与租约释放，再重新 `connect`；若是自己用 `--pipe` 拉起的隔离 daemon，用完执行 `daemon stop --pipe <NAME>` 收尾。
