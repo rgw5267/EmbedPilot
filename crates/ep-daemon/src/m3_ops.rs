@@ -627,6 +627,7 @@ impl crate::daemon::Daemon {
         let task_id_th = task_id.clone();
         let session_id_th = session_id.clone();
         let cb_address_opt = params.cb_address;
+        let rtt_event_bus = self.event_bus.clone();
         thread::Builder::new()
             .name(format!("ep-rtt-stream-{channel}"))
             .spawn(move || {
@@ -679,6 +680,7 @@ impl crate::daemon::Daemon {
                             if out.overflow_suspected {
                                 overflow_any = true;
                             }
+                            let out_warnings = out.warnings.clone();
                             for w in out.warnings {
                                 // Keep mode warning once; append anomaly warnings uniquely.
                                 let is_mode_w = w.contains("NO_BLOCK_SKIP 模式")
@@ -690,16 +692,29 @@ impl crate::daemon::Daemon {
                                 }
                             }
                             if !out.bytes.is_empty() {
+                                let byte_len = out.bytes.len();
+                                let text = String::from_utf8_lossy(&out.bytes).into_owned();
                                 if writer.write_all(&out.bytes).is_err() {
                                     all_warnings.push("写入 RTT 流产物文件失败，提前停止".to_owned());
                                     break;
                                 }
                                 chunks += 1;
-                                bytes_collected = bytes_collected.saturating_add(out.bytes.len());
+                                bytes_collected = bytes_collected.saturating_add(byte_len);
                                 if let Some(re) = &re {
                                     let (_, cnt) = filter_lines_regex(&out.bytes, re);
                                     matched_total += cnt;
                                 }
+                                rtt_event_bus.publish(json!({
+                                    "type": "log",
+                                    "source": "rtt",
+                                    "task_id": task_id_th,
+                                    "session_id": session_id_th,
+                                    "channel": channel,
+                                    "text": text,
+                                    "bytes": byte_len,
+                                    "overflow_suspected": out.overflow_suspected,
+                                    "warnings": out_warnings,
+                                }));
                             }
                         }
                         Err(err) => {
@@ -893,7 +908,18 @@ impl crate::daemon::Daemon {
             None => self.resolve_session(backend_kind, opts)?,
         };
         let stopped = self.stop_tasks_internal(&session_id, "rtt_stream", Duration::from_secs(3));
-        self.finish_stop_report(&session_id, "rtt", stopped)
+        let report = self.finish_stop_report(&session_id, "rtt", stopped)?;
+        self.event_bus.publish(json!({
+            "type": "log",
+            "source": "rtt",
+            "session_id": session_id,
+            "task_id": report.stopped_task_ids.first().cloned().unwrap_or_default(),
+            "text": format!("[embedpilot] RTT 监听停止请求完成：本次停止 {} 个任务（会话 {}）\n", report.stopped_count, report.session_id),
+            "bytes": 0,
+            "overflow_suspected": false,
+            "warnings": [],
+        }));
+        Ok(report)
     }
 
     pub fn serial_stop(
@@ -1117,6 +1143,7 @@ impl crate::daemon::Daemon {
 
         let port_disp = params.port.trim().to_owned();
         let task_id_th = task_id.clone();
+        let serial_event_bus = self.event_bus.clone();
         thread::Builder::new()
             .name(format!("ep-serial-{port_key_for_lease}"))
             .spawn(move || {
@@ -1267,6 +1294,20 @@ impl crate::daemon::Daemon {
                             evidence: ev,
                         };
                         let val = serde_json::to_value(&report).ok();
+                        serial_event_bus.publish(json!({
+                            "type": "log",
+                            "source": "serial",
+                            "task_id": report.task_id,
+                            "session_id": session_id,
+                            "port": report.port,
+                            "bytes_read": report.bytes_read,
+                            "matched": report.matched,
+                            "head_preview": report.head_preview,
+                            "tail_preview": report.tail_preview,
+                            "file": report.file,
+                            "stop_reason": report.stop_reason,
+                            "warnings": report.warnings,
+                        }));
                         let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
                         st.state = if cancelled { "cancelled" } else { "completed" }.to_owned();
                         st.elapsed_ms = dur_ms;
@@ -1555,6 +1596,10 @@ impl crate::daemon::Daemon {
         let task_id = ep_core::ArtifactId::generate()
             .as_str()
             .replace("art-", "task-sample-");
+        self.sample_files
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(task_id.clone(), file_path.clone());
         let (backend_arc, target_part, probe_serial, backend_name, fake) = {
             let record = self.session(&session_id)?;
             (
@@ -1605,6 +1650,9 @@ impl crate::daemon::Daemon {
             })
             .collect();
         let col_names: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let sample_event_bus = self.event_bus.clone();
+        let samples_cache = std::sync::Arc::clone(&self.samples_cache);
+        let sample_session_id = session_id.clone();
 
         let task_id_th = task_id.clone();
         thread::Builder::new()
@@ -1650,6 +1698,8 @@ impl crate::daemon::Daemon {
                 let period = Duration::from_millis(period_ms);
                 let duration_budget = Duration::from_secs(duration_secs);
                 let mut next_deadline = Instant::now();
+                let mut batch_rows: Vec<Value> = Vec::with_capacity(16);
+                let mut last_batch_at = Instant::now();
 
                 loop {
                     if cancel.load(Ordering::SeqCst) {
@@ -1748,6 +1798,17 @@ impl crate::daemon::Daemon {
                         return;
                     }
 
+                    let mut row_nums: Vec<Value> = Vec::with_capacity(row_vals.len() + 2);
+                    row_nums.push(json!(samples));
+                    row_nums.push(json!(t_ms));
+                    for v in &row_vals {
+                        row_nums.push(match v.parse::<f64>() {
+                            Ok(n) if n.is_finite() => json!(n),
+                            _ => Value::Null,
+                        });
+                    }
+                    batch_rows.push(Value::Array(row_nums));
+
                     let mut line = format!("{samples},{t_ms}");
                     for v in &row_vals {
                         line.push(',');
@@ -1759,8 +1820,20 @@ impl crate::daemon::Daemon {
                         return;
                     }
                     samples += 1;
-                    if samples % 10 == 0 {
+                    if samples % 10 == 0 || last_batch_at.elapsed() >= Duration::from_millis(200) {
                         let _ = writer.flush();
+                        if !batch_rows.is_empty() {
+                            sample_event_bus.publish(json!({
+                                "type": "sample_progress",
+                                "task_id": task_id_th,
+                                "session_id": sample_session_id,
+                                "samples": samples,
+                                "batch": std::mem::take(&mut batch_rows),
+                                "symbols": col_names,
+                                "done": false,
+                            }));
+                        }
+                        last_batch_at = Instant::now();
                     }
                     {
                         let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
@@ -1779,6 +1852,17 @@ impl crate::daemon::Daemon {
                 }
 
                 let _ = writer.flush();
+                if !batch_rows.is_empty() {
+                    sample_event_bus.publish(json!({
+                        "type": "sample_progress",
+                        "task_id": task_id_th,
+                        "session_id": sample_session_id,
+                        "samples": samples,
+                        "batch": batch_rows,
+                        "symbols": col_names,
+                        "done": false,
+                    }));
+                }
                 drop(writer);
                 let cancelled = cancel.load(Ordering::SeqCst);
                 let dur_ms = start.elapsed().as_millis() as u64;
@@ -1878,6 +1962,25 @@ impl crate::daemon::Daemon {
                             evidence: ev,
                         };
                         let val = serde_json::to_value(&summary).ok();
+                        if let Some(mut v) = val.clone() {
+                            if let Some(obj) = v.as_object_mut() {
+                                obj.insert("type".to_owned(), json!("sample_done"));
+                                obj.insert("done".to_owned(), json!(true));
+                                obj.insert("summary".to_owned(), serde_json::to_value(&summary).unwrap_or(Value::Null));
+                            }
+                            sample_event_bus.publish(v);
+                        }
+                        if let Some(summary_val) = val.clone() {
+                            let mut cache = samples_cache.lock().unwrap_or_else(|p| p.into_inner());
+                            cache.retain(|existing| {
+                                existing.get("task_id").and_then(Value::as_str)
+                                    != Some(summary.task_id.as_str())
+                            });
+                            cache.push_back(summary_val);
+                            while cache.len() > 20 {
+                                cache.pop_front();
+                            }
+                        }
                         let mut st = status.lock().unwrap_or_else(|p| p.into_inner());
                         st.state = if cancelled { "cancelled" } else { "completed" }.to_owned();
                         st.elapsed_ms = summary.duration_ms;

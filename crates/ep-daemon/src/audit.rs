@@ -117,6 +117,7 @@ struct AuditInner {
 pub struct AuditLogger {
     dir: PathBuf,
     inner: Mutex<AuditState>,
+    event_bus: std::sync::RwLock<Option<crate::event_bus::EventBus>>,
 }
 
 struct AuditState {
@@ -134,6 +135,13 @@ impl AuditLogger {
                 warned: false,
                 warnings: Vec::new(),
             }),
+            event_bus: std::sync::RwLock::new(None),
+        }
+    }
+
+    pub fn set_event_bus(&self, bus: crate::event_bus::EventBus) {
+        if let Ok(mut guard) = self.event_bus.write() {
+            *guard = Some(bus);
         }
     }
 
@@ -156,39 +164,67 @@ impl AuditLogger {
                 return;
             }
         };
-        let mut state = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if state.file.is_none() {
-            if let Err(err) = Self::open_file(&self.dir, &mut state) {
-                Self::warn_once_locked(
-                    &mut state,
-                    format!("无法打开审计文件 {}：{err}", self.file_path().display()),
-                );
-                return;
+        let write_ok = {
+            let mut state = self
+                .inner
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if state.file.is_none() {
+                if let Err(err) = Self::open_file(&self.dir, &mut state) {
+                    Self::warn_once_locked(
+                        &mut state,
+                        format!("无法打开审计文件 {}：{err}", self.file_path().display()),
+                    );
+                    false
+                } else {
+                    self.write_line_locked(&mut state, &line)
+                }
+            } else {
+                self.write_line_locked(&mut state, &line)
+            }
+        };
+        if write_ok {
+            if let Ok(guard) = self.event_bus.read() {
+                if let Some(bus) = guard.as_ref() {
+                    if let Ok(mut val) = serde_json::to_value(entry) {
+                        if let Some(obj) = val.as_object_mut() {
+                            obj.insert("type".to_owned(), json!("audit"));
+                            if let Some(entry_obj) = serde_json::to_value(entry)
+                                .ok()
+                                .and_then(|v| v.as_object().cloned())
+                            {
+                                obj.insert("entry".to_owned(), Value::Object(entry_obj));
+                            }
+                        }
+                        bus.publish(val);
+                    }
+                }
             }
         }
+    }
+
+    fn write_line_locked(&self, state: &mut AuditState, line: &[u8]) -> bool {
         if let Some(cur) = state.file.as_mut() {
             if cur.size_bytes.saturating_add(line.len() as u64) > AUDIT_MAX_BYTES {
-                Self::rotate_locked(&self.dir, &mut state);
+                Self::rotate_locked(&self.dir, state);
             }
             if let Some(cur) = state.file.as_mut() {
                 if cur
                     .file
-                    .write_all(&line)
+                    .write_all(line)
                     .and_then(|_| cur.file.flush())
                     .is_err()
                 {
                     let err_text =
                         "写入审计日志失败（可能磁盘已满）；后续调试命令不受影响".to_owned();
-                    Self::warn_once_locked(&mut state, err_text);
+                    Self::warn_once_locked(state, err_text);
                     state.file = None;
-                    return;
+                    return false;
                 }
                 cur.size_bytes = cur.size_bytes.saturating_add(line.len() as u64);
             }
         }
+        true
     }
 
     fn open_file(dir: &Path, state: &mut AuditState) -> std::io::Result<()> {
