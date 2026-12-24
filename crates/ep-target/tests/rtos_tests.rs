@@ -492,6 +492,33 @@ fn rtos_fixture_vector_table_points_to_free_rtos_port_handlers() {
         "vector[3] HardFault_Handler mismatch"
     );
 
+    // 4) External IRQ vectors: GD32F30X_HD max IRQn = 59 -> vector table is 16 + 60 = 76 words (304 bytes).
+    // USART0_IRQn = 37 -> vector index 53 (byte offset 53*4 = 212 = 0xD4) must point to main.c's ISR.
+    let usart0_addr = symbol_addr("USART0_IRQHandler");
+    assert_eq!(
+        slot_u32(16 + 37),
+        usart0_addr,
+        "vector[53] (USART0_IRQn=37) mismatch at byte offset 0xD4"
+    );
+    // Reset_Handler slot [1] must still sit at 0x04 and match ELF symbol (not shifted by table size).
+    assert_eq!(
+        slot_u32(1),
+        symbol_addr("Reset_Handler"),
+        "vector[1] Reset_Handler mismatch"
+    );
+    // Initial MSP slot [0] is 0x20010000 (top of 64 KiB SRAM).
+    assert_eq!(
+        u32::from_le_bytes([bin[0], bin[1], bin[2], bin[3]]),
+        0x2001_0000
+    );
+    // g_vectors symbol size or span covers full 76-entry table before Reset_Handler code.
+    if let Some(gv) = elf.find_symbol("g_vectors") {
+        assert_eq!(
+            gv.address, 0x0800_0000,
+            "g_vectors must start at Flash base 0x08000000"
+        );
+    }
+
     // 3) RTOS & task symbols still present
     for required in ["pxCurrentTCB", "pxReadyTasksLists", "g_sensor_count"] {
         assert!(

@@ -142,6 +142,8 @@ $map = Join-Path $build "rtos_fixture.map"
     --keep=g_rtt_cb `
     --keep=g_sensor_count `
     --keep=g_sensor_wave `
+    --keep=g_vectors `
+    --keep=g_rx_drop_count `
     --map --list=$map `
     --diag_suppress=6306 `
     @objects -o $axf

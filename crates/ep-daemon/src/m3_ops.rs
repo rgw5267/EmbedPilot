@@ -1516,29 +1516,40 @@ impl crate::daemon::Daemon {
             ));
         }
 
-        let (b_arc, target_part, probe_serial, bname) =
+        let (b_arc, target_part, probe_serial, bname, session_backend_kind) =
             if let Some(rec) = self.sessions.get(&session_id) {
                 (
                     Some(rec.backend.clone()),
                     rec.target.part.clone(),
                     rec.probe_serial.clone(),
                     lock_backend(&rec.backend).backend_name().to_owned(),
+                    Some(rec.backend_kind),
                 )
             } else {
-                (None, String::new(), None, String::new())
+                (None, String::new(), None, String::new(), None)
             };
+        let transport_is_mock = self.serial_transport.is_mock();
+        let serial_is_fake = serial_write_uses_fake_data(transport_is_mock, session_backend_kind);
+        let serial_source = if transport_is_mock {
+            "serial write (mock transport)"
+        } else {
+            "serial write (OS UART)"
+        };
         let evidence = match b_arc {
             Some(b) => {
-                let mut w_all = vec![FAKE_WARNING.to_owned()];
+                let mut w_all = Vec::new();
+                if serial_is_fake {
+                    w_all.push(FAKE_WARNING.to_owned());
+                }
                 w_all.extend(warnings.clone());
                 Some(build_simple_evidence(
                     &b,
                     &session_id,
-                    backend_kind,
+                    session_backend_kind.unwrap_or(backend_kind),
                     &bname,
                     probe_serial,
                     &target_part,
-                    "serial write",
+                    serial_source,
                     &w_all,
                     json!({
                         "port": params.port.trim(),
@@ -1546,22 +1557,32 @@ impl crate::daemon::Daemon {
                         "capture_ms": params.capture_ms,
                         "ignore_first_ms": ignore_first_ms,
                         "ignored_prefix_bytes": ignored_prefix_bytes,
+                        "serial_transport": if transport_is_mock { "mock" } else { "native" },
+                        "backend": session_backend_kind.unwrap_or(backend_kind).as_str(),
                     }),
                 )?)
             }
-            None => Some(
-                Evidence::builder(session_id.clone(), StopId::ZERO, "serial (write)")
-                    .warnings(warnings.clone())
-                    .inline_data(json!({
-                        "port": params.port.trim(),
-                        "bytes_written": payload.len(),
-                        "capture_ms": params.capture_ms,
-                    "ignore_first_ms": ignore_first_ms,
-                    "ignored_prefix_bytes": ignored_prefix_bytes,
-                    }))
-                    .build()
-                    .map_err(|err| ErrorInfo::internal(format!("Evidence 构造失败：{err}")))?,
-            ),
+            None => {
+                let mut w_all = Vec::new();
+                if serial_is_fake {
+                    w_all.push(FAKE_WARNING.to_owned());
+                }
+                w_all.extend(warnings.clone());
+                Some(
+                    Evidence::builder(session_id.clone(), StopId::ZERO, serial_source)
+                        .warnings(w_all)
+                        .inline_data(json!({
+                            "port": params.port.trim(),
+                            "bytes_written": payload.len(),
+                            "capture_ms": params.capture_ms,
+                            "ignore_first_ms": ignore_first_ms,
+                            "ignored_prefix_bytes": ignored_prefix_bytes,
+                            "serial_transport": if transport_is_mock { "mock" } else { "native" },
+                        }))
+                        .build()
+                        .map_err(|err| ErrorInfo::internal(format!("Evidence 构造失败：{err}")))?,
+                )
+            }
         };
 
         Ok(SerialWriteReport {
@@ -2149,5 +2170,50 @@ impl crate::daemon::Daemon {
         // Even if a custom backend declared swo_itm=true, the GDB Server path has
         // no SWO data transport wired in P0; never pretend success.
         Err(ErrorInfo::swo_unsupported())
+    }
+}
+
+/// Decide whether a `serial write` result is backed by simulated hardware data:
+/// true only when the serial transport itself is a host mock OR the bound debug
+/// session uses FakeBackend (which simulates the target). Real J-Link/probe-rs
+/// sessions writing through OS `serialport` are never marked as FakeBackend data.
+pub(crate) fn serial_write_uses_fake_data(
+    transport_is_mock: bool,
+    session_backend_kind: Option<BackendKind>,
+) -> bool {
+    transport_is_mock || session_backend_kind == Some(BackendKind::Fake)
+}
+
+#[cfg(test)]
+mod serial_write_fake_warning_tests {
+    use super::{serial_write_uses_fake_data, FAKE_WARNING};
+    use crate::serial::{MockSerialTransport, NativeSerialTransport, SerialTransport};
+    use ep_core::BackendKind;
+
+    #[test]
+    fn fake_warning_added_only_for_mock_transport_or_fake_session() {
+        let native: &dyn SerialTransport = &NativeSerialTransport::new();
+        let mock: &dyn SerialTransport = &MockSerialTransport::new();
+        assert!(!native.is_mock());
+        assert!(mock.is_mock());
+
+        assert!(!serial_write_uses_fake_data(
+            native.is_mock(),
+            Some(BackendKind::JLinkGdbServer)
+        ));
+        assert!(!serial_write_uses_fake_data(
+            native.is_mock(),
+            Some(BackendKind::ProbeRs)
+        ));
+        assert!(!serial_write_uses_fake_data(native.is_mock(), None));
+        assert!(serial_write_uses_fake_data(
+            native.is_mock(),
+            Some(BackendKind::Fake)
+        ));
+        assert!(serial_write_uses_fake_data(
+            mock.is_mock(),
+            Some(BackendKind::JLinkGdbServer)
+        ));
+        assert!(FAKE_WARNING.contains("FakeBackend"));
     }
 }

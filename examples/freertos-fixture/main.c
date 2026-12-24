@@ -18,6 +18,31 @@ static uint32_t g_uart_line_len = 0u;
 static char g_rtt_line[64];
 static uint32_t g_rtt_line_len = 0u;
 
+/* USART0 RX interrupt ring buffer: absorbs 115200-baud bursts (~87us/byte) between
+ * WorkerTask wakeups without losing bytes to the 1-byte hardware UART buffer. */
+#define RX_RING_SIZE 128u
+static volatile uint8_t g_rx_ring[RX_RING_SIZE];
+static volatile uint16_t g_rx_head = 0u;
+static volatile uint16_t g_rx_tail = 0u;
+volatile uint32_t g_rx_drop_count = 0u;
+volatile uint32_t g_rx_isr_count = 0u;
+
+/* Non-static symbol referenced directly by vector[16 + USART0_IRQn] in startup.s. */
+void USART0_IRQHandler(void) {
+    if (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET ||
+        usart_flag_get(USART0, USART_FLAG_ORERR) != RESET) {
+        uint8_t ch = (uint8_t)usart_data_receive(USART0);
+        g_rx_isr_count++;
+        uint16_t next_head = (uint16_t)((g_rx_head + 1u) % RX_RING_SIZE);
+        if (next_head == g_rx_tail) {
+            g_rx_drop_count++;
+        } else {
+            g_rx_ring[g_rx_head] = ch;
+            g_rx_head = next_head;
+        }
+    }
+}
+
 static void uart0_init(void) {
     rcu_periph_clock_enable(RCU_GPIOA);
     rcu_periph_clock_enable(RCU_AF);
@@ -37,6 +62,12 @@ static void uart0_init(void) {
     usart_receive_config(USART0, USART_RECEIVE_ENABLE);
     usart_transmit_config(USART0, USART_TRANSMIT_ENABLE);
     usart_enable(USART0);
+
+    /* RBNE RX interrupt at NVIC priority 6 (numeric >= configMAX_SYSCALL_INTERRUPT_PRIORITY>>4 = 5).
+     * ISR only touches local ring buffer and never calls FreeRTOS API. */
+    usart_interrupt_enable(USART0, USART_INT_RBNE);
+    NVIC_SetPriority(USART0_IRQn, 6u);
+    NVIC_EnableIRQ(USART0_IRQn);
 }
 
 static void uart0_write(const char *data, uint32_t len) {
@@ -127,8 +158,12 @@ __attribute__((noinline)) int faulty_task_div(int a, int b) {
 static void FaultTask(void *argument) {
     (void)argument;
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-        g_fault_sink = faulty_task_div(1234, 0);
+        /* 500 ms bounded wait keeps TCB in delayed list (rtos tasks state="blocked")
+         * instead of portMAX_DELAY parking on xSuspendedTaskList ("suspended"). */
+        uint32_t notified = ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500u));
+        if (notified > 0u) {
+            g_fault_sink = faulty_task_div(1234, 0);
+        }
     }
 }
 
@@ -146,8 +181,23 @@ __attribute__((noinline)) static void burn_worker_stack_once(void) {
 }
 
 static void poll_uart_rx(void) {
-    while (usart_flag_get(USART0, USART_FLAG_RBNE) != RESET) {
-        char ch = (char)(uint8_t)usart_data_receive(USART0);
+    for (;;) {
+        /* Pop one byte from ISR ring atomically (short PRIMASK critical section). */
+        uint32_t primask = __get_PRIMASK();
+        __disable_irq();
+        uint16_t tail = g_rx_tail;
+        int has_byte = (tail != g_rx_head);
+        uint8_t byte = 0u;
+        if (has_byte) {
+            byte = g_rx_ring[tail];
+            g_rx_tail = (uint16_t)((tail + 1u) % RX_RING_SIZE);
+        }
+        __set_PRIMASK(primask);
+
+        if (!has_byte) {
+            break;
+        }
+        char ch = (char)byte;
         if (ch == '\n') {
             handle_command(g_uart_line, g_uart_line_len, 1);
             g_uart_line_len = 0u;
@@ -181,7 +231,7 @@ static void poll_rtt_down(void) {
 static void WorkerTask(void *argument) {
     (void)argument;
     for (;;) {
-        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20u));
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5u));
         if (g_lowstack_pending != 0u) {
             g_lowstack_pending = 0u;
             burn_worker_stack_once();
