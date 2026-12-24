@@ -10,14 +10,16 @@ pub mod elf;
 pub mod fault;
 pub mod hex;
 pub mod pack;
+pub mod rtos;
 pub mod svd;
 
 pub use elf::{
     decode_sample_scalar, elf_flash_load_ranges, load_elf_file, parse_elf_bytes, parse_map_file,
-    AddressResolution, DefaultElfLoader, ElfFlashSegment, ElfImageInfo, ElfLoader, ElfMatchReport,
-    ElfSymbolSource, FirstMismatch, InlineFrame, LoadedElf, MapFile, SampleTargetSpec,
-    SampleTypeKind, SourceLocation, StackFrame, StackTrace, Symbol, SymbolKind, VarValue,
-    VariableReadContext, DEFAULT_VAR_DEPTH, MAX_ARRAY_PREVIEW, MAX_STACK_FRAMES, MAX_VAR_DEPTH,
+    AddressResolution, DefaultElfLoader, DwarfStructLayout, ElfFlashSegment, ElfImageInfo,
+    ElfLoader, ElfMatchReport, ElfSymbolSource, FirstMismatch, InlineFrame, LoadedElf, MapFile,
+    SampleTargetSpec, SampleTypeKind, SourceLocation, StackFrame, StackTrace, Symbol, SymbolKind,
+    VarValue, VariableReadContext, DEFAULT_VAR_DEPTH, MAX_ARRAY_PREVIEW, MAX_STACK_FRAMES,
+    MAX_VAR_DEPTH,
 };
 pub use fault::{
     diagnose_fault, is_exc_return, DecodedFaultRegisters, DefaultFaultDecoder, ExceptionFrameInfo,
@@ -28,6 +30,10 @@ pub use hex::intel_hex_data_ranges;
 pub use pack::{
     resolve_svd_path, CmsisPackDevice, CmsisPackId, CmsisPackIndex, DirectoryPackIndex,
     FlashAlgorithmRef, PdscIndex, PdscMemory,
+};
+pub use rtos::{
+    correlate_fault_task, FreeRtosProvider, RtosFaultCorrelation, RtosFaultTask, RtosProvider,
+    RtosReport, RtosTask,
 };
 pub use svd::{
     decode_register, find_peripheral, find_register, list_peripherals, load_svd_file,

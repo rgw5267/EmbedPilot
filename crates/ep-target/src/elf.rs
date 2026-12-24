@@ -230,6 +230,7 @@ struct DwarfData {
 pub struct LoadedElf {
     info: ElfImageInfo,
     symbols: Vec<Symbol>,
+    elf_flags: u32,
     /// Map lowercase/name -> index into `symbols` (prefers global defs).
     symbol_by_name: HashMap<String, usize>,
     /// Indices sorted by address for nearest-symbol lookup.
@@ -599,9 +600,22 @@ pub fn parse_elf_bytes(bytes: Vec<u8>, path: PathBuf) -> Result<LoadedElf, Error
         None
     };
 
+    let elf_flags = match &file {
+        object::File::Elf32(f) => {
+            use object::read::elf::FileHeader as _;
+            f.elf_header().e_flags(f.endianness())
+        }
+        object::File::Elf64(f) => {
+            use object::read::elf::FileHeader as _;
+            f.elf_header().e_flags(f.endianness())
+        }
+        _ => 0,
+    };
+
     Ok(LoadedElf {
         info,
         symbols,
+        elf_flags,
         symbol_by_name,
         symbols_by_address,
         dwarf: dwarf_data,
@@ -668,6 +682,23 @@ impl LoadedElf {
             }
         }
         None
+    }
+
+    /// Resolve DWARF byte offsets for the first matching struct/typedef in `candidate_names`.
+    pub fn struct_layout(&self, candidate_names: &[&str]) -> Option<DwarfStructLayout> {
+        let dw = self.dwarf.as_ref().filter(|d| d.has_debug_info)?;
+        resolve_dwarf_struct_layout(&dw.dwarf, candidate_names)
+    }
+
+    /// Resolve nested member offset path (e.g. `xListEnd.pxNext`) from DWARF types.
+    pub fn struct_member_offset(&self, candidate_names: &[&str], member_path: &str) -> Option<u32> {
+        let dw = self.dwarf.as_ref().filter(|d| d.has_debug_info)?;
+        resolve_dwarf_member_path_offset(&dw.dwarf, candidate_names, member_path)
+    }
+
+    /// ELF `e_flags` value from the ELF header (0 if unavailable).
+    pub fn elf_flags(&self) -> u32 {
+        self.elf_flags
     }
 
     /// Find the nearest preceding symbol (optionally restricted to functions).
@@ -1671,6 +1702,268 @@ pub struct SampleTargetSpec {
     pub address: u32,
     pub byte_size: usize,
     pub type_kind: SampleTypeKind,
+}
+
+/// Runtime-resolved DWARF struct member byte offsets (no hardcoded field offsets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DwarfStructLayout {
+    pub struct_name: String,
+    pub byte_size: u32,
+    pub members: std::collections::BTreeMap<String, u32>,
+}
+
+impl DwarfStructLayout {
+    pub fn member_offset(&self, field: &str) -> Option<u32> {
+        self.members.get(field).copied()
+    }
+}
+
+/// Resolve a member's byte offset (supporting dotted nested paths like `xListEnd.pxNext`).
+pub fn resolve_dwarf_struct_layout(
+    dwarf: &gimli::Dwarf<Reader>,
+    candidate_names: &[&str],
+) -> Option<DwarfStructLayout> {
+    let mut units = dwarf.units();
+    let mut fallback: Option<DwarfStructLayout> = None;
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let mut entries = unit.entries();
+        let mut depth: i32 = 0;
+        while let Ok(Some((delta, entry))) = entries.next_dfs() {
+            depth = (depth + delta as i32).max(0);
+            if entry.tag() != gimli::DW_TAG_typedef && entry.tag() != gimli::DW_TAG_structure_type {
+                continue;
+            }
+            let Some(name) = die_name(dwarf, &unit, entry) else {
+                continue;
+            };
+            if !candidate_names.contains(&name.as_str()) {
+                continue;
+            }
+            let Some(struct_off) = unwrap_to_struct_offset(dwarf, &unit, entry.offset()) else {
+                continue;
+            };
+            let Ok(struct_die) = unit.entry(struct_off) else {
+                continue;
+            };
+            let byte_size = attr_u64(&struct_die, gimli::DW_AT_byte_size).unwrap_or(0) as u32;
+            let members = collect_direct_members(dwarf, &unit, struct_off);
+            if members.is_empty() {
+                continue;
+            }
+            let layout = DwarfStructLayout {
+                struct_name: name,
+                byte_size,
+                members,
+            };
+            if byte_size > 0 {
+                return Some(layout);
+            }
+            if fallback.is_none() {
+                fallback = Some(layout);
+            }
+        }
+    }
+    fallback
+}
+
+/// Compute the byte offset of `member_path` (e.g. `xListEnd` or `xListEnd.pxNext`)
+/// inside a struct layout by walking DWARF member types.
+pub fn resolve_dwarf_member_path_offset(
+    dwarf: &gimli::Dwarf<Reader>,
+    candidate_names: &[&str],
+    member_path: &str,
+) -> Option<u32> {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let mut entries = unit.entries();
+        let mut depth: i32 = 0;
+        while let Ok(Some((delta, entry))) = entries.next_dfs() {
+            depth = (depth + delta as i32).max(0);
+            if entry.tag() != gimli::DW_TAG_typedef && entry.tag() != gimli::DW_TAG_structure_type {
+                continue;
+            }
+            let Some(name) = die_name(dwarf, &unit, entry) else {
+                continue;
+            };
+            if !candidate_names.contains(&name.as_str()) {
+                continue;
+            }
+            let Some(struct_off) = unwrap_to_struct_offset(dwarf, &unit, entry.offset()) else {
+                continue;
+            };
+            if let Some(off) = member_path_offset_from_struct(dwarf, &unit, struct_off, member_path)
+            {
+                return Some(off);
+            }
+        }
+    }
+    None
+}
+
+fn unwrap_to_struct_offset(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    start: gimli::UnitOffset<usize>,
+) -> Option<gimli::UnitOffset<usize>> {
+    let mut cur_off = start;
+    let mut cur_unit = dwarf.unit(unit.header.clone()).ok()?;
+    for _ in 0..32 {
+        let die = cur_unit.entry(cur_off).ok()?;
+        if die.tag() == gimli::DW_TAG_structure_type {
+            return Some(cur_off);
+        }
+        if matches!(
+            die.tag(),
+            gimli::DW_TAG_typedef
+                | gimli::DW_TAG_const_type
+                | gimli::DW_TAG_volatile_type
+                | gimli::DW_TAG_restrict_type
+                | gimli::DW_TAG_atomic_type
+        ) {
+            let attr = die.attr_value(gimli::DW_AT_type).ok().flatten()?;
+            let (next_unit, next_off) = resolve_die_ref(dwarf, &cur_unit, attr)?;
+            cur_unit = next_unit;
+            cur_off = next_off;
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn unwrap_qualifiers(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    type_ref: &TypeRefRaw,
+) -> Option<(gimli::Unit<Reader>, gimli::UnitOffset<usize>)> {
+    let (mut cur_unit, mut cur_off) = get_type_die(dwarf, unit, type_ref)?;
+    for _ in 0..32 {
+        let die = cur_unit.entry(cur_off).ok()?;
+        if matches!(
+            die.tag(),
+            gimli::DW_TAG_typedef
+                | gimli::DW_TAG_const_type
+                | gimli::DW_TAG_volatile_type
+                | gimli::DW_TAG_restrict_type
+                | gimli::DW_TAG_atomic_type
+        ) {
+            let attr = die.attr_value(gimli::DW_AT_type).ok().flatten()?;
+            let next = resolve_die_ref(dwarf, &cur_unit, attr)?;
+            cur_unit = next.0;
+            cur_off = next.1;
+            continue;
+        }
+        return Some((cur_unit, cur_off));
+    }
+    None
+}
+
+fn member_loc_offset(
+    die: &gimli::DebuggingInformationEntry<'_, '_, Reader>,
+    unit: &gimli::Unit<Reader>,
+) -> Option<u32> {
+    match die
+        .attr_value(gimli::DW_AT_data_member_location)
+        .ok()
+        .flatten()?
+    {
+        gimli::AttributeValue::Exprloc(expr) => {
+            let mut noop_read = |_a: u32, _l: usize| -> Result<Vec<u8>, ErrorInfo> {
+                Err(ErrorInfo::internal("layout-only"))
+            };
+            eval_expr_single_u64(
+                expr.0,
+                unit.encoding(),
+                &[None; 16],
+                None,
+                None,
+                &mut noop_read,
+            )
+            .and_then(|v| u32::try_from(v).ok())
+        }
+        other => attr_value_u64(other).and_then(|v| u32::try_from(v).ok()),
+    }
+}
+
+fn collect_direct_members(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    struct_off: gimli::UnitOffset<usize>,
+) -> std::collections::BTreeMap<String, u32> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut entries = unit.entries();
+    let mut depth: i32 = 0;
+    let mut inside = false;
+    let mut target_depth: i32 = 0;
+    while let Ok(Some((delta, e))) = entries.next_dfs() {
+        depth = (depth + delta as i32).max(0);
+        if !inside {
+            if e.offset() == struct_off {
+                inside = true;
+                target_depth = depth;
+            }
+            continue;
+        }
+        if depth <= target_depth {
+            break;
+        }
+        if depth == target_depth + 1 && e.tag() == gimli::DW_TAG_member {
+            if let Some(mname) = die_name(dwarf, unit, e) {
+                let moff = member_loc_offset(e, unit).unwrap_or(0);
+                out.insert(mname, moff);
+            }
+        }
+    }
+    out
+}
+
+fn member_path_offset_from_struct(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    struct_off: gimli::UnitOffset<usize>,
+    member_path: &str,
+) -> Option<u32> {
+    let mut segs = member_path.split('.');
+    let first = segs.next()?;
+    let rest: Vec<&str> = segs.collect();
+    let mut entries = unit.entries();
+    let mut depth: i32 = 0;
+    let mut inside = false;
+    let mut target_depth: i32 = 0;
+    while let Ok(Some((delta, e))) = entries.next_dfs() {
+        depth = (depth + delta as i32).max(0);
+        if !inside {
+            if e.offset() == struct_off {
+                inside = true;
+                target_depth = depth;
+            }
+            continue;
+        }
+        if depth <= target_depth {
+            break;
+        }
+        if depth == target_depth + 1
+            && e.tag() == gimli::DW_TAG_member
+            && die_name(dwarf, unit, e).as_deref() == Some(first)
+        {
+            let moff = member_loc_offset(e, unit).unwrap_or(0);
+            if rest.is_empty() {
+                return Some(moff);
+            }
+            let attr = e.attr_value(gimli::DW_AT_type).ok().flatten()?;
+            let tref = attr_to_type_ref(attr, unit)?;
+            let (tu, toff) = unwrap_qualifiers(dwarf, unit, &tref)?;
+            let sub = member_path_offset_from_struct(dwarf, &tu, toff, &rest.join("."))?;
+            return Some(moff.saturating_add(sub));
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
