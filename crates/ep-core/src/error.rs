@@ -54,6 +54,14 @@ pub mod codes {
     pub const TARGET_NOT_SUPPORTED: &str = "TARGET_NOT_SUPPORTED";
     pub const RESET_PC_INVALID: &str = "RESET_PC_INVALID";
     pub const PROBE_ERROR: &str = "PROBE_ERROR";
+    pub const INVALID_FIRMWARE: &str = "INVALID_FIRMWARE";
+    pub const DWARF_PARSE_ERROR: &str = "DWARF_PARSE_ERROR";
+    pub const MIXED_STOP_STATE: &str = "MIXED_STOP_STATE";
+    pub const SVD_NOT_FOUND: &str = "SVD_NOT_FOUND";
+    pub const SVD_PARSE_ERROR: &str = "SVD_PARSE_ERROR";
+    pub const PERIPHERAL_NOT_FOUND: &str = "PERIPHERAL_NOT_FOUND";
+    pub const REGISTER_NOT_FOUND: &str = "REGISTER_NOT_FOUND";
+    pub const SYMBOL_NOT_FOUND: &str = "SYMBOL_NOT_FOUND";
 }
 
 /// Default guidance for unimplemented skeleton/placeholder paths.
@@ -439,6 +447,77 @@ impl ErrorInfo {
         Self::new(codes::PROTOCOL_ERROR, ErrorCategory::Probe, message)
             .retryable(true)
             .next_action("确认本地 CLI 与 daemon 版本一致，并重启 daemon")
+    }
+
+    /// Structured error for an invalid or unparseable ELF/AXF firmware image.
+    pub fn invalid_firmware(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::INVALID_FIRMWARE, ErrorCategory::Target, message).next_action(next_action)
+    }
+
+    /// Structured error for malformed/truncated DWARF debug info.
+    pub fn dwarf_parse_error(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::DWARF_PARSE_ERROR, ErrorCategory::Target, message).next_action(next_action)
+    }
+
+    /// Structured error when `stop_id` / run state changed during a snapshot.
+    pub fn mixed_stop_state(
+        before: StopId,
+        after: StopId,
+        run_state_changed: bool,
+        detail: &str,
+    ) -> Self {
+        let state_note = if run_state_changed {
+            "（目标运行状态也发生变化）"
+        } else {
+            ""
+        };
+        Self::new(
+            codes::MIXED_STOP_STATE,
+            ErrorCategory::Target,
+            format!(
+                "混合状态被拒绝：抓取期间目标状态变化 stop_id_before={before}, stop_id_after={after}{state_note}；{detail}"
+            ),
+        )
+        .retryable(true)
+        .next_action("目标已运行或复位，本次快照不返回；重新 halt 后再次执行命令获取同一 stop_id 下的证据")
+    }
+
+    pub fn svd_not_found(message: impl Into<String>, next_action: impl Into<String>) -> Self {
+        Self::new(codes::SVD_NOT_FOUND, ErrorCategory::Target, message).next_action(next_action)
+    }
+
+    pub fn svd_parse_error(message: impl Into<String>) -> Self {
+        Self::new(codes::SVD_PARSE_ERROR, ErrorCategory::Target, message)
+            .next_action("确认文件是合法的 CMSIS-SVD XML，或重新从官方 CMSIS-Pack 获取")
+    }
+
+    pub fn peripheral_not_found(peripheral: &str) -> Self {
+        Self::new(
+            codes::PERIPHERAL_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("SVD 中找不到外设 `{peripheral}`"),
+        )
+        .next_action("运行 `embedpilot svd list --json` 查看可用外设名称")
+    }
+
+    pub fn register_not_found(peripheral: &str, register: &str) -> Self {
+        Self::new(
+            codes::REGISTER_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("外设 `{peripheral}` 中找不到寄存器 `{register}`"),
+        )
+        .next_action(format!(
+            "运行 `embedpilot svd get --peripheral {peripheral} --json` 查看寄存器列表"
+        ))
+    }
+
+    pub fn symbol_not_found(symbol: &str) -> Self {
+        Self::new(
+            codes::SYMBOL_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("ELF 符号表中找不到符号 `{symbol}`"),
+        )
+        .next_action("确认 --elf 与当前烧录固件一致，或运行 `embedpilot symbol --elf <FILE> --address <ADDR> --json` 反查最近符号")
     }
 }
 
