@@ -61,10 +61,17 @@ static uint32_t u32_to_dec(uint32_t v, char *buf) {
 }
 
 static void emit_both(const char *s, uint32_t len) {
-    taskENTER_CRITICAL();
-    uart0_write(s, len);
-    (void)rtt_min_write_up(0u, s, len);
-    taskEXIT_CRITICAL();
+    /* uxCriticalNesting is 0xFFFFFFFF before vTaskStartScheduler; avoid taskENTER_CRITICAL
+     * before scheduler starts so BASEPRI is never left masking SysTick/port interrupts. */
+    if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING) {
+        taskENTER_CRITICAL();
+        uart0_write(s, len);
+        (void)rtt_min_write_up(0u, s, len);
+        taskEXIT_CRITICAL();
+    } else {
+        uart0_write(s, len);
+        (void)rtt_min_write_up(0u, s, len);
+    }
 }
 
 static void handle_command(char *line, uint32_t len, int from_uart) {

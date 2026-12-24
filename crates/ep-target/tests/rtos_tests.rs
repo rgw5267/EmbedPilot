@@ -429,3 +429,74 @@ fn freertos_cyclic_list_terminates_with_warning() {
         .iter()
         .any(|w| w.contains("uxNumberOfItems=9999")));
 }
+
+#[test]
+fn rtos_fixture_vector_table_points_to_free_rtos_port_handlers() {
+    use object::{Object, ObjectSymbol};
+
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let axf_path = fixtures.join("rtos_fixture.axf");
+    let bin_path = fixtures.join("rtos_fixture.bin");
+    let elf = load_elf_file(&axf_path).expect("load rtos_fixture.axf");
+    let bin = std::fs::read(&bin_path).expect("read rtos_fixture.bin");
+    assert!(bin.len() >= 16 * 4, "bin too small for vector table");
+
+    // 1) Symbol lookup (Thumb mask !1) for port handlers & HardFault handler
+    let symbol_addr = |name: &str| -> u32 {
+        elf.find_symbol(name)
+            .unwrap_or_else(|| panic!("missing ELF symbol {name}"))
+            .address
+            & !1
+    };
+    let svc_addr = symbol_addr("SVC_Handler");
+    let pend_sv_addr = symbol_addr("PendSV_Handler");
+    let sys_tick_addr = symbol_addr("SysTick_Handler");
+    let hard_fault_addr = symbol_addr("HardFault_Handler");
+
+    // Ensure .symtab has no leftover local `Lc` duplicate symbols for SVC/PendSV/SysTick
+    // (the regression bug where local startup.s labels shadowed FreeRTOS port handlers).
+    let raw = std::fs::read(&axf_path).unwrap();
+    let obj = object::File::parse(&*raw).expect("parse raw ELF with object");
+    for name in ["SVC_Handler", "PendSV_Handler", "SysTick_Handler"] {
+        let matching: Vec<_> = obj
+            .symbols()
+            .filter(|s| s.name().unwrap_or("") == name)
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "expected unique symbol `{name}` (strong port handler, no local stub), found {matching:?}"
+        );
+        assert!(matching[0].is_global(), "`{name}` must be global (Gb)");
+    }
+
+    // 2) Vector slots in Flash bin at 0x08000000 must equal the resolved symbol addresses (& !1).
+    let slot_u32 = |index: usize| -> u32 {
+        let off = index * 4;
+        u32::from_le_bytes([bin[off], bin[off + 1], bin[off + 2], bin[off + 3]]) & !1
+    };
+    assert_eq!(slot_u32(11), svc_addr, "vector[11] SVC_Handler mismatch");
+    assert_eq!(
+        slot_u32(14),
+        pend_sv_addr,
+        "vector[14] PendSV_Handler mismatch"
+    );
+    assert_eq!(
+        slot_u32(15),
+        sys_tick_addr,
+        "vector[15] SysTick_Handler mismatch"
+    );
+    assert_eq!(
+        slot_u32(3),
+        hard_fault_addr,
+        "vector[3] HardFault_Handler mismatch"
+    );
+
+    // 3) RTOS & task symbols still present
+    for required in ["pxCurrentTCB", "pxReadyTasksLists", "g_sensor_count"] {
+        assert!(
+            elf.find_symbol(required).is_some(),
+            "missing symbol {required}"
+        );
+    }
+}
