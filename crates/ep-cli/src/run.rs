@@ -3,8 +3,8 @@
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use clap::Parser;
@@ -84,6 +84,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let pipe_name = resolve_pipe_name(cli.global.pipe.as_deref());
     let client = DaemonClient::new(&pipe_name);
     let no_auto = cli.global.no_auto_daemon || env_flag_enabled("EMBEDPILOT_NO_AUTO_DAEMON");
+    let no_web = cli.global.no_web || env_flag_enabled("EMBEDPILOT_NO_WEB");
 
     let probe_open = matches!(&cli.command, Commands::Doctor(args) if args.probe_open);
     let rpc_opts = RpcOptions {
@@ -109,6 +110,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             &client,
             &pipe_name,
             cli.global.audit_dir.as_deref(),
+            no_web,
             &sub.command,
             json,
             stdout,
@@ -175,7 +177,20 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
 
     if let Commands::Audit(sub) = &cli.command {
         return execute_audit(
-            &client, &cli, sub, &pipe_name, no_auto, json, stdout, stderr,
+            &client, &cli, sub, &pipe_name, no_auto, no_web, json, stdout, stderr,
+        );
+    }
+
+    if let Commands::Web(args) = &cli.command {
+        return execute_web(
+            &client,
+            &pipe_name,
+            no_auto,
+            cli.global.audit_dir.as_deref(),
+            args.open,
+            json,
+            stdout,
+            stderr,
         );
     }
 
@@ -201,6 +216,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 &pipe_name,
                 no_auto,
                 cli.global.audit_dir.as_deref(),
+                no_web,
             ) {
                 return emit_error(&err, json, stdout, stderr);
             }
@@ -241,6 +257,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         &pipe_name,
         no_auto,
         cli.global.audit_dir.as_deref(),
+        no_web,
     ) {
         return emit_error(&err, json, stdout, stderr);
     }
@@ -455,12 +472,140 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 stderr,
             );
         }
-        Commands::Daemon(_) | Commands::Svd(_) | Commands::Skill(_) | Commands::Audit(_) => {
+        Commands::Daemon(_)
+        | Commands::Svd(_)
+        | Commands::Skill(_)
+        | Commands::Audit(_)
+        | Commands::Web(_) => {
             unreachable!("handled above")
         }
     };
 
     finish_value(display_command, result, json, stdout, stderr)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_web(
+    client: &DaemonClient,
+    pipe_name: &str,
+    no_auto: bool,
+    audit_dir: Option<&str>,
+    open_browser: bool,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if let Err(err) = ensure_daemon(client, pipe_name, no_auto, audit_dir, false) {
+        return emit_error(&err, json, stdout, stderr);
+    }
+    let res = client.request(
+        "web_info",
+        json!({ "start": true }),
+        Duration::from_secs(10),
+    );
+    match res {
+        Ok(value) => {
+            // Keep `web` JSON concise and stable: { running, url, listen, port } (+ token for scripts).
+            let running = value
+                .get("running")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let url = value.get("url").cloned().unwrap_or(Value::Null);
+            let listen = value.get("listen").cloned().unwrap_or(json!("127.0.0.1"));
+            let port = value.get("port").cloned().unwrap_or(Value::Null);
+            let token = value.get("token").cloned();
+            let mut clean = json!({
+                "running": running,
+                "url": url,
+                "listen": listen,
+                "port": port,
+            });
+            if let (Some(obj), Some(tok)) = (clean.as_object_mut(), token) {
+                obj.insert("token".to_owned(), tok);
+            }
+            if open_browser {
+                if let Some(url_str) = url.as_str() {
+                    if let Err(warn) = open_url_in_browser(url_str) {
+                        let _ = writeln!(
+                            stderr,
+                            "warning: 无法自动打开默认浏览器：{warn}；请手动复制 URL：{url_str}"
+                        );
+                    }
+                }
+            }
+            if json {
+                finish_value("web", Ok(clean), true, stdout, stderr)
+            } else if let Some(url_str) = url.as_str() {
+                let _ = writeln!(stdout, "{url_str}");
+                ExitCode::Success.as_i32()
+            } else {
+                emit_error(
+                    &ErrorInfo::daemon_unavailable(
+                        format!("daemon Web GUI 服务未运行（{pipe_name}）"),
+                        "确认启动 daemon 时未设置 EMBEDPILOT_NO_WEB=1，或执行 `embedpilot daemon stop` 后重试",
+                    ),
+                    false,
+                    stdout,
+                    stderr,
+                )
+            }
+        }
+        Err(err) => emit_error(&err, json, stdout, stderr),
+    }
+}
+
+fn open_url_in_browser(url: &str) -> Result<(), String> {
+    // URLs from our daemon are strictly http://127.0.0.1:<port>/#token=<hex>.
+    if !url.starts_with("http://127.0.0.1:")
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(format!("拒绝打开非预期格式的 URL：`{url}`"));
+    }
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/c", "start", "", url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("调用 cmd /c start 失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("cmd /c start 退出码 {:?}", status.code()))
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = Command::new("open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("调用 open 失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("open 退出码 {:?}", status.code()))
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let status = Command::new("xdg-open")
+            .arg(url)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| format!("调用 xdg-open 失败：{e}"))?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("xdg-open 退出码 {:?}", status.code()))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -470,11 +615,18 @@ fn execute_audit(
     sub: &crate::args::AuditArgs,
     pipe_name: &str,
     no_auto: bool,
+    no_web: bool,
     json: bool,
     stdout: &mut dyn Write,
     stderr: &mut dyn Write,
 ) -> i32 {
-    if let Err(err) = ensure_daemon(client, pipe_name, no_auto, cli.global.audit_dir.as_deref()) {
+    if let Err(err) = ensure_daemon(
+        client,
+        pipe_name,
+        no_auto,
+        cli.global.audit_dir.as_deref(),
+        no_web,
+    ) {
         return emit_error(&err, json, stdout, stderr);
     }
     match &sub.command {
@@ -503,10 +655,12 @@ fn execute_audit(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_daemon(
     client: &DaemonClient,
     pipe_name: &str,
     audit_dir: Option<&str>,
+    no_web: bool,
     command: &DaemonCommand,
     json: bool,
     stdout: &mut dyn Write,
@@ -514,7 +668,7 @@ fn execute_daemon(
 ) -> i32 {
     match command {
         DaemonCommand::Run => {
-            let mut daemon = Daemon::new();
+            let mut daemon = Daemon::new().with_web_enabled(!no_web);
             if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
                 daemon = daemon.with_audit_dir(PathBuf::from(dir));
             }
@@ -548,7 +702,7 @@ fn execute_daemon(
                     );
                 }
             }
-            if let Err(err) = spawn_daemon_background(pipe_name, audit_dir) {
+            if let Err(err) = spawn_daemon_background(pipe_name, audit_dir, no_web) {
                 return emit_error(&err, json, stdout, stderr);
             }
             match wait_for_daemon(client, Duration::from_secs(8)) {
@@ -610,7 +764,11 @@ fn execute_daemon(
     }
 }
 
-fn spawn_daemon_background(pipe_name: &str, audit_dir: Option<&str>) -> Result<(), ErrorInfo> {
+fn spawn_daemon_background(
+    pipe_name: &str,
+    audit_dir: Option<&str>,
+    no_web: bool,
+) -> Result<(), ErrorInfo> {
     let exe = std::env::current_exe().map_err(|err| {
         ErrorInfo::daemon_unavailable(
             format!("无法定位当前 embedpilot 可执行文件：{err}"),
@@ -644,6 +802,9 @@ fn spawn_daemon_background(pipe_name: &str, audit_dir: Option<&str>) -> Result<(
         let mut launch = Launch::new(&exe);
         launch.args(["--pipe", pipe_name, "daemon", "run"]);
         launch.env("EMBEDPILOT_NO_AUTO_DAEMON", "1");
+        if no_web {
+            launch.args(["--no-web"]);
+        }
         if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
             launch.env("EMBEDPILOT_AUDIT_DIR", dir);
         }
@@ -673,11 +834,11 @@ fn spawn_daemon_background(pipe_name: &str, audit_dir: Option<&str>) -> Result<(
         if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
             command.env("EMBEDPILOT_AUDIT_DIR", dir);
         }
-        command
-            .arg("--pipe")
-            .arg(pipe_name)
-            .arg("daemon")
-            .arg("run");
+        command.arg("--pipe").arg(pipe_name);
+        if no_web {
+            command.arg("--no-web");
+        }
+        command.arg("daemon").arg("run");
         command.stdin(Stdio::null()).stdout(Stdio::null());
         if let Some(file) = log_file {
             command.stderr(Stdio::from(file));
@@ -703,6 +864,7 @@ fn ensure_daemon(
     pipe_name: &str,
     no_auto: bool,
     audit_dir: Option<&str>,
+    no_web: bool,
 ) -> Result<(), ErrorInfo> {
     if client
         .request("ping", json!({}), Duration::from_millis(500))
@@ -719,7 +881,7 @@ fn ensure_daemon(
             "先执行 `embedpilot daemon start`（可用 --pipe 指定端点），或去掉 --no-auto-daemon",
         ));
     }
-    spawn_daemon_background(pipe_name, audit_dir)?;
+    spawn_daemon_background(pipe_name, audit_dir, no_web)?;
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         if client

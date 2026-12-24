@@ -151,6 +151,7 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `serial list/capture/write/stop` | 串口枚举/采集（`--until` 早停）/激励（`--data`） | list/capture L0；write L2 需 `--confirm` | `ports`, `head_preview`, `tail_preview`, `matched` |
 | `sample` / `sample stop` | 实时变量采样到 CSV；`--symbols`、`--duration`、`--period-ms`、`--elf` | L0（运行期只读） | `stats`, `samples`, `file`, `missed_period_estimate` |
 | `audit list` | 查操作审计；`--session`、`--limit`（默认 50 最大 1000）、`--safety-level` | L0（只读日志） | `entries[]`（`ts`, `method`, `safety_level`, `outcome`, `exit_code`, `args_summary`） |
+| `web` | 获取内嵌 Web GUI 回环 URL（含 `#token=`）；`--open` 打开浏览器 | L0（本地回环+令牌） | `running`, `url`, `listen`, `port` |
 | `skill install` | 安装内嵌 Skill；`--dir`（别名 `--dest`）指定 skills 根目录 | 纯本地文件写入（不走 daemon） | `installed`, `target_dir`, `files`, `file_count` |
 
 常用补充示例（单步、复位、断点预检、内存读写、符号与 SVD 速查）：
