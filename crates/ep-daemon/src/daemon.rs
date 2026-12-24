@@ -64,6 +64,10 @@ pub struct CallOptions {
     pub target: Option<String>,
     /// Attach-only mode (`--attach-only`): no reset / no flash erase on connect.
     pub attach_only: bool,
+    /// Explicit SWD clock speed (kHz) for initial connect negotiation (`--speed`).
+    pub speed_khz: Option<u32>,
+    /// Explicit OpenOCD target cfg (`--openocd-target-cfg`).
+    pub openocd_target_cfg: Option<String>,
     /// Explicit M1 confirmation for L2 runtime writes (`--confirm`).
     pub confirm: bool,
     /// Explicit anti-mistake confirmation for L3 flash erase/program (`--confirm-flash`).
@@ -90,6 +94,8 @@ impl Default for CallOptions {
             probe: None,
             target: None,
             attach_only: false,
+            speed_khz: None,
+            openocd_target_cfg: None,
             confirm: false,
             confirm_flash: false,
             confirm_chip_erase: false,
@@ -103,6 +109,17 @@ impl Default for CallOptions {
 }
 
 impl CallOptions {
+    pub fn speed_khz(mut self, speed_khz: Option<u32>) -> Self {
+        self.speed_khz = speed_khz;
+        self
+    }
+
+    #[must_use]
+    pub fn openocd_target_cfg(mut self, cfg: Option<String>) -> Self {
+        self.openocd_target_cfg = cfg;
+        self
+    }
+
     pub fn with_timeout_secs(timeout_secs: u64) -> Self {
         Self {
             timeout: Duration::from_secs(timeout_secs),
@@ -349,6 +366,7 @@ pub struct Daemon {
     pub(crate) serial_leases:
         std::sync::Arc<std::sync::Mutex<HashMap<String, crate::SerialLeaseInfo>>>,
     pub(crate) sample_tick_hook: Option<crate::m3_ops::SampleTickHook>,
+    pub(crate) serial_clock_hook: Option<std::sync::Arc<dyn Fn(Instant) -> Duration + Send + Sync>>,
     pub(crate) tasks: crate::m3_ops::SharedTaskMap,
     pub(crate) rtt_cb_cache: crate::m3_ops::RttCbSessionCache,
     pub(crate) rtt_cursors: crate::m3_ops::RttCursorSessionMap,
@@ -430,6 +448,7 @@ impl Daemon {
             serial_transport: Arc::new(crate::serial::NativeSerialTransport::new()),
             serial_leases: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             sample_tick_hook: None,
+            serial_clock_hook: None,
             tasks: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
             rtt_cb_cache: HashMap::new(),
             rtt_cursors: HashMap::new(),
@@ -1183,6 +1202,9 @@ impl Daemon {
                 probe_serial: record.probe_serial.clone(),
                 lease,
                 attach_only: record.attach_only,
+                swd_speed_khz_requested: None,
+                swd_speed_khz_actual: None,
+                swd_speed_attempts: Vec::new(),
                 evidence,
             };
             check_elapsed(start, opts, "connect")?;
@@ -1238,6 +1260,17 @@ impl Daemon {
             ));
         }
         backend_impl.set_attach_only(opts.attach_only);
+        if let Some(khz) = opts.speed_khz.filter(|k| *k > 0) {
+            backend_impl.set_swd_khz(khz);
+        }
+        if let Some(cfg) = opts
+            .openocd_target_cfg
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            backend_impl.set_openocd_target_cfg(cfg);
+        }
         backend_impl.set_timeout(remaining);
 
         let connect_info = match backend_impl.connect() {
@@ -1266,6 +1299,11 @@ impl Daemon {
         if let Some(warning) = enum_warning {
             extra_warnings.push(warning);
         }
+        let swd_info = backend_impl.swd_negotiation_info();
+        let (swd_req, swd_act, swd_attempts) = match &swd_info {
+            Some((req, act, attempts)) => (Some(*req), Some(*act), attempts.clone()),
+            None => (None, None, Vec::new()),
+        };
         let mut meta_warnings = backend_impl.backend_warnings();
         if effective_backend == BackendKind::Fake {
             meta_warnings.insert(0, FAKE_WARNING.to_owned());
@@ -1288,6 +1326,9 @@ impl Daemon {
                 "stop_reason": stop.reason,
                 "lease_id": lease.lease_id,
                 "attach_only": opts.attach_only,
+                "swd_speed_khz_requested": swd_req,
+                "swd_speed_khz_actual": swd_act,
+                "swd_speed_attempts": swd_attempts,
             })),
             Vec::new(),
         ) {
@@ -1347,6 +1388,9 @@ impl Daemon {
             probe_serial,
             lease,
             attach_only: opts.attach_only,
+            swd_speed_khz_requested: swd_req,
+            swd_speed_khz_actual: swd_act,
+            swd_speed_attempts: swd_attempts,
             evidence,
         })
     }
@@ -2546,7 +2590,7 @@ impl Daemon {
         };
         let result = self.run_session_op(&session_id, "flash", false, |b| {
             if !b.capabilities().flash_program {
-                return Err(ErrorInfo::unsupported_capability("flash_program"));
+                return Err(b.unsupported_flash_error("flash_program"));
             }
             b.flash_program(&request)
         })?;
@@ -2604,7 +2648,7 @@ impl Daemon {
         crate::range::validate_flash_erase_range(&target_info, address, length)?;
         self.run_session_op(&session_id, "erase", false, |b| {
             if !b.capabilities().flash_program {
-                return Err(ErrorInfo::unsupported_capability("flash_erase"));
+                return Err(b.unsupported_flash_error("flash_erase"));
             }
             b.flash_erase(address, length)
         })?;
@@ -2658,7 +2702,7 @@ impl Daemon {
         let stop_before = self.session(&session_id)?.stop_id();
         self.run_session_op(&session_id, "chip_erase", false, |b| {
             if !b.capabilities().flash_program {
-                return Err(ErrorInfo::unsupported_capability("chip_erase"));
+                return Err(b.unsupported_flash_error("chip_erase"));
             }
             b.chip_erase()
         })?;

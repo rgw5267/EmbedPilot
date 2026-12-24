@@ -377,6 +377,7 @@ fn serial_mock_capture_until_timeout_single_owner_and_write_confirm() {
                 duration: Some(5),
                 until: Some("wave=10".to_owned()),
                 max_bytes: None,
+                ignore_first_ms: None,
             },
             &c_opts,
         )

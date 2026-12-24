@@ -60,6 +60,7 @@ EmbedPilot 不内置 build 子命令。直接在 shell 运行工程构建命令�
 常规开发任务中用户已要求烧录时，直接带 `--confirm-flash` 完成闭环，**不要每一步都停下来问人**。
 `--confirm-flash` 是防呆显式确认开关（非授权令牌）；`--dry-run` 可先预览计划与范围。
 - `.bin` 默认起始地址 `0x08000000`（可用 `--address` 指定）；`.hex` / `.elf` 按文件内地址段烧录。
+- OpenOCD 烧录走现有会话 `monitor program`；非确认映射芯片必须显式给 `--openocd-target-cfg <cfg>`（勿盲猜 GD32F30x 的 cfg）。J-Link 长线/干扰连接目标失败时自动降速（也可显式 `--speed <khz>`）。
 - daemon 在调用烧录器前做 Flash 区间硬校验（越界返回 `FLASH_RANGE_INVALID` exit 2，绝不传给官方烧录器）。
 
 ```bash
@@ -153,12 +154,14 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `audit list` | 查操作审计；`--session`、`--limit`（默认 50 最大 1000）、`--safety-level` | L0（只读日志） | `entries[]`（`ts`, `method`, `safety_level`, `outcome`, `exit_code`, `args_summary`） |
 | `web` | 获取内嵌 Web GUI 回环 URL（含 `#token=`）；`--open` 打开浏览器 | L0（本地回环+令牌） | `running`, `url`, `listen`, `port` |
 | `skill install` | 安装内嵌 Skill；`--dir`（别名 `--dest`）指定 skills 根目录 | 纯本地文件写入（不走 daemon） | `installed`, `target_dir`, `files`, `file_count` |
+| `pack import` / `pack list` | 导入 CMSIS-Pack Flash 算法缓存供 probe-rs 免手配 YAML；`--target` 指定芯片、`--dir` 缓存根目录 | L0 纯本地（不走 daemon） | `imported`, `yaml_path`, `svd_path`, `families` |
 
 常用补充示例（单步、复位、断点预检、内存读写、符号与 SVD 速查）：
 - 单步与复位：`embedpilot step --session bench1 --count 1 --json`、`embedpilot reset --session bench1 --json`
 - 断点设置与清理：`embedpilot break set --session bench1 --address 0x08000410 --elf build/app.elf --json`、断点列表用 `embedpilot break list --session bench1 --json`（`break clear` 清除指定地址）。
 - 内存直读直写（仅调试用）：`embedpilot read-mem --session bench1 --address 0x20000000 --length 16 --json`、`embedpilot write-mem --session bench1 --address 0x20000000 --data deadbeef --confirm --json`（严禁写 Flash 或超界地址）。
 - 范围擦除（日常优先让 `flash` 处理，慎用全片擦）：`embedpilot erase --session bench1 --address 0x08000000 --length 0x1000 --confirm-flash --json`；全片擦除必须用户明确要求才执行 `embedpilot erase --all --confirm-flash --confirm-chip-erase --session bench1 --json`。
+- Pack 算法导入与串口首字节杂波：缺 Flash 算法时用 `embedpilot pack import <DFP.pack> --target GD32F303VE --json`；CH340 首字节毛刺用 `--ignore-first-ms <MS>`（如 `embedpilot serial capture --port COM6 --ignore-first-ms 20 --json`）。
 - 符号、SVD 与审计核查：`embedpilot symbol --elf build/app.elf --name main --json`、`embedpilot svd list --file GD32F30x_HD.svd --filter GPIO --json`、`embedpilot audit list --session bench1 --limit 20 --json`。
 
 ## 4. 确认开关、防呆边界与“必须停下来问人”的红线

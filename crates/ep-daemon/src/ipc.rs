@@ -61,6 +61,10 @@ pub struct RpcOptions {
     #[serde(default)]
     pub attach_only: bool,
     #[serde(default)]
+    pub speed_khz: Option<u32>,
+    #[serde(default)]
+    pub openocd_target_cfg: Option<String>,
+    #[serde(default)]
     pub confirm: bool,
     #[serde(default)]
     pub confirm_flash: bool,
@@ -95,6 +99,8 @@ impl RpcOptions {
             .probe(self.probe.clone())
             .target(self.target.clone())
             .attach_only(self.attach_only)
+            .speed_khz(self.speed_khz)
+            .openocd_target_cfg(self.openocd_target_cfg.clone())
             .confirm(self.confirm)
             .confirm_flash(self.confirm_flash)
             .confirm_chip_erase(self.confirm_chip_erase)
@@ -1341,6 +1347,8 @@ mod tests {
             probe: Some("jlink:000069745445".to_owned()),
             target: Some("GD32F303VE".to_owned()),
             attach_only: true,
+            speed_khz: None,
+            openocd_target_cfg: None,
             confirm: true,
             confirm_flash: true,
             confirm_chip_erase: false,
