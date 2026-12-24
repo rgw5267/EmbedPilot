@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>EmbedPilot Web GUI</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-mark">EP</span>
+      <div>
+        <h1>EmbedPilot</h1>
+        <p class="subtitle">嵌入式实时调试与可观测仪表盘</p>
+      </div>
+    </div>
+    <div class="topbar-controls">
+      <div class="ws-status">
+        <span id="ws-dot" class="status-dot offline"></span>
+        <span id="ws-status-text">未连接</span>
+      </div>
+      <label class="session-picker-label" for="global-session-select">当前会话</label>
+      <select id="global-session-select" class="session-select" title="选择全局会话（驱动故障现场、日志台与主动操作）">
+        <option value="">（自动/单一会话）</option>
+      </select>
+      <button id="btn-refresh-doctor" class="btn btn-secondary" type="button">新建/刷新自检</button>
+    </div>
+  </header>
+
+  <div id="token-banner" class="token-banner hidden">
+    <div>
+      <strong>需要访问令牌</strong>
+      <span id="token-error-msg">请在 URL 后附加 <code>#token=&lt;token&gt;</code>，或在下方粘贴令牌（令牌由 <code>embedpilot web</code> 输出）。</span>
+    </div>
+    <form id="token-form" class="token-form">
+      <input id="token-input" type="password" placeholder="粘贴 64 位十六进制令牌" autocomplete="off" required>
+      <button type="submit" class="btn btn-primary">连接</button>
+    </form>
+  </div>
+
+  <div id="global-toast" class="toast hidden" role="status"></div>
+
+  <nav class="tabbar" aria-label="主导航">
+    <button class="tab-btn active" data-tab="overview" type="button">概览与自检</button>
+    <button class="tab-btn" data-tab="curves" type="button">实时曲线</button>
+    <button class="tab-btn" data-tab="logs" type="button">日志台</button>
+    <button class="tab-btn" data-tab="fault" type="button">故障现场</button>
+    <button class="tab-btn" data-tab="audit" type="button">操作审计时间线</button>
+  </nav>
+
+  <main class="main-content">
+    <!-- Tab 1: 概览与自检 -->
+    <section id="tab-overview" class="tab-panel active">
+      <div class="cards-grid" id="overview-cards">
+        <div class="card">
+          <div class="card-label">Daemon 运行状态</div>
+          <div id="ov-daemon-state" class="card-value">—</div>
+          <div id="ov-daemon-meta" class="card-sub">PID / 运行时长 —</div>
+        </div>
+        <div class="card">
+          <div class="card-label">当前探针</div>
+          <div id="ov-probe-serial" class="card-value mono">—</div>
+          <div id="ov-probe-meta" class="card-sub">后端 — | SWD — | VTref —</div>
+        </div>
+        <div class="card">
+          <div class="card-label">目标信息</div>
+          <div id="ov-target-part" class="card-value">—</div>
+          <div id="ov-target-meta" class="card-sub">Flash / RAM —</div>
+        </div>
+        <div class="card">
+          <div class="card-label">Trace 能力徽章</div>
+          <div id="ov-trace-pills" class="pill-row"></div>
+          <div id="ov-cap-meta" class="card-sub">能力位图实时读取</div>
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-header">
+          <h2>活跃会话与探针租约</h2>
+          <button id="btn-reload-overview" class="btn btn-sm btn-ghost" type="button">刷新列表</button>
+        </div>
+        <p class="hint">点击任意行设为当前全局会话（故障现场、日志台、采样与控制默认作用于该会话，复用其租约）。</p>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Session ID</th>
+                <th>后端</th>
+                <th>探针序列号</th>
+                <th>运行状态</th>
+                <th>stop_id</th>
+                <th>租约 (lease_id / 剩余 TTL)</th>
+                <th>ELF / SVD</th>
+              </tr>
+            </thead>
+            <tbody id="overview-sessions-body"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-header">
+          <h2>后台任务摘要（RTT Stream / Sample）</h2>
+        </div>
+        <div id="overview-tasks" class="task-chips"></div>
+      </div>
+
+      <div class="panel-box safety-card">
+        <h2>P0 防呆安全策略说明（防手滑误操作，非防恶意绕过）</h2>
+        <ul class="safety-list">
+          <li><span class="badge lvl-L0">L0 只读</span> 读内存、寄存器、SVD、状态与日志：直接放行（仍受地址范围合法性校验约束）。</li>
+          <li><span class="badge lvl-L1">L1 执行状态</span> halt / run / reset / 断点：会话持有租约时放行并写审计。</li>
+          <li><span class="badge lvl-L2">L2 运行时写入</span> 写 RAM / 受控外设窗口 / 串口激励：需显式 <code>--confirm</code> 防呆确认 + 地址范围硬校验（写后回读）。</li>
+          <li><span class="badge lvl-L3">L3 持久破坏</span> Flash 烧录 / 擦除：需显式 <code>--confirm-flash</code>；全片擦除额外需独立 <code>--confirm-chip-erase</code>。</li>
+          <li><span class="badge lvl-L4">L4 宿主逃逸</span> 任意 GDB / 原始探针透传：默认永久禁用，无普通 CLI 放行开关。</li>
+        </ul>
+        <p class="hint">Web GUI 动作白名单进一步收窄：仅开放只读抓取、运行控制、断点与观测采样；不开放写内存、烧录或擦除按钮。有界恢复纪律：传输失败后至多 1 次状态探测 + 1 次受控重连，仍失败则冻结返回 <code>RECOVERY_EXHAUSTED</code>。</p>
+      </div>
+
+      <div class="panel-box">
+        <div class="panel-header">
+          <h2>自检结果 (doctor)</h2>
+          <div class="inline-controls">
+            <label for="doctor-backend-select">后端</label>
+            <select id="doctor-backend-select">
+              <option value="auto">auto</option>
+              <option value="fake">fake</option>
+              <option value="jlink-gdb-server">jlink-gdb-server</option>
+              <option value="probe-rs">probe-rs</option>
+              <option value="openocd">openocd</option>
+            </select>
+            <button id="btn-run-doctor" class="btn btn-primary btn-sm" type="button">运行自检 doctor</button>
+          </div>
+        </div>
+        <pre id="doctor-output" class="json-view">尚未运行自检；点击“运行自检 doctor”（默认 auto 不打开 USB，假后端可选 fake）。</pre>
+      </div>
+    </section>
+
+    <!-- Tab 2: 实时曲线 -->
+    <section id="tab-curves" class="tab-panel">
+      <div class="panel-box">
+        <div class="curves-toolbar">
+          <div class="inline-controls">
+            <label for="sample-task-select">采样任务</label>
+            <select id="sample-task-select" class="wide-select">
+              <option value="">（选择任务或开始新采样）</option>
+            </select>
+            <button id="btn-reload-samples" class="btn btn-sm btn-ghost" type="button">刷新任务</button>
+          </div>
+          <form id="sample-start-form" class="inline-controls wrap">
+            <label for="sample-symbols-input">变量符号</label>
+            <input id="sample-symbols-input" type="text" value="g_wave,g_tick_count" class="mono" title="逗号分隔的 ELF 全局变量名（需会话配置 ELF）">
+            <label for="sample-duration-input">时长(s)</label>
+            <input id="sample-duration-input" type="number" min="1" max="300" value="5" class="num-input">
+            <label for="sample-period-input">周期(ms)</label>
+            <input id="sample-period-input" type="number" min="1" max="60000" value="50" class="num-input">
+            <label for="sample-elf-input">ELF(可选)</label>
+            <input id="sample-elf-input" type="text" placeholder="可留空用会话 ELF" class="mono elf-input">
+            <button id="btn-sample-start" type="submit" class="btn btn-primary">开始采样</button>
+            <button id="btn-sample-stop" type="button" class="btn btn-warn">停止</button>
+          </form>
+        </div>
+        <div id="sample-status-line" class="status-line">状态：空闲 — 支持拖拽框选放大、滚轮缩放、悬停十字游标（显示最近样本点数值）。</div>
+        <div class="chart-container" id="chart-container">
+          <canvas id="sample-canvas"></canvas>
+          <div id="chart-tooltip" class="chart-tooltip hidden"></div>
+        </div>
+        <div class="chart-actions">
+          <button id="btn-reset-zoom" class="btn btn-sm btn-secondary" type="button">重置缩放</button>
+          <span class="hint" id="chart-range-label">时间窗：—</span>
+        </div>
+        <div id="sample-legend" class="legend-row"></div>
+      </div>
+    </section>
+
+    <!-- Tab 3: 日志台 -->
+    <section id="tab-logs" class="tab-panel">
+      <div class="panel-box">
+        <div class="logs-toolbar">
+          <div class="inline-controls wrap">
+            <label for="log-channel-input">RTT 通道</label>
+            <input id="log-channel-input" type="number" min="0" max="15" value="0" class="num-input-sm">
+            <button id="btn-rtt-start" class="btn btn-primary" type="button">启动 RTT 监听</button>
+            <button id="btn-rtt-stop" class="btn btn-warn" type="button">停止监听</button>
+            <label for="log-regex-input">正则过滤</label>
+            <input id="log-regex-input" type="text" placeholder="例如 ERROR|WARN" class="mono regex-input">
+            <label class="checkbox-label"><input id="log-only-match" type="checkbox"> 仅显示匹配</label>
+            <span id="log-match-count" class="badge badge-neutral">匹配 0</span>
+          </div>
+          <div class="inline-controls wrap">
+            <label class="checkbox-label"><input id="log-autoscroll" type="checkbox" checked> 自动滚动</label>
+            <button id="btn-log-clear" class="btn btn-sm btn-ghost" type="button">清空显示</button>
+          </div>
+        </div>
+        <div id="log-regex-error" class="inline-error hidden"></div>
+        <div id="log-warn-banner" class="warn-banner hidden">
+          <span id="log-warn-text"></span>
+          <button id="btn-log-warn-close" class="btn-close" type="button">×</button>
+        </div>
+        <div id="log-trim-notice" class="trim-notice hidden">已裁剪旧日志行，仅保留最近 5000 行</div>
+        <div id="log-output" class="log-output" aria-live="off"></div>
+      </div>
+    </section>
+
+    <!-- Tab 4: 故障现场 -->
+    <section id="tab-fault" class="tab-panel">
+      <div class="panel-box">
+        <div class="fault-toolbar">
+          <div class="inline-controls">
+            <label for="diagnosis-select">诊断报告</label>
+            <select id="diagnosis-select" class="wide-select">
+              <option value="">（暂无诊断报告）</option>
+            </select>
+            <button id="btn-diagnose-run" class="btn btn-primary" type="button">重新抓取 diagnose</button>
+            <button id="btn-diagnosis-download" class="btn btn-secondary" type="button">下载证据 JSON</button>
+          </div>
+          <span id="diagnose-status" class="status-line"></span>
+        </div>
+      </div>
+      <div id="fault-content" class="fault-content">
+        <div class="empty-state">暂无诊断报告。点击“重新抓取 diagnose”或在 AI 运行 <code>embedpilot diagnose</code> 后自动刷新。</div>
+      </div>
+    </section>
+
+    <!-- Tab 5: 操作审计时间线 -->
+    <section id="tab-audit" class="tab-panel">
+      <div class="panel-box">
+        <div class="audit-toolbar">
+          <div class="inline-controls wrap">
+            <label for="audit-filter-session">会话过滤</label>
+            <input id="audit-filter-session" type="text" placeholder="session_id 子串" class="mono">
+            <label for="audit-filter-level">安全级别</label>
+            <select id="audit-filter-level">
+              <option value="">全部 (L0–L4)</option>
+              <option value="L0">L0</option>
+              <option value="L1">L1</option>
+              <option value="L2">L2</option>
+              <option value="L3">L3</option>
+              <option value="L4">L4</option>
+            </select>
+            <label class="checkbox-label"><input id="audit-filter-errors" type="checkbox"> 只看拒绝/非 0 退出码</label>
+            <label class="checkbox-label"><input id="audit-pause" type="checkbox"> 暂停实时追加</label>
+            <span id="audit-paused-badge" class="badge badge-warn hidden">有 0 条新记录</span>
+            <button id="btn-audit-reset-filters" class="btn btn-sm btn-ghost" type="button">清空筛选</button>
+          </div>
+        </div>
+        <div class="table-wrap audit-table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>时间</th>
+                <th>会话</th>
+                <th>方法</th>
+                <th>级别</th>
+                <th>确认标记</th>
+                <th>结果 / exit_code</th>
+                <th>耗时 (ms)</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js" defer></script>
+</body>
+</html>

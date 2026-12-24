@@ -6,15 +6,20 @@ rust-version.workspace = true
 description = "EmbedPilot daemon facade: sessions, stop_id, probe leases, evidence and safety gate (M0 in-process facade)"
 
 [dependencies]
+base64 = "0.22"
 ep-core.workspace = true
 ep-probe.workspace = true
 ep-safety.workspace = true
 ep-target.workspace = true
+getrandom = "0.2"
+httparse = "1"
 interprocess = "2.4"
 regex = "1"
 serialport = "4"
 serde.workspace = true
 serde_json.workspace = true
+sha1 = "0.10"
+tungstenite = "0.29"
 
 [lints]
 workspace = true
