@@ -17,3 +17,9 @@ Files in this directory:
 - m2_dwarf_fixture.axf / m2_dwarf_fixture.bin
   Self-built minimal Cortex-M4 firmware with full DWARF (`-g -O0`, ARM Compiler 6.16),
   reproducible via `scripts/m2-fixture/build.ps1`.
+- m6_fixture.axf / m6_fixture.bin
+  M6 acceptance selftest firmware built with CMake + Ninja + Keil ARM Compiler 6.16
+  (`-g -O0`, `Debug`, toolchain `examples/m6-selftest/cmake/toolchain-ac6.cmake`) from
+  `examples/m6-selftest/` (`cmake --preset default` && `cmake --build --preset default`).
+  Contains intentional self-test defect for HIL / Agent debugging acceptance; see
+  `examples/m6-selftest/README.md`. Rebuilt offline copy used for offline reference/tests.
