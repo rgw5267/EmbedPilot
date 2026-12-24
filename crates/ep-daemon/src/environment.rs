@@ -25,25 +25,24 @@ pub fn safety_policy_summary(policy: &SafetyPolicy) -> SafetyPolicySummary {
     let l2 = match policy.l2 {
         SafetyDecision::Allow => "allow（当前策略直接放行 L2 运行时写入）".to_owned(),
         SafetyDecision::RequireConfirmation => {
-            "requires_confirmation（M1: 显式 --confirm 放行；M4: 升级为绑定操作参数哈希的确认令牌）"
-                .to_owned()
+            "requires_confirmation（防呆确认：显式 --confirm 放行 L2 运行时写入）".to_owned()
         }
         SafetyDecision::Deny => "deny（当前策略拒绝 L2 运行时写入）".to_owned(),
     };
     let l3 = match policy.l3 {
         SafetyDecision::Allow => "allow（当前策略放行 L3）".to_owned(),
         SafetyDecision::RequireConfirmation => {
-            "requires_confirmation（M1: 显式 --confirm-flash 高风险放行；M4: 限位文件 + 参数绑定令牌）"
+            "requires_confirmation（防呆确认：显式 --confirm-flash 放行 L3，全片擦除另需 --confirm-chip-erase）"
                 .to_owned()
         }
         SafetyDecision::Deny => {
-            "deny（默认拒绝；M1 仅允许显式 --confirm-flash 高风险放行测试/HIL 路径；M4 升级为限位文件显式开启 + 人工确认令牌）"
+            "deny（默认拒绝；显式 --confirm-flash 防呆放行 L3 烧录/范围擦除，全片擦除另需 --confirm-chip-erase）"
                 .to_owned()
         }
     };
     let l4 = match policy.l4 {
         SafetyDecision::Allow => "allow（当前策略放行 L4）".to_owned(),
-        _ => "deny（默认禁用；M1 不提供放行开关，M4 需独立开关 + 每次显式确认）".to_owned(),
+        _ => "deny（L4 宿主逃逸默认禁用，无 CLI 放行开关）".to_owned(),
     };
     SafetyPolicySummary {
         l0,
@@ -51,7 +50,8 @@ pub fn safety_policy_summary(policy: &SafetyPolicy) -> SafetyPolicySummary {
         l2,
         l3,
         l4,
-        m1_flags: "--confirm 用于 L2（写 RAM）显式确认；--confirm-flash 用于 L3（Flash 烧录/擦除）高风险显式确认；L4 逃逸无放行开关".to_owned(),
+        m1_flags: "防呆显式确认（非授权令牌）：--confirm 用于 L2（写 RAM/外设窗口、串口注入）；--confirm-flash 用于 L3（Flash 烧录/范围擦除）；--confirm-chip-erase 为全片擦除额外独立确认；L4 逃逸无放行开关".to_owned(),
+        confirm_flags: "--confirm (L2), --confirm-flash (L3), --confirm-chip-erase (chip erase extra), L4 disabled".to_owned(),
     }
 }
 

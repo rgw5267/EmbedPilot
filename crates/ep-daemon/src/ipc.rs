@@ -64,6 +64,8 @@ pub struct RpcOptions {
     pub confirm: bool,
     #[serde(default)]
     pub confirm_flash: bool,
+    #[serde(default)]
+    pub confirm_chip_erase: bool,
     /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
     #[serde(default)]
     pub probe_open: bool,
@@ -95,6 +97,7 @@ impl RpcOptions {
             .attach_only(self.attach_only)
             .confirm(self.confirm)
             .confirm_flash(self.confirm_flash)
+            .confirm_chip_erase(self.confirm_chip_erase)
             .probe_open(self.probe_open)
             .elf(self.elf.clone())
             .svd(self.svd.clone())
@@ -647,7 +650,7 @@ fn handle_client(stream: Stream, state: &Arc<ServerState>) {
                         ))),
                     }
                 } else {
-                    match dispatch(state, &request.method, request.params) {
+                    match dispatch(state, &request.method, request.params, Some(request.id)) {
                         Ok(result) => RpcResponse {
                             protocol_version: PROTOCOL_VERSION,
                             id,
@@ -740,7 +743,94 @@ fn to_value<T: Serialize>(value: T, method: &str) -> Result<Value, ErrorInfo> {
         .map_err(|err| ErrorInfo::internal(format!("RPC `{method}` 结果序列化失败：{err}")))
 }
 
-fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Result<Value, ErrorInfo> {
+fn dispatch(
+    state: &Arc<ServerState>,
+    method: &str,
+    params: Value,
+    request_id: Option<u64>,
+) -> Result<Value, ErrorInfo> {
+    let started = std::time::Instant::now();
+    let result = dispatch_inner(state, method, params.clone());
+    if !matches!(method, "ping" | "status" | "task_wait" | "shutdown") {
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let (audit_logger, session_id, probe_serial, backend_label) = {
+            let d = state.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            let explicit_sid = params
+                .get("opts")
+                .and_then(|o| o.get("session"))
+                .and_then(Value::as_str)
+                .or_else(|| params.get("session").and_then(Value::as_str));
+            let resolved_sid = result
+                .as_ref()
+                .ok()
+                .and_then(|v| v.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let sid = resolved_sid
+                .or_else(|| explicit_sid.map(str::to_owned))
+                .unwrap_or_default();
+            let rec = if sid.is_empty() {
+                None
+            } else {
+                d.sessions.get(&ep_core::SessionId::new(sid.clone()))
+            };
+            let ps = rec.and_then(|r| r.probe_serial.clone());
+            let bk = rec
+                .map(|r| r.backend_kind.as_str().to_owned())
+                .or_else(|| {
+                    params
+                        .get("backend")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "local".to_owned());
+            (d.audit_logger(), sid, ps, bk)
+        };
+        let safety_level = crate::audit::classify_rpc_safety(method, &params);
+        let opts_val = params.get("opts").unwrap_or(&params);
+        let confirmed = opts_val
+            .get("confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let confirm_flash = opts_val
+            .get("confirm_flash")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let confirm_chip_erase = opts_val
+            .get("confirm_chip_erase")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let outcome_str = match &result {
+            Ok(_) => "ok".to_owned(),
+            Err(err) => err.code.clone(),
+        };
+        let exit_code = crate::audit::exit_code_for_outcome(&result);
+        audit_logger.record(&crate::audit::AuditEntry {
+            ts: ep_core::time::now_rfc3339(),
+            ts_ms: now_unix_ms(),
+            request_id,
+            session_id,
+            method: method.to_owned(),
+            safety_level,
+            confirmed,
+            confirm_flash,
+            confirm_chip_erase,
+            args_summary: crate::audit::summarize_args(method, &params),
+            outcome: outcome_str,
+            exit_code,
+            duration_ms,
+            probe_serial,
+            backend: backend_label,
+        });
+    }
+    result
+}
+
+fn dispatch_inner(
+    state: &Arc<ServerState>,
+    method: &str,
+    params: Value,
+) -> Result<Value, ErrorInfo> {
     if method == "ping" {
         return Ok(json!({
             "ok": true,
@@ -985,6 +1075,29 @@ fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Result<Val
             let plan = daemon.plan(p.backend, &p.command, p.action, p.session.as_ref());
             to_value(plan, method)
         }
+        "audit_list" => {
+            #[derive(Deserialize)]
+            struct AuditListParams {
+                #[serde(default)]
+                session: Option<String>,
+                #[serde(default)]
+                limit: Option<usize>,
+                #[serde(default)]
+                safety_level: Option<String>,
+            }
+            let p: AuditListParams = parse_params(params, method)?;
+            let level = match p.safety_level.as_deref() {
+                Some(raw) if !raw.trim().is_empty() => Some(crate::audit::parse_safety_level(raw)?),
+                _ => None,
+            };
+            let report = crate::audit::read_audit_list(
+                daemon.audit_logger().dir(),
+                p.session.as_deref(),
+                p.limit.unwrap_or(crate::audit::DEFAULT_AUDIT_LIMIT),
+                level,
+            )?;
+            to_value(report, method)
+        }
         other => Err(ErrorInfo::invalid_argument(format!(
             "未知 daemon RPC 方法 `{other}`"
         ))),
@@ -1122,6 +1235,7 @@ mod tests {
             attach_only: true,
             confirm: true,
             confirm_flash: true,
+            confirm_chip_erase: false,
             probe_open: true,
             elf: Some("build/app.axf".to_owned()),
             svd: Some("GD32F30x_HD.svd".to_owned()),
@@ -1136,6 +1250,7 @@ mod tests {
         assert!(mapped.attach_only);
         assert!(mapped.confirm);
         assert!(mapped.confirm_flash);
+        assert!(!mapped.confirm_chip_erase);
         assert!(mapped.probe_open);
         assert_eq!(mapped.elf.as_deref(), Some("build/app.axf"));
         assert_eq!(mapped.svd.as_deref(), Some("GD32F30x_HD.svd"));

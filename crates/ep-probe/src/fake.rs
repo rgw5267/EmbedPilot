@@ -431,6 +431,16 @@ impl FakeBackend {
         self.ram_write(address, bytes);
     }
 
+    /// Test helper: directly patch simulated Flash bytes without host policy
+    /// (simulates external flash modification / out-of-band programmer).
+    pub fn set_flash_value(&mut self, address: u32, bytes: &[u8]) {
+        if !self.config.target.contains_flash(address, bytes.len()) {
+            return;
+        }
+        let off = (address - self.config.target.flash_base) as usize;
+        self.flash[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
     /// Test helper: make the next `count` `read_memory` calls overlapping
     /// `address` fail (simulates transient probe read failure -> CSV `ERR`).
     pub fn arm_read_failure(&mut self, address: u32, count: usize) {

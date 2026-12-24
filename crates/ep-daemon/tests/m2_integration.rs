@@ -302,9 +302,14 @@ fn precise_bus_error_bfar_svd_flash_match_and_mismatch() {
     assert!((44..=49).contains(&line), "unexpected fault line {line}");
 
     // Corrupt one flash byte (L3 write with --confirm-flash) -> mismatch detected.
-    let write_opts = opts.clone().confirm_flash(true);
     daemon
-        .write_memory(BackendKind::Fake, 0x0800_0010, &[0xFF], &write_opts)
+        .debug_fake_hook(ep_daemon::FakeHookParams {
+            action: "set_flash_value".to_owned(),
+            session: Some(SessionId::new("s-bus")),
+            address: Some(0x0800_0010),
+            data_hex: Some("ff".to_owned()),
+            ..Default::default()
+        })
         .unwrap();
     let state = daemon.state(BackendKind::Fake, &opts).unwrap();
     assert_eq!(state.stop_id.get(), fault_stop_id);

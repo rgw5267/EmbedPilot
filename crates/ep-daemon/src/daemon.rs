@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use ep_core::{
     codes, BackendInfo, BackendKind, ErrorCategory, ErrorInfo, Evidence, EvidenceData,
-    FaultRegisters, SessionId, StopId, StopInfo, StopReason, TargetInfo, TargetRunState,
+    FaultRegisters, SessionId, StopId, StopReason, TargetInfo, TargetRunState,
 };
 use ep_probe::fake::{FaultScenario, HardFaultMode};
 use ep_probe::routing::split_selector;
@@ -66,8 +66,10 @@ pub struct CallOptions {
     pub attach_only: bool,
     /// Explicit M1 confirmation for L2 runtime writes (`--confirm`).
     pub confirm: bool,
-    /// Explicit M1 high-risk confirmation for L3 flash erase/program (`--confirm-flash`).
+    /// Explicit anti-mistake confirmation for L3 flash erase/program (`--confirm-flash`).
     pub confirm_flash: bool,
+    /// Extra independent confirmation required for chip erase (`--confirm-chip-erase`).
+    pub confirm_chip_erase: bool,
     /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
     pub probe_open: bool,
     /// Optional ELF/AXF/OUT firmware path for symbols/DWARF/flash comparison.
@@ -90,6 +92,7 @@ impl Default for CallOptions {
             attach_only: false,
             confirm: false,
             confirm_flash: false,
+            confirm_chip_erase: false,
             probe_open: false,
             elf: None,
             svd: None,
@@ -150,6 +153,12 @@ impl CallOptions {
     }
 
     #[must_use]
+    pub fn confirm_chip_erase(mut self, confirm_chip_erase: bool) -> Self {
+        self.confirm_chip_erase = confirm_chip_erase;
+        self
+    }
+
+    #[must_use]
     pub fn probe_open(mut self, probe_open: bool) -> Self {
         self.probe_open = probe_open;
         self
@@ -181,7 +190,6 @@ impl CallOptions {
 }
 
 pub type SharedBackend = std::sync::Arc<std::sync::Mutex<Box<dyn ProbeBackend>>>;
-
 pub(crate) fn lock_backend(b: &SharedBackend) -> std::sync::MutexGuard<'_, Box<dyn ProbeBackend>> {
     b.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -260,6 +268,8 @@ pub struct Daemon {
     pub(crate) rtt_cb_cache: crate::m3_ops::RttCbSessionCache,
     pub(crate) rtt_cursors: crate::m3_ops::RttCursorSessionMap,
     pub(crate) rtt_channel_locks: crate::m3_ops::RttChannelLockMap,
+    pub(crate) recovery: crate::recovery::RecoveryTracker,
+    pub(crate) audit: Arc<crate::audit::AuditLogger>,
 }
 
 impl Default for Daemon {
@@ -281,11 +291,14 @@ impl Daemon {
     }
 
     pub fn with_artifact_dir(dir: PathBuf) -> Self {
-        Self::with_components(
+        let audit_dir = crate::audit::resolve_audit_dir(Some(&dir.join("audit")));
+        let mut d = Self::with_components(
             BackendRegistry::default(),
             ArtifactStore::new(dir),
             SafetyPolicy::default(),
-        )
+        );
+        d.audit = Arc::new(crate::audit::AuditLogger::new(audit_dir));
+        d
     }
 
     pub fn with_policy(policy: SafetyPolicy) -> Self {
@@ -323,7 +336,23 @@ impl Daemon {
             rtt_cb_cache: HashMap::new(),
             rtt_cursors: HashMap::new(),
             rtt_channel_locks: HashMap::new(),
+            recovery: crate::recovery::RecoveryTracker::default(),
+            audit: Arc::new(crate::audit::AuditLogger::new(
+                crate::audit::resolve_audit_dir(default_audit_override().as_deref()),
+            )),
         }
+    }
+
+    /// Override the audit log directory (tests / `--audit-dir`).
+    #[must_use]
+    pub fn with_audit_dir(mut self, dir: PathBuf) -> Self {
+        self.audit = Arc::new(crate::audit::AuditLogger::new(dir));
+        self
+    }
+
+    /// Shared audit logger handle.
+    pub fn audit_logger(&self) -> Arc<crate::audit::AuditLogger> {
+        Arc::clone(&self.audit)
     }
 
     /// Replace the probe enumerator (used by tests to avoid touching real USB).
@@ -863,6 +892,27 @@ impl Daemon {
             .get(&session_id)
             .map(|rec| rec.probe_key.clone())
         {
+            // Explicit connect on an existing session recovers or clears flags.
+            let needs_recovery = self
+                .recovery
+                .state(&session_id)
+                .is_some_and(|st| st.needs_manual_recovery || st.just_recovered);
+            if needs_recovery {
+                let b = self.session(&session_id)?.backend.clone();
+                let res = {
+                    let mut g = lock_backend(&b);
+                    let _ = g.disconnect();
+                    g.set_attach_only(opts.attach_only);
+                    g.connect()
+                };
+                if let Err(err) = res {
+                    return Err(ErrorInfo::recovery_exhausted().next_action(format!(
+                        "显式 connect 重连仍失败（{}）：自动恢复已达上限，请检查目标供电与 SWD 接线或拔插 USB 探针",
+                        err.message
+                    )));
+                }
+            }
+            self.recovery.clear(&session_id);
             let lease = self.leases.acquire(&probe_key, &session_id)?;
             if let Some(record) = self.sessions.get_mut(&session_id) {
                 record.lease_id = lease.lease_id.clone();
@@ -1041,6 +1091,7 @@ impl Daemon {
             svd_cache,
         };
         self.sessions.insert(session_id.clone(), record);
+        self.recovery.clear(&session_id);
 
         Ok(ConnectReport {
             session_id,
@@ -1069,9 +1120,11 @@ impl Daemon {
         let meta = self.evidence_meta(&session_id)?;
         let probe_key = self.session(&session_id)?.probe_key.clone();
         self.cancel_session_tasks(&session_id);
+        // Cleanup must always succeed even when transport/backend is broken or
+        // session is frozen with RECOVERY_EXHAUSTED.
         {
             let record = self.session(&session_id)?;
-            lock_backend(&record.backend).disconnect()?;
+            let _ = lock_backend(&record.backend).disconnect();
         }
         self.serial_leases
             .lock()
@@ -1081,6 +1134,7 @@ impl Daemon {
         self.rtt_cursors.remove(&session_id);
         self.leases.release(&probe_key, &session_id);
         self.sessions.remove(&session_id);
+        self.recovery.clear(&session_id);
         check_elapsed(start, opts, "disconnect")?;
         let evidence = build_evidence(
             &meta,
@@ -1105,11 +1159,9 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        self.recovery.ensure_healthy_or_fail(&session_id)?;
 
-        let stop = {
-            let record = self.session_mut(&session_id)?;
-            lock_backend(&record.backend).halt()?
-        };
+        let stop = self.run_session_op(&session_id, "halt", false, |b| b.halt())?;
         if let Some(record) = self.sessions.get_mut(&session_id) {
             record.last_stop_reason = Some(stop.reason);
         }
@@ -1146,11 +1198,9 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        self.recovery.ensure_healthy_or_fail(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        {
-            let record = self.session(&session_id)?;
-            lock_backend(&record.backend).resume()?;
-        }
+        self.run_session_op(&session_id, "run", false, |b| b.resume())?;
         if let Some(rec) = self.sessions.get_mut(&session_id) {
             rec.last_stop_reason = None;
         }
@@ -1192,21 +1242,21 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        self.recovery.ensure_healthy_or_fail(&session_id)?;
 
-        let stop = {
-            let backend = self.session(&session_id)?.backend.clone();
-            let mut b = lock_backend(&backend);
-            let mut last: Option<StopInfo> = None;
-            for _ in 0..count {
-                let current = b.step()?;
-                let hit_breakpoint = current.reason == StopReason::Breakpoint;
-                last = Some(current);
+        let first_step = self.run_session_op(&session_id, "step", false, |b| b.step())?;
+        let mut last = Some(first_step);
+        if first_step.reason != StopReason::Breakpoint {
+            for _ in 1..count {
+                let next = self.run_session_op(&session_id, "step", false, |b| b.step())?;
+                let hit_breakpoint = next.reason == StopReason::Breakpoint;
+                last = Some(next);
                 if hit_breakpoint {
                     break;
                 }
             }
-            last.ok_or_else(|| ErrorInfo::internal("step 未产生停止结果"))?
-        };
+        }
+        let stop = last.ok_or_else(|| ErrorInfo::internal("step 未产生停止结果"))?;
         if let Some(record) = self.sessions.get_mut(&session_id) {
             record.last_stop_reason = Some(stop.reason);
         }
@@ -1244,11 +1294,9 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        self.recovery.ensure_healthy_or_fail(&session_id)?;
 
-        let stop = {
-            let record = self.session_mut(&session_id)?;
-            lock_backend(&record.backend).reset()?
-        };
+        let stop = self.run_session_op(&session_id, "reset", false, |b| b.reset())?;
         if let Some(record) = self.sessions.get_mut(&session_id) {
             record.last_stop_reason = Some(stop.reason);
         }
@@ -1284,6 +1332,19 @@ impl Daemon {
     /// inconsistent snapshot. If `stop_id` or run state changes mid-read,
     /// returns `MIXED_STOP_STATE` (exit 2).
     pub fn state(
+        &mut self,
+        backend: BackendKind,
+        opts: &CallOptions,
+    ) -> Result<StateReport, ErrorInfo> {
+        let sid = self.session_id_hint(opts);
+        let res = self.state_inner(backend, opts);
+        if let Some(id) = sid {
+            self.observe_transport_result(&id, &res);
+        }
+        res
+    }
+
+    fn state_inner(
         &mut self,
         backend: BackendKind,
         opts: &CallOptions,
@@ -1532,6 +1593,19 @@ impl Daemon {
     /// source mapping, CFI stack trace, BFAR/MMFAR SVD lookup and at most
     /// three ranked hypotheses with concrete next-step CLI commands.
     pub fn diagnose(
+        &mut self,
+        backend: BackendKind,
+        opts: &CallOptions,
+    ) -> Result<DiagnoseReport, ErrorInfo> {
+        let sid = self.session_id_hint(opts);
+        let res = self.diagnose_inner(backend, opts);
+        if let Some(id) = sid {
+            self.observe_transport_result(&id, &res);
+        }
+        res
+    }
+
+    fn diagnose_inner(
         &mut self,
         backend: BackendKind,
         opts: &CallOptions,
@@ -2023,6 +2097,18 @@ impl Daemon {
                 fake.set_memory_value(addr, &bytes);
                 Ok(json!({ "address": addr, "bytes_written": bytes.len() }))
             }
+            "set_flash_value" => {
+                let addr = params
+                    .address
+                    .ok_or_else(|| ErrorInfo::invalid_argument("set_flash_value 需要 address"))?;
+                let bytes = if let Some(h) = &params.data_hex {
+                    decode_hex_helper(h)?
+                } else {
+                    params.data_text.clone().unwrap_or_default().into_bytes()
+                };
+                fake.set_flash_value(addr, &bytes);
+                Ok(json!({ "address": addr, "bytes_written": bytes.len() }))
+            }
             "arm_read_failure" => {
                 let addr = params.address.unwrap_or(0x2000_0000);
                 fake.arm_read_failure(addr, params.reads.unwrap_or(1));
@@ -2046,14 +2132,19 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        let target_info = self.session(&session_id)?.target.clone();
+        crate::range::validate_read_memory(&target_info, address, length)?;
         let stop_before = self.session(&session_id)?.stop_id();
 
-        let bytes = {
-            let record = self.session_mut(&session_id)?;
-            lock_backend(&record.backend).read_memory(address, length)?
-        };
+        let bytes = self.run_session_op(&session_id, "read-mem", true, |b| {
+            b.read_memory(address, length)
+        })?;
         let stop_after = self.session(&session_id)?.stop_id();
-        if stop_after != stop_before {
+        let just_recovered = self
+            .recovery
+            .state(&session_id)
+            .is_some_and(|st| st.just_recovered);
+        if stop_after != stop_before && !just_recovered {
             return Err(ErrorInfo::stale_stop_id(stop_before, stop_after));
         }
         let meta = self.evidence_meta(&session_id)?;
@@ -2091,8 +2182,9 @@ impl Daemon {
 
     /// ## `write-mem`
     ///
-    /// L2 (RAM) requires `--confirm` in M1; L3 (Flash) requires `--confirm-flash`
-    /// (default denied). L4 escapes are always denied.
+    /// L2 RAM / controlled peripheral window requires `--confirm`; hard range
+    /// validation (RAM + controlled peripheral window 0x40000000..0x40100000,
+    /// <=64KiB, non-zero, no overflow, no Flash/SCS) runs before any backend write.
     pub fn write_memory(
         &mut self,
         backend: BackendKind,
@@ -2100,6 +2192,12 @@ impl Daemon {
         data: &[u8],
         opts: &CallOptions,
     ) -> Result<WriteMemoryReport, ErrorInfo> {
+        // Hard range gate FIRST so any write outside SRAM/controlled-periph window
+        // is uniformly rejected as MEMORY_OUT_OF_RANGE (exit 2) before safety confirm prompts.
+        let target_for_range = self
+            .opts_session_target(opts)
+            .unwrap_or_else(TargetInfo::gd32f303ve);
+        crate::range::validate_write_memory(&target_for_range, address, data.len())?;
         let action = Action::WriteMemory {
             address,
             length: u32::try_from(data.len()).unwrap_or(u32::MAX),
@@ -2110,17 +2208,21 @@ impl Daemon {
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
+        let target_info = self.session(&session_id)?.target.clone();
+        crate::range::validate_write_memory(&target_info, address, data.len())?;
         let stop_before = self.session(&session_id)?.stop_id();
 
-        let verified = {
-            let backend = self.session(&session_id)?.backend.clone();
-            let mut b = lock_backend(&backend);
+        let verified = self.run_session_op(&session_id, "write-mem", false, |b| {
             b.write_memory(address, data)?;
             let readback = b.read_memory(address, data.len())?;
-            readback == data
-        };
+            Ok(readback == data)
+        })?;
         let stop_after = self.session(&session_id)?.stop_id();
-        if stop_after != stop_before {
+        let just_recovered = self
+            .recovery
+            .state(&session_id)
+            .is_some_and(|st| st.just_recovered);
+        if stop_after != stop_before && !just_recovered {
             return Err(ErrorInfo::stale_stop_id(stop_before, stop_after));
         }
         let meta = self.evidence_meta(&session_id)?;
@@ -2175,12 +2277,9 @@ impl Daemon {
         let data = fs::read(&file).map_err(|err| {
             ErrorInfo::invalid_argument(format!("无法读取固件文件 `{file}`：{err}"))
         })?;
-        if data.is_empty() {
-            return Err(ErrorInfo::invalid_argument(format!(
-                "固件文件 `{file}` 为空，拒绝烧录"
-            )));
-        }
         let format = FirmwareFormat::detect(&file, &data);
+        let target_info = self.session(&session_id)?.target.clone();
+        crate::range::validate_flash_image(&target_info, &file, &data, address, format)?;
         let request = FlashProgramRequest {
             file_path: file.clone(),
             format,
@@ -2188,13 +2287,12 @@ impl Daemon {
             length: u32::try_from(data.len()).unwrap_or(u32::MAX),
             data,
         };
-        let result = {
-            let record = self.session_mut(&session_id)?;
-            if !lock_backend(&record.backend).capabilities().flash_program {
+        let result = self.run_session_op(&session_id, "flash", false, |b| {
+            if !b.capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("flash_program"));
             }
-            lock_backend(&record.backend).flash_program(&request)?
-        };
+            b.flash_program(&request)
+        })?;
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
             if stop_after != stop_before {
@@ -2245,20 +2343,14 @@ impl Daemon {
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        {
-            let record = self.session_mut(&session_id)?;
-            if !record.target.contains_flash(address, length as usize) {
-                return Err(ErrorInfo::memory_out_of_range(
-                    address,
-                    length as usize,
-                    "超出目标 Flash 映射范围",
-                ));
-            }
-            if !lock_backend(&record.backend).capabilities().flash_program {
+        let target_info = self.session(&session_id)?.target.clone();
+        crate::range::validate_flash_erase_range(&target_info, address, length)?;
+        self.run_session_op(&session_id, "erase", false, |b| {
+            if !b.capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("flash_erase"));
             }
-            lock_backend(&record.backend).flash_erase(address, length)?;
-        }
+            b.flash_erase(address, length)
+        })?;
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
             if stop_after != stop_before {
@@ -2296,18 +2388,23 @@ impl Daemon {
     ) -> Result<EraseReport, ErrorInfo> {
         let action = Action::ChipErase;
         self.enforce_write_policy(backend, opts, &action)?;
+        if !opts.confirm_chip_erase {
+            return Err(ErrorInfo::confirmation_required("chip-erase", ep_safety::SafetyLevel::L3)
+                .next_action(
+                    "全片擦除会抹掉整片 Flash（含用户数据/参数区/Bootloader 配置）；确认确有必要时请同时加 --confirm-flash --confirm-chip-erase",
+                ));
+        }
         timeout_guard(opts, "erase")?;
         let start = Instant::now();
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        {
-            let record = self.session_mut(&session_id)?;
-            if !lock_backend(&record.backend).capabilities().flash_program {
+        self.run_session_op(&session_id, "chip_erase", false, |b| {
+            if !b.capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("chip_erase"));
             }
-            lock_backend(&record.backend).chip_erase()?;
-        }
+            b.chip_erase()
+        })?;
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
             if stop_after != stop_before {
@@ -2350,6 +2447,70 @@ impl Daemon {
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
 
+        let normalized = address & !1;
+        let existing_bps =
+            match lock_backend(&self.session(&session_id)?.backend).list_breakpoints() {
+                Ok(list) => list,
+                Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
+                Err(err) => return Err(err),
+            };
+        let caps = lock_backend(&self.session(&session_id)?.backend).capabilities();
+        let hw_limit = usize::try_from(caps.hardware_breakpoints).unwrap_or(0);
+        let already_set = existing_bps.contains(&normalized);
+
+        // Precheck: ELF freshness (same stop_id) + code section membership.
+        let target_info = self.session(&session_id)?.target.clone();
+        let run_before = self.session(&session_id)?.run_state();
+        let elf = self.ensure_elf(&session_id, opts)?;
+        let mut precheck = crate::reports::BreakPrecheck::default();
+        if !target_info.contains_flash(normalized, 2) {
+            precheck.warnings.push("BREAKPOINT_OUTSIDE_FLASH: 断点地址不在目标 Flash 区间内（若为 SRAM 软件断点请确认后端支持）".to_owned());
+        }
+        if let Some(elf) = &elf {
+            let in_code = elf.contains_code_address(normalized);
+            precheck.in_code_section = Some(in_code);
+            if !in_code {
+                precheck.hints.push(format!(
+                    "断点地址 0x{normalized:08X} 不在 ELF 已知可执行代码段/函数符号区间内（可能被 --gc-sections 回收、内联或地址非代码）"
+                ));
+            }
+            if !elf.has_debug_line() {
+                precheck.hints.push(
+                    "DWARF_LINE_INFO_MISSING: ELF 缺少 .debug_line，行号/局部变量可能不全；调试建议 -O0 -g（硬件断点本身不受 -O2 限制）".to_owned(),
+                );
+            }
+            if run_before == TargetRunState::Halted {
+                let b_arc = self.session(&session_id)?.backend.clone();
+                let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
+                    check_shared_snapshot(&b_arc, stop_before, run_before, "break precheck")?;
+                    let data = lock_backend(&b_arc).read_memory(addr, len)?;
+                    check_shared_snapshot(&b_arc, stop_before, run_before, "break precheck")?;
+                    Ok(data)
+                };
+                if let Ok(check) = elf.compare_flash(
+                    target_info.flash_base,
+                    target_info.flash_size,
+                    &mut read_mem,
+                ) {
+                    precheck.elf_matches_target = Some(check.elf_matches_target);
+                    if !check.elf_matches_target {
+                        precheck.warnings.push("ELF_FLASH_MISMATCH".to_owned());
+                        precheck.hints.push(
+                            "代码已修改或未烧录到当前目标，断点地址可能与运行固件不匹配，请先执行 embedpilot flash 烧录后再设断点".to_owned(),
+                        );
+                    }
+                }
+            }
+        }
+
+        // Limit check when software breakpoints are not declared/supported.
+        if !already_set && hw_limit > 0 && existing_bps.len() >= hw_limit {
+            return Err(ErrorInfo::breakpoint_limit(hw_limit).next_action(format!(
+                "已达硬件断点上限（{hw_limit} 个），后端未声明软件断点支持。先用 `embedpilot break clear --address <ADDR>` 清除旧断点。precheck hints: {}",
+                if precheck.hints.is_empty() { "无".to_owned() } else { precheck.hints.join("；") }
+            )));
+        }
+
         let breakpoint = {
             let record = self.session_mut(&session_id)?;
             lock_backend(&record.backend).set_breakpoint(address)?
@@ -2373,14 +2534,16 @@ impl Daemon {
                 "address": breakpoint.address,
                 "index": breakpoint.index,
                 "breakpoints": breakpoints,
+                "precheck": precheck,
             })),
-            Vec::new(),
+            precheck.warnings.clone(),
         )?;
         Ok(SetBreakpointReport {
             session_id,
             stop_id: stop_after,
             breakpoint,
             breakpoints,
+            precheck,
             evidence,
         })
     }
@@ -2482,7 +2645,7 @@ impl Daemon {
             safety,
             target,
             session_id: session.cloned(),
-            note: "dry-run：未访问或修改目标；M1 策略：L2 需显式 --confirm，L3 默认拒绝（仅高风险 --confirm-flash 放行测试/HIL 路径），L4 始终拒绝；M4 升级为限位文件与参数绑定确认令牌".to_owned(),
+            note: "dry-run：未访问或修改目标；P0 防呆策略：L2 需显式 --confirm，L3 烧录/范围擦除需 --confirm-flash，全片擦除另需 --confirm-chip-erase，L4 始终禁用（无令牌交换）".to_owned(),
         }
     }
 
@@ -2543,6 +2706,16 @@ impl Daemon {
                 Err(ErrorInfo::safety_denied(action.name(), assessment.level))
             }
         }
+    }
+
+    fn opts_session_target(&self, opts: &CallOptions) -> Option<TargetInfo> {
+        if let Some(sid) = &opts.session {
+            if let Some(rec) = self.sessions.get(sid) {
+                return Some(rec.target.clone());
+            }
+        }
+        self.session_id_hint(opts)
+            .and_then(|id| self.sessions.get(&id).map(|r| r.target.clone()))
     }
 
     fn target_for_plan(
@@ -2653,6 +2826,16 @@ impl Daemon {
         Ok(session_id)
     }
 
+    pub(crate) fn session_id_hint(&self, opts: &CallOptions) -> Option<SessionId> {
+        if let Some(id) = &opts.session {
+            return Some(id.clone());
+        }
+        if self.sessions.len() == 1 {
+            return self.sessions.keys().next().cloned();
+        }
+        None
+    }
+
     pub(crate) fn session(&self, id: &SessionId) -> Result<&SessionRecord, ErrorInfo> {
         self.sessions
             .get(id)
@@ -2666,8 +2849,52 @@ impl Daemon {
     }
 
     pub(crate) fn ensure_lease(&mut self, session_id: &SessionId) -> Result<(), ErrorInfo> {
+        self.recovery.ensure_healthy_or_fail(session_id)?;
         let probe_key = self.session(session_id)?.probe_key.clone();
         self.leases.renew(&probe_key, session_id).map(|_| ())
+    }
+
+    /// Run a single backend call under bounded session recovery.
+    pub(crate) fn run_session_op<R, F>(
+        &mut self,
+        session_id: &SessionId,
+        label: &str,
+        allow_retry: bool,
+        op: F,
+    ) -> Result<R, ErrorInfo>
+    where
+        F: FnMut(&mut dyn ep_probe::ProbeBackend) -> Result<R, ErrorInfo>,
+    {
+        let backend = self.session(session_id)?.backend.clone();
+        let ram_base = self.session(session_id)?.target.ram_base;
+        let attach_only = self.session(session_id)?.attach_only;
+        self.recovery.run_with_recovery(
+            session_id,
+            &backend,
+            ram_base,
+            attach_only,
+            label,
+            allow_retry,
+            op,
+        )
+    }
+
+    /// Observe transport failures from multi-read composite operations
+    /// (`state`, `diagnose`, `symbol`, `periph_read`) so consecutive composite
+    /// failures also freeze the session without loops.
+    pub(crate) fn observe_transport_result<T>(
+        &mut self,
+        session_id: &SessionId,
+        result: &Result<T, ErrorInfo>,
+    ) {
+        match result {
+            Ok(_) => self.recovery.record_transport_success(session_id),
+            Err(err) if crate::recovery::is_transport_failure(err) => {
+                self.recovery
+                    .record_transport_failure_for_multi(session_id, &err.code);
+            }
+            Err(_) => {}
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -2832,6 +3059,19 @@ impl Daemon {
             backend_name: lock_backend(&record.backend).backend_name().to_owned(),
             warnings,
         })
+    }
+}
+
+fn default_audit_override() -> Option<PathBuf> {
+    if std::env::var_os(crate::audit::AUDIT_ENV_DIR).is_some() {
+        return None;
+    }
+    if cfg!(test) {
+        Some(
+            std::env::temp_dir().join(format!("embedpilot-unit-test-audit-{}", std::process::id())),
+        )
+    } else {
+        None
     }
 }
 

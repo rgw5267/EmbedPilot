@@ -457,9 +457,18 @@ where
     let (overflow_suspected, dropped_estimate, warnings, disc) =
         evaluate_read_warnings(prev.as_ref(), &desc, plan.available_before, bytes.len());
 
-    // Consume: write back new RdOff ONLY after data bytes are read.
+    // Consume: write back new RdOff ONLY after data bytes are read, and only to
+    // a verified 4-byte aligned Up[ch].RdOff descriptor address inside target RAM.
     if !bytes.is_empty() {
-        write_mem(plan.rd_off_addr, &plan.new_rd_off.to_le_bytes())?;
+        let rd_addr = plan.rd_off_addr;
+        if rd_addr % 4 != 0 || !target.contains_ram(rd_addr, 4) {
+            return Err(ErrorInfo::memory_out_of_range(
+                rd_addr,
+                4,
+                "RTT RdOff 回写地址不在合法 RAM 描述符范围内，已拒绝写入",
+            ));
+        }
+        write_mem(rd_addr, &plan.new_rd_off.to_le_bytes())?;
     }
     let overflow_inc = u64::from(overflow_suspected);
     cursors.insert(

@@ -21,7 +21,9 @@ use ep_target::{
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::args::{BreakCommand, Cli, Commands, DaemonCommand, EraseArgs, SvdCommand};
+use crate::args::{
+    AuditCommand, BreakCommand, Cli, Commands, DaemonCommand, EraseArgs, SkillCommand, SvdCommand,
+};
 
 /// Run `embedpilot` with explicit arguments and output writers.
 ///
@@ -92,6 +94,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         attach_only: cli.global.attach_only,
         confirm: cli.global.confirm,
         confirm_flash: cli.global.confirm_flash,
+        confirm_chip_erase: cli.global.confirm_chip_erase,
         probe_open,
         elf: normalize_optional(cli.global.elf.clone()),
         svd: normalize_optional(cli.global.svd.clone()),
@@ -102,7 +105,25 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
 
     // Daemon lifecycle management commands do not auto-start a daemon.
     if let Commands::Daemon(sub) = &cli.command {
-        return execute_daemon(&client, &pipe_name, &sub.command, json, stdout, stderr);
+        return execute_daemon(
+            &client,
+            &pipe_name,
+            cli.global.audit_dir.as_deref(),
+            &sub.command,
+            json,
+            stdout,
+            stderr,
+        );
+    }
+
+    // `skill install` is pure local file IO of compile-time embedded files.
+    if let Commands::Skill(sub) = &cli.command {
+        match &sub.command {
+            SkillCommand::Install(args) => {
+                let res = crate::skill_install::install_skill(args.dir.as_deref());
+                return finish_value("skill install", res, json, stdout, stderr);
+            }
+        }
     }
 
     // Offline commands never require the daemon or probe.
@@ -152,6 +173,12 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         }
     }
 
+    if let Commands::Audit(sub) = &cli.command {
+        return execute_audit(
+            &client, &cli, sub, &pipe_name, no_auto, json, stdout, stderr,
+        );
+    }
+
     // Commands scheduled for later milestones stay unimplemented placeholders.
     if let Some((feature, milestone)) = unimplemented_feature(&cli.command) {
         return emit_error(
@@ -169,7 +196,12 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 Ok(action) => action,
                 Err(err) => return emit_error(&err, json, stdout, stderr),
             };
-            if let Err(err) = ensure_daemon(&client, &pipe_name, no_auto) {
+            if let Err(err) = ensure_daemon(
+                &client,
+                &pipe_name,
+                no_auto,
+                cli.global.audit_dir.as_deref(),
+            ) {
                 return emit_error(&err, json, stdout, stderr);
             }
             let params = json!({
@@ -204,7 +236,12 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         return emit_error(&err, json, stdout, stderr);
     }
 
-    if let Err(err) = ensure_daemon(&client, &pipe_name, no_auto) {
+    if let Err(err) = ensure_daemon(
+        &client,
+        &pipe_name,
+        no_auto,
+        cli.global.audit_dir.as_deref(),
+    ) {
         return emit_error(&err, json, stdout, stderr);
     }
 
@@ -418,7 +455,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 stderr,
             );
         }
-        Commands::Daemon(_) | Commands::Svd(_) | Commands::Skill(_) => {
+        Commands::Daemon(_) | Commands::Svd(_) | Commands::Skill(_) | Commands::Audit(_) => {
             unreachable!("handled above")
         }
     };
@@ -426,9 +463,50 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     finish_value(display_command, result, json, stdout, stderr)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn execute_audit(
+    client: &DaemonClient,
+    cli: &Cli,
+    sub: &crate::args::AuditArgs,
+    pipe_name: &str,
+    no_auto: bool,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    if let Err(err) = ensure_daemon(client, pipe_name, no_auto, cli.global.audit_dir.as_deref()) {
+        return emit_error(&err, json, stdout, stderr);
+    }
+    match &sub.command {
+        AuditCommand::List(args) => {
+            if let Some(lvl) = args.safety_level.as_deref() {
+                let upper = lvl.trim().to_ascii_uppercase();
+                if !matches!(upper.as_str(), "L0" | "L1" | "L2" | "L3" | "L4") {
+                    let err = ErrorInfo::invalid_argument(format!(
+                        "无效 --safety-level `{lvl}`（仅支持 L0 | L1 | L2 | L3 | L4）"
+                    ));
+                    return emit_error(&err, json, stdout, stderr);
+                }
+            }
+            let limit = args.limit.min(1000);
+            let res = client.request(
+                "audit_list",
+                json!({
+                    "session": args.session,
+                    "limit": limit,
+                    "safety_level": args.safety_level,
+                }),
+                Duration::from_secs(15),
+            );
+            finish_value("audit list", res, json, stdout, stderr)
+        }
+    }
+}
+
 fn execute_daemon(
     client: &DaemonClient,
     pipe_name: &str,
+    audit_dir: Option<&str>,
     command: &DaemonCommand,
     json: bool,
     stdout: &mut dyn Write,
@@ -436,9 +514,13 @@ fn execute_daemon(
 ) -> i32 {
     match command {
         DaemonCommand::Run => {
+            let mut daemon = Daemon::new();
+            if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                daemon = daemon.with_audit_dir(PathBuf::from(dir));
+            }
             let config = DaemonServerConfig {
                 pipe_name: pipe_name.to_owned(),
-                daemon: Daemon::new(),
+                daemon,
             };
             match RunningDaemonServer::start(config) {
                 Ok(server) => {
@@ -466,7 +548,7 @@ fn execute_daemon(
                     );
                 }
             }
-            if let Err(err) = spawn_daemon_background(pipe_name) {
+            if let Err(err) = spawn_daemon_background(pipe_name, audit_dir) {
                 return emit_error(&err, json, stdout, stderr);
             }
             match wait_for_daemon(client, Duration::from_secs(8)) {
@@ -528,7 +610,7 @@ fn execute_daemon(
     }
 }
 
-fn spawn_daemon_background(pipe_name: &str) -> Result<(), ErrorInfo> {
+fn spawn_daemon_background(pipe_name: &str, audit_dir: Option<&str>) -> Result<(), ErrorInfo> {
     let exe = std::env::current_exe().map_err(|err| {
         ErrorInfo::daemon_unavailable(
             format!("无法定位当前 embedpilot 可执行文件：{err}"),
@@ -562,6 +644,9 @@ fn spawn_daemon_background(pipe_name: &str) -> Result<(), ErrorInfo> {
         let mut launch = Launch::new(&exe);
         launch.args(["--pipe", pipe_name, "daemon", "run"]);
         launch.env("EMBEDPILOT_NO_AUTO_DAEMON", "1");
+        if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            launch.env("EMBEDPILOT_AUDIT_DIR", dir);
+        }
         launch.stdin(&null);
         launch.stdout(&null);
         if let Some(file) = &log_file {
@@ -585,6 +670,9 @@ fn spawn_daemon_background(pipe_name: &str) -> Result<(), ErrorInfo> {
     {
         use std::os::unix::process::CommandExt;
         let mut command = Command::new(&exe);
+        if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+            command.env("EMBEDPILOT_AUDIT_DIR", dir);
+        }
         command
             .arg("--pipe")
             .arg(pipe_name)
@@ -610,7 +698,12 @@ fn spawn_daemon_background(pipe_name: &str) -> Result<(), ErrorInfo> {
     Ok(())
 }
 
-fn ensure_daemon(client: &DaemonClient, pipe_name: &str, no_auto: bool) -> Result<(), ErrorInfo> {
+fn ensure_daemon(
+    client: &DaemonClient,
+    pipe_name: &str,
+    no_auto: bool,
+    audit_dir: Option<&str>,
+) -> Result<(), ErrorInfo> {
     if client
         .request("ping", json!({}), Duration::from_millis(500))
         .is_ok()
@@ -626,7 +719,7 @@ fn ensure_daemon(client: &DaemonClient, pipe_name: &str, no_auto: bool) -> Resul
             "先执行 `embedpilot daemon start`（可用 --pipe 指定端点），或去掉 --no-auto-daemon",
         ));
     }
-    spawn_daemon_background(pipe_name)?;
+    spawn_daemon_background(pipe_name, audit_dir)?;
     let deadline = Instant::now() + Duration::from_secs(6);
     loop {
         if client
@@ -691,16 +784,8 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
     })
 }
 
-fn unimplemented_feature(command: &Commands) -> Option<(&'static str, &'static str)> {
-    match command {
-        Commands::Skill(sub) => Some((
-            match &sub.command {
-                crate::args::SkillCommand::Install(_) => "skill install",
-            },
-            "M4",
-        )),
-        _ => None,
-    }
+fn unimplemented_feature(_command: &Commands) -> Option<(&'static str, &'static str)> {
+    None
 }
 
 fn validate_m3_local(cli: &Cli) -> Result<(), ErrorInfo> {

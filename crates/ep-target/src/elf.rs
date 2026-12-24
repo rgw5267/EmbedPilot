@@ -263,6 +263,97 @@ impl ElfSymbolSource for LoadedElf {
 }
 
 /// Validate path, size and extension, then load an ELF/AXF/OUT file.
+/// Extract loadable Flash byte ranges from an ELF file.
+///
+/// For ARM embedded ELF images where `p_paddr` differs from `p_vaddr` (e.g.
+/// flash-to-RAM data copy sections), `p_paddr` is preferred when non-zero.
+/// Returns `(file_name_or_path, ranges)` where each range is `(start, byte_len)`
+/// of bytes that will actually be programmed into Flash. Returns an empty vec
+/// when ELF has no loadable PT_LOAD data segments.
+pub fn elf_flash_load_ranges(file_path: &str, data: &[u8]) -> Result<Vec<(u32, usize)>, ErrorInfo> {
+    use object::read::elf::ProgramHeader as _;
+    let file = object::File::parse(data).map_err(|err| {
+        ErrorInfo::invalid_firmware(
+            format!("ELF 固件解析失败（`{file_path}`）：{err}"),
+            "确认 --file 指向完整未损坏的 ELF/AXF 文件，或改用 .bin / .hex",
+        )
+    })?;
+    let mut ranges = Vec::new();
+    match &file {
+        object::File::Elf32(f) => {
+            let endian = f.endianness();
+            for seg in f.segments() {
+                let ph = seg.elf_program_header();
+                if ph.p_type(endian) != object::elf::PT_LOAD {
+                    continue;
+                }
+                let bytes = seg.data().map_err(|err| {
+                    ErrorInfo::invalid_firmware(
+                        format!("读取 ELF 段数据失败（`{file_path}`）：{err}"),
+                        "重新编译固件生成完整 ELF 文件",
+                    )
+                })?;
+                let filesz = u64::from(ph.p_filesz(endian));
+                if bytes.is_empty() || filesz == 0 {
+                    continue;
+                }
+                let paddr = u64::from(ph.p_paddr(endian));
+                let vaddr = u64::from(ph.p_vaddr(endian));
+                let raw_addr = if paddr != 0 { paddr } else { vaddr };
+                let addr = u32::try_from(raw_addr).map_err(|_| {
+                    ErrorInfo::flash_range_invalid(
+                        0xFFFF_FFFF,
+                        bytes.len() as u64,
+                        "ELF PT_LOAD 地址超出 32 位范围",
+                    )
+                })?;
+                ranges.push((addr, bytes.len()));
+            }
+        }
+        object::File::Elf64(f) => {
+            let endian = f.endianness();
+            for seg in f.segments() {
+                let ph = seg.elf_program_header();
+                if ph.p_type(endian) != object::elf::PT_LOAD {
+                    continue;
+                }
+                let bytes = seg.data().map_err(|err| {
+                    ErrorInfo::invalid_firmware(
+                        format!("读取 ELF 段数据失败（`{file_path}`）：{err}"),
+                        "重新编译固件生成完整 ELF 文件",
+                    )
+                })?;
+                let filesz: u64 = ph.p_filesz(endian);
+                if bytes.is_empty() || filesz == 0 {
+                    continue;
+                }
+                let paddr: u64 = ph.p_paddr(endian);
+                let vaddr: u64 = ph.p_vaddr(endian);
+                let raw_addr = if paddr != 0 { paddr } else { vaddr };
+                let addr = u32::try_from(raw_addr).map_err(|_| {
+                    ErrorInfo::flash_range_invalid(
+                        0xFFFF_FFFF,
+                        bytes.len() as u64,
+                        "ELF PT_LOAD 地址超出 32 位范围",
+                    )
+                })?;
+                ranges.push((addr, bytes.len()));
+            }
+        }
+        _ => {
+            for segment in file.segments() {
+                let bytes = segment.data().unwrap_or(&[]);
+                if !bytes.is_empty() {
+                    if let Ok(addr) = u32::try_from(segment.address()) {
+                        ranges.push((addr, bytes.len()));
+                    }
+                }
+            }
+        }
+    }
+    Ok(ranges)
+}
+
 pub fn load_elf_file(path: &Path) -> Result<LoadedElf, ErrorInfo> {
     let canonical = fs::canonicalize(path).map_err(|err| {
         ErrorInfo::invalid_firmware(
@@ -542,6 +633,27 @@ impl LoadedElf {
 
     pub fn has_debug_line(&self) -> bool {
         self.dwarf.as_ref().is_some_and(|d| d.has_debug_line)
+    }
+
+    /// True when `address` (Thumb bit ignored) falls inside a loadable segment
+    /// or within a known `Function` symbol from `.symtab`/`.dynsym`.
+    pub fn contains_code_address(&self, address: u32) -> bool {
+        let pc = address & !1;
+        for seg in &self.flash_segments {
+            let start = u64::from(seg.address) & !1;
+            let end = start + seg.data.len() as u64;
+            if u64::from(pc) >= start && u64::from(pc) < end {
+                return true;
+            }
+        }
+        self.symbols.iter().any(|sym| {
+            if sym.kind != SymbolKind::Function {
+                return false;
+            }
+            let base = u64::from(sym.address & !1);
+            let size = sym.size.max(2);
+            u64::from(pc) >= base && u64::from(pc) < base + size
+        })
     }
 
     /// Look up a symbol by exact name.
