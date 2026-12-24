@@ -12,11 +12,11 @@ pub mod pack;
 pub mod svd;
 
 pub use elf::{
-    load_elf_file, parse_elf_bytes, parse_map_file, AddressResolution, DefaultElfLoader,
-    ElfFlashSegment, ElfImageInfo, ElfLoader, ElfMatchReport, ElfSymbolSource, FirstMismatch,
-    InlineFrame, LoadedElf, MapFile, SourceLocation, StackFrame, StackTrace, Symbol, SymbolKind,
-    VarValue, VariableReadContext, DEFAULT_VAR_DEPTH, MAX_ARRAY_PREVIEW, MAX_STACK_FRAMES,
-    MAX_VAR_DEPTH,
+    decode_sample_scalar, load_elf_file, parse_elf_bytes, parse_map_file, AddressResolution,
+    DefaultElfLoader, ElfFlashSegment, ElfImageInfo, ElfLoader, ElfMatchReport, ElfSymbolSource,
+    FirstMismatch, InlineFrame, LoadedElf, MapFile, SampleTargetSpec, SampleTypeKind,
+    SourceLocation, StackFrame, StackTrace, Symbol, SymbolKind, VarValue, VariableReadContext,
+    DEFAULT_VAR_DEPTH, MAX_ARRAY_PREVIEW, MAX_STACK_FRAMES, MAX_VAR_DEPTH,
 };
 pub use fault::{
     diagnose_fault, is_exc_return, DecodedFaultRegisters, DefaultFaultDecoder, ExceptionFrameInfo,

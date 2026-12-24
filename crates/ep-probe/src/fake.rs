@@ -242,6 +242,9 @@ pub struct FakeBackend {
     stop_id_bump_on_read: Option<usize>,
     resume_on_read: Option<usize>,
     read_hook_counter: usize,
+    simulated_target_dropped: u64,
+    fail_read_addr: Option<u32>,
+    fail_read_remaining: usize,
 }
 
 impl Default for FakeBackend {
@@ -301,10 +304,138 @@ impl FakeBackend {
             stop_id_bump_on_read: None,
             resume_on_read: None,
             read_hook_counter: 0,
+            simulated_target_dropped: 0,
+            fail_read_addr: None,
+            fail_read_remaining: 0,
         };
         backend.init_vector_table();
         backend.init_scs_defaults();
+        backend.init_fake_rtt();
         backend
+    }
+
+    /// Default simulated RTT control block base inside Fake SRAM.
+    pub const FAKE_RTT_CB_ADDR: u32 = 0x2000_E000;
+    /// Default simulated RTT Up[0] ring buffer address and size.
+    pub const FAKE_RTT_BUF_ADDR: u32 = 0x2000_E100;
+    pub const FAKE_RTT_BUF_SIZE: u32 = 1024;
+    /// Default simulated RTT Down[0] ring buffer address and size.
+    pub const FAKE_RTT_DOWN_BUF_ADDR: u32 = 0x2000_E500;
+
+    fn ram_u32(&self, addr: u32) -> u32 {
+        let off = (addr.wrapping_sub(self.config.target.ram_base)) as usize;
+        self.ram
+            .get(off..off + 4)
+            .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+            .unwrap_or(0)
+    }
+
+    fn ram_write(&mut self, addr: u32, bytes: &[u8]) {
+        if !self.config.target.contains_ram(addr, bytes.len()) {
+            return;
+        }
+        let off = (addr.wrapping_sub(self.config.target.ram_base)) as usize;
+        self.ram[off..off + bytes.len()].copy_from_slice(bytes);
+    }
+
+    fn ram_write_u32(&mut self, addr: u32, value: u32) {
+        self.ram_write(addr, &value.to_le_bytes());
+    }
+
+    fn init_fake_rtt(&mut self) {
+        let cb = Self::FAKE_RTT_CB_ADDR;
+        self.ram_write(cb, &[0u8; 72]);
+        let mut id = [0u8; 16];
+        id[..10].copy_from_slice(b"SEGGER RTT");
+        self.ram_write(cb, &id);
+        self.ram_write_u32(cb + 16, 1); // MaxNumUpBuffers
+        self.ram_write_u32(cb + 20, 1); // MaxNumDownBuffers
+
+        // Up[0] at CB + 24 (24-byte descriptor).
+        let up = cb + 24;
+        self.ram_write_u32(up, 0); // sName
+        self.ram_write_u32(up + 4, Self::FAKE_RTT_BUF_ADDR);
+        self.ram_write_u32(up + 8, Self::FAKE_RTT_BUF_SIZE);
+        self.ram_write_u32(up + 12, 0); // WrOff
+        self.ram_write_u32(up + 16, 0); // RdOff
+        self.ram_write_u32(up + 20, 0); // Flags = NO_BLOCK_SKIP
+
+        // Down[0] at CB + 48.
+        let down = cb + 48;
+        self.ram_write_u32(down, 0);
+        self.ram_write_u32(down + 4, Self::FAKE_RTT_DOWN_BUF_ADDR);
+        self.ram_write_u32(down + 8, 1024);
+        self.ram_write_u32(down + 12, 0);
+        self.ram_write_u32(down + 16, 0);
+        self.ram_write_u32(down + 20, 0);
+    }
+
+    /// Test helper: simulate the target firmware writing `bytes` into Up
+    /// channel `channel`'s ring buffer according to its `Flags` mode.
+    /// Returns number of bytes actually written into the buffer; bytes dropped
+    /// by target-side mode 0 (`NO_BLOCK_SKIP`) are accumulated into
+    /// `simulated_target_dropped()`.
+    pub fn push_rtt_data(&mut self, channel: usize, bytes: &[u8]) -> usize {
+        if channel > 31 || bytes.is_empty() {
+            return 0;
+        }
+        let desc = Self::FAKE_RTT_CB_ADDR + 24 + (channel as u32) * 24;
+        let buf_addr = self.ram_u32(desc + 4);
+        let size = self.ram_u32(desc + 8);
+        let flags = self.ram_u32(desc + 20);
+        if size == 0 || buf_addr == 0 {
+            return 0;
+        }
+        let mut wr = self.ram_u32(desc + 12) % size;
+        let rd = self.ram_u32(desc + 16) % size;
+        let free = if rd > wr {
+            rd - wr - 1
+        } else {
+            size - wr + rd - 1
+        };
+        let mode = flags & 3;
+        let to_write = match mode {
+            0 => {
+                if (bytes.len() as u32) > free {
+                    self.simulated_target_dropped += bytes.len() as u64;
+                    return 0;
+                }
+                bytes.len()
+            }
+            _ => {
+                let n = bytes.len().min(free as usize);
+                self.simulated_target_dropped += (bytes.len() - n) as u64;
+                n
+            }
+        };
+        for &b in &bytes[..to_write] {
+            self.ram_write(buf_addr + wr, &[b]);
+            wr = (wr + 1) % size;
+        }
+        self.ram_write_u32(desc + 12, wr);
+        to_write
+    }
+
+    /// Convenience alias simulating target write to RTT Up channel 0.
+    pub fn simulate_target_rtt_write(&mut self, bytes: &[u8]) -> usize {
+        self.push_rtt_data(0, bytes)
+    }
+
+    pub fn simulated_target_dropped(&self) -> u64 {
+        self.simulated_target_dropped
+    }
+
+    /// Test helper: write raw bytes directly into simulated target SRAM
+    /// (simulates firmware updating a global variable without host L2 policy).
+    pub fn set_memory_value(&mut self, address: u32, bytes: &[u8]) {
+        self.ram_write(address, bytes);
+    }
+
+    /// Test helper: make the next `count` `read_memory` calls overlapping
+    /// `address` fail (simulates transient probe read failure -> CSV `ERR`).
+    pub fn arm_read_failure(&mut self, address: u32, count: usize) {
+        self.fail_read_addr = Some(address);
+        self.fail_read_remaining = count;
     }
 
     fn init_scs_defaults(&mut self) {
@@ -964,6 +1095,17 @@ impl ProbeBackend for FakeBackend {
     fn read_memory(&mut self, address: u32, length: usize) -> Result<Vec<u8>, ErrorInfo> {
         self.ensure_connected()?;
         self.apply_latency();
+        if let (Some(fail_addr), true) = (self.fail_read_addr, self.fail_read_remaining > 0) {
+            if fail_addr >= address && fail_addr < address.saturating_add(length as u32) {
+                self.fail_read_remaining -= 1;
+                if self.fail_read_remaining == 0 {
+                    self.fail_read_addr = None;
+                }
+                return Err(ErrorInfo::gdb_rsp(format!(
+                    "injected FakeBackend read_memory failure at 0x{address:08X}"
+                )));
+            }
+        }
         let (region, offset) = self.resolve_range(address, length)?;
         let bytes = if length == 0 {
             Vec::new()
@@ -1122,11 +1264,17 @@ impl ProbeBackend for FakeBackend {
     }
 
     fn backend_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
         if self.dropped_data {
-            vec!["dropped_data 模拟标记已置位：至少一处数据源可能丢失数据".to_owned()]
-        } else {
-            Vec::new()
+            out.push("dropped_data 模拟标记已置位：至少一处数据源可能丢失数据".to_owned());
         }
+        if self.simulated_target_dropped > 0 {
+            out.push(format!(
+                "FakeBackend 模拟目标侧 RTT 缓冲不足已丢弃 {} 字节（simulated_target_dropped={}）",
+                self.simulated_target_dropped, self.simulated_target_dropped
+            ));
+        }
+        out
     }
 
     fn flash_program(
@@ -1217,11 +1365,7 @@ impl TraceSource for FakeBackend {
     }
 }
 
-impl SwoSource for FakeBackend {
-    fn read_swo(&mut self) -> Result<Vec<u8>, ErrorInfo> {
-        Err(ErrorInfo::unsupported_capability("swo_itm"))
-    }
-}
+impl SwoSource for FakeBackend {}
 
 /// Factory that registers [`FakeBackend`] under [`BackendKind::Fake`].
 #[derive(Debug, Clone)]

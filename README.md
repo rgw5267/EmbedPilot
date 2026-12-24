@@ -110,3 +110,37 @@ cargo test --workspace
 - `ep-cli`：`tests/cli.rs`（帮助、退出码、持久化假后端全流程、真实 detach daemon 自动拉起/停止）、`tests/ipc_integration.rs`（跨 CLI 进程会话/租约/内存持久化）。
 
 M1 报告与真机 HIL 清单见 [`docs/12_M1_开发报告与HIL清单.md`](docs/12_M1_开发报告与HIL清单.md)。
+
+## 7. M3：RTT、UART 串口、实时变量采样与 SWO 门控
+
+M3 所有串口打开与后台采集任务都由 daemon 拥有与调度（`ep-cli` 只通过 JSON-RPC 调用，不直接打开 COM 口或探针）；所有自动化测试使用 `FakeBackend` + `MockSerialTransport` 离线运行，绝不打开 COM3/COM6。
+
+### 7.1 测试固件 `scripts/m3-fixture/`
+
+- 构建：`pwsh scripts/m3-fixture/build.ps1`（Keil AC6 `armclang`/`armlink`/`fromelf` + GD32F30x V3.0.4 SPL），生成 `m3_fixture.axf`（`-g -O0` DWARF）与 `m3_fixture.bin`，并复制到 `crates/ep-target/tests/fixtures/`。
+- **晶振关键**：使用 owner 工程 24 MHz HXTAL 版 `system_gd32f30x.c`（`HXTAL/2 × 10 = 120 MHz`）并带 `-DHXTAL_VALUE=24000000`；**不要**用 SDK 原版按 8 MHz ×30 跑。详见 [scripts/m3-fixture/README.md](scripts/m3-fixture/README.md)。
+- 接口：USART0（PA9 TX / PA10 RX，115200 8N1，接 CH340 `COM6`；注意 `COM3` 是 J-Link 自身 VCOM）+ 兼容 SEGGER 布局的 `g_rtt_cb` 控制块。每 100 ms 两路同步输出 `TICK seq=<n> wave=<w>\n`；支持 `PING`/`BURST`/回显命令。
+
+### 7.2 主机侧 RTT（`rtt read` / `rtt stream` / `rtt stop`）
+
+- **定位与校验**：默认在 `ram_base..ram_end` 以 2 KiB 分块（重叠 64 字节覆盖跨块头+描述符窗口）扫描 `"SEGGER RTT"` 控制块，校验 `MaxNumUpBuffers`（1..=32）、`SizeOfBuffer`（16..=1MiB）及 `pBuffer` 落在 RAM 内；支持 `--cb-address <ADDR>` 跳过扫描；同会话缓存 CB，读取校验失效时自动清缓存重扫一次；找不到返回 `RTT_CONTROL_BLOCK_NOT_FOUND`（exit 2）。
+- **环形读取与 RdOff 消费副作用**：按 `+4 pBuffer / +8 SizeOfBuffer / +12 WrOff / +16 RdOff / +20 Flags` 读取描述符，环形回绕自动分两段读取；读完后**写回新 `RdOff` 推进消费游标**（这是 RTT 消费语义固有部分，daemon 在持有探针租约且同会话同通道串行锁保护下内部执行，**无需 `--confirm`**，但其他 RTT 读者不会再读到已消费字节）。目标 running 或 halted 均可读，不主动 halt。
+- **丢包与溢出诚实告警**：始终返回 `rtt_mode`；`NO_BLOCK_SKIP` 模式在 `warnings` 中明确提示目标缓冲满会静默丢弃新写入、**主机无法精确统计目标侧丢弃字节数**。当可读字节接近 `size-1`（疑似积压/回绕覆盖）、或 `RdOff` 相对上次回写游标发生外部跳变时置 `overflow_suspected: true`（外部跳变给出 `dropped_bytes_estimate` 估计值并注明为估计值）。
+- **参数与返回**：`--regex`（Rust `regex` 线性时间语法，非法正则 exit 1）、`rtt read --format text|hex`、`rtt stream --interval-ms <MS> --max-bytes <总量上限>`（在 daemon 后台线程采集，不阻塞 `daemon status` 等其它 RPC；产物文件持续写原始读到的字节，`matched_count` 统计正则命中行数；支持 `rtt stop` 或 `disconnect` 取消收尾）。
+
+### 7.3 UART 串口（`serial list` / `serial capture` / `serial write` / `serial stop`）
+
+- **单拥有者租约**：按规范化端口名（Windows 去空格忽略大小写，`com6` == `COM6`）维护租约；冲突返回 `SERIAL_PORT_BUSY`（exit 2，`category="probe"`，`retryable=true`，附持有会话/任务信息）。任务完成/取消/`serial stop`/`disconnect` 自动关闭句柄并释放租约。
+- `serial list`：返回 `{ ports: [{ name, usb_vid?, usb_pid?, product?, manufacturer?, description? }], count }`，提示区分 CH340 等 USB 转串口与 J-Link VCOM。
+- `serial capture`（**L0**，纯宿主监听，**不要求目标 halt**、不占探针租约）：`--port`、`--baud`（默认 115200）、`--duration`（默认 5s，1..=300s）、`--until <REGEX>`（尾部 64KiB 滚动窗口匹配早停）、`--max-bytes`（默认 8MiB）。完整原始字节落盘，返回 `head_preview`/`tail_preview`（各 ≤8KiB）与 `stop_reason`（`regex_match` / `duration` / `max_bytes` / `cancelled`）。
+- `serial write`（**L2 外部激励注入**）：`--data` 文本或配合 `--hex` 发送十六进制字节串；`--capture-ms <MS>` 可选写后监听回包并落盘。默认必须加 `--confirm`（未加返回 exit 4 `CONFIRMATION_REQUIRED`）；`--dry-run` 返回计划不打开串口。
+
+### 7.4 实时变量采样（`sample` / `sample stop`）
+
+- **解析与安全**：`--symbols`（1..=32 个，支持 `g_wave` 及 `g_boot_config.timeout_ms` 点号结构体字段路径）、`--elf`（全局参数；省略时用会话 `elf_path`，都没有 exit 1）、`--duration`（1..=300s）、`--period-ms`（1..=60000 且 ≤ duration×1000）、`--output <CSV>`、`--max-samples`（默认 200000）。不存在返回 `SYMBOL_NOT_FOUND`（exit 2）；非 SRAM 地址拒绝以防 MMIO 副作用。
+- **后台执行**：daemon 后台线程按单调时钟 `next_deadline += period` 周期触发，通过 `read_memory` **在目标运行时非停机读取**（若后端拒绝运行时读内存则明确报错停止，绝不静默 halt）。CSV 表头 `seq,t_ms,<col1>,...`；单次某列读失败记 `ERR` 并累计 `read_error_count`，绝不写 0 冒充。
+- **摘要与诚实语义**：返回样本数、实际平均/最大周期、估计丢点 `missed_period_estimate`、`stats`（各列 `count/min/max/mean/first/last`）与 CSV 路径（不把原始数组塞进 stdout）。`warnings` 明确说明样本来自不同时刻（非同一 `stop_id` 快照）、`evidence` 标注 `mode=live_memory_read`。`--events ndjson` 输出逐行可解析的 `progress` 事件与最后一行结果 JSON。
+
+### 7.5 SWO 能力门控
+
+当前 J-Link GDB Server（`jlink-gdb-server`）后端 `trace.swo_itm = false`（无物理 SWO/ITM 接线），本机不启用 SWO 数据面。`SwoSource` trait 默认实现与 daemon `swo_read` 门控在 `swo_itm == false` 时统一返回结构化 `UNSUPPORTED_CAPABILITY`（exit 2），提示改用 `rtt` 或 `serial capture`，绝不静默返回空成功。

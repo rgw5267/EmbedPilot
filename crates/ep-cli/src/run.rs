@@ -96,6 +96,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         elf: normalize_optional(cli.global.elf.clone()),
         svd: normalize_optional(cli.global.svd.clone()),
         depth: Some(cli.global.depth),
+        dry_run: cli.global.dry_run,
     };
     let client_timeout = Duration::from_secs(cli.global.timeout.saturating_add(30).max(10));
 
@@ -121,6 +122,34 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
             return finish_value("periph", result, json, stdout, stderr);
         }
         _ => {}
+    }
+
+    // `serial write --dry-run` never opens a port or touches the target:
+    // compute payload locally and emit the L2 plan summary directly.
+    if let Commands::Serial(serial_sub) = &cli.command {
+        if let crate::args::SerialCommand::Write(wargs) = &serial_sub.command {
+            if cli.global.dry_run {
+                let bytes = if wargs.hex {
+                    match ep_daemon::parse_hex_data(&wargs.data) {
+                        Ok(b) => b,
+                        Err(err) => return emit_error(&err, json, stdout, stderr),
+                    }
+                } else {
+                    wargs.data.as_bytes().to_vec()
+                };
+                let value = json!({
+                    "dry_run": true,
+                    "bytes_written": bytes.len(),
+                    "port": wargs.port.trim(),
+                    "baud": wargs.baud,
+                    "capture_ms": wargs.capture_ms,
+                    "warnings": [
+                        format!("dry-run：计划以 {} 8N1 向串口写入 {} 字节（L2 激励注入，正式执行需 --confirm），未打开串口、未发送数据", wargs.baud, bytes.len())
+                    ]
+                });
+                return finish_value("serial write", Ok(value), json, stdout, stderr);
+            }
+        }
     }
 
     // Commands scheduled for later milestones stay unimplemented placeholders.
@@ -169,6 +198,10 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         if let Err(err) = erase_action(args) {
             return emit_error(&err, json, stdout, stderr);
         }
+    }
+
+    if let Err(err) = validate_m3_local(&cli) {
+        return emit_error(&err, json, stdout, stderr);
     }
 
     if let Err(err) = ensure_daemon(&client, &pipe_name, no_auto) {
@@ -372,12 +405,22 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 ),
             ),
         },
-        Commands::Daemon(_)
-        | Commands::Svd(_)
-        | Commands::Rtt(_)
-        | Commands::Serial(_)
-        | Commands::Sample(_)
-        | Commands::Skill(_) => unreachable!("handled above"),
+        Commands::Rtt(_) | Commands::Serial(_) | Commands::Sample(_) => {
+            return execute_m3_command(
+                &client,
+                &cli,
+                backend,
+                &rpc_opts,
+                &session_id,
+                client_timeout,
+                json,
+                stdout,
+                stderr,
+            );
+        }
+        Commands::Daemon(_) | Commands::Svd(_) | Commands::Skill(_) => {
+            unreachable!("handled above")
+        }
     };
 
     finish_value(display_command, result, json, stdout, stderr)
@@ -650,21 +693,6 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
 
 fn unimplemented_feature(command: &Commands) -> Option<(&'static str, &'static str)> {
     match command {
-        Commands::Rtt(sub) => Some((
-            match &sub.command {
-                crate::args::RttCommand::Read(_) => "rtt read",
-                crate::args::RttCommand::Stream(_) => "rtt stream",
-            },
-            "M3",
-        )),
-        Commands::Serial(sub) => Some((
-            match &sub.command {
-                crate::args::SerialCommand::List => "serial list",
-                crate::args::SerialCommand::Capture(_) => "serial capture",
-            },
-            "M3",
-        )),
-        Commands::Sample(_) => Some(("sample", "M3")),
         Commands::Skill(sub) => Some((
             match &sub.command {
                 crate::args::SkillCommand::Install(_) => "skill install",
@@ -673,6 +701,360 @@ fn unimplemented_feature(command: &Commands) -> Option<(&'static str, &'static s
         )),
         _ => None,
     }
+}
+
+fn validate_m3_local(cli: &Cli) -> Result<(), ErrorInfo> {
+    use regex::Regex;
+    match &cli.command {
+        Commands::Rtt(sub) => match &sub.command {
+            crate::args::RttCommand::Read(args) => {
+                if args.max_bytes == 0 {
+                    return Err(ErrorInfo::invalid_argument(
+                        "rtt read --max-bytes 必须 >= 1",
+                    ));
+                }
+                if let Some(pat) = &args.regex {
+                    Regex::new(pat).map_err(|err| {
+                        ErrorInfo::invalid_argument(format!("非法正则表达式 `{pat}`：{err}"))
+                            .next_action("使用 Rust `regex` 线性时间语法（非 PCRE）")
+                    })?;
+                }
+            }
+            crate::args::RttCommand::Stream(args) => {
+                if args.duration == 0 || args.interval_ms == 0 || args.max_bytes == 0 {
+                    return Err(ErrorInfo::invalid_argument(
+                        "rtt stream 的 --duration、--interval-ms、--max-bytes 均须 > 0",
+                    ));
+                }
+                if let Some(pat) = &args.regex {
+                    Regex::new(pat).map_err(|err| {
+                        ErrorInfo::invalid_argument(format!("非法正则表达式 `{pat}`：{err}"))
+                    })?;
+                }
+            }
+            crate::args::RttCommand::Stop => {}
+        },
+        Commands::Serial(sub) => match &sub.command {
+            crate::args::SerialCommand::List | crate::args::SerialCommand::Stop => {}
+            crate::args::SerialCommand::Capture(args) => {
+                if args.duration == 0 || args.duration > 300 {
+                    return Err(ErrorInfo::invalid_argument(
+                        "serial capture --duration 须在 1..=300 秒之间",
+                    ));
+                }
+                if args.baud == 0 {
+                    return Err(ErrorInfo::invalid_argument("串口波特率 --baud 必须 > 0"));
+                }
+                if let Some(pat) = &args.until {
+                    Regex::new(pat).map_err(|err| {
+                        ErrorInfo::invalid_argument(format!("非法 --until 正则 `{pat}`：{err}"))
+                    })?;
+                }
+            }
+            crate::args::SerialCommand::Write(args) => {
+                if args.hex {
+                    ep_daemon::parse_hex_data(&args.data)?;
+                }
+                if !cli.global.dry_run && !cli.global.confirm {
+                    return Err(ErrorInfo::confirmation_required(
+                        "serial-write",
+                        ep_daemon::SafetyLevel::L2,
+                    ));
+                }
+            }
+        },
+        Commands::Sample(sub) => {
+            if let Some(crate::args::SampleCommand::Stop) = &sub.command {
+                return Ok(());
+            }
+            let symbols = sub.symbols.as_ref().ok_or_else(|| {
+                ErrorInfo::invalid_argument_with_next(
+                    "sample 需要 --symbols <SYM1,SYM2,...>（或用 `sample stop` 停止采样）",
+                    "示例：embedpilot sample --symbols g_wave,g_tick_count --elf build/m3_fixture.axf --json",
+                )
+            })?;
+            if symbols.is_empty()
+                || symbols.len() > 32
+                || symbols.iter().any(|s| s.trim().is_empty())
+            {
+                return Err(ErrorInfo::invalid_argument(
+                    "sample --symbols 须为 1..=32 个非空变量名",
+                ));
+            }
+            if sub.duration == 0 || sub.duration > 300 {
+                return Err(ErrorInfo::invalid_argument(
+                    "sample --duration 须在 1..=300 秒之间",
+                ));
+            }
+            if sub.period_ms == 0 || sub.period_ms > 60_000 || sub.period_ms > sub.duration * 1000 {
+                return Err(ErrorInfo::invalid_argument(
+                    "sample --period-ms 须在 1..=60000 之间且不大于 duration*1000",
+                ));
+            }
+            let has_elf = cli
+                .global
+                .elf
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty());
+            // If session already configured elf_path at connect, daemon knows it;
+            // when explicit --session is provided, let daemon check session elf_path.
+            // If neither --elf nor --session / unique session info, daemon returns structured exit 1.
+            let _ = has_elf;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_m3_command(
+    client: &DaemonClient,
+    cli: &Cli,
+    backend: BackendKind,
+    rpc_opts: &RpcOptions,
+    session_id: &Option<SessionId>,
+    client_timeout: Duration,
+    json: bool,
+    stdout: &mut dyn Write,
+    stderr: &mut dyn Write,
+) -> i32 {
+    let ndjson = cli.global.events.as_deref() == Some("ndjson");
+
+    let mut wait_bg_task = |task_id: &str,
+                            kind_hint: &str,
+                            budget: Duration|
+     -> Result<Value, ErrorInfo> {
+        let started = Instant::now();
+        let mut last_progress = Instant::now();
+        loop {
+            let rem = budget.saturating_sub(started.elapsed());
+            let rpc_budget = rem.min(Duration::from_millis(500));
+            let status = client.request(
+                "task_wait",
+                json!({ "task_id": task_id, "timeout_ms": rpc_budget.as_millis() as u64 }),
+                rpc_budget.saturating_add(Duration::from_secs(5)),
+            )?;
+            let state = status.get("state").and_then(Value::as_str).unwrap_or("");
+            if state == "completed" || state == "cancelled" {
+                return Ok(status.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if state == "failed" {
+                if let Some(err_val) = status.get("error") {
+                    if let Ok(err) = serde_json::from_value::<ErrorInfo>(err_val.clone()) {
+                        return Err(err);
+                    }
+                }
+                return Err(ErrorInfo::internal(format!("后台任务 {kind_hint} 失败")));
+            }
+            if ndjson && last_progress.elapsed() >= Duration::from_millis(500) {
+                let mut ev = json!({
+                    "event": "progress",
+                    "task_id": task_id,
+                    "kind": kind_hint,
+                    "samples": status.get("samples").cloned().unwrap_or(Value::from(0)),
+                    "bytes_collected": status.get("bytes_collected").cloned().unwrap_or(Value::from(0)),
+                });
+                if let Ok(line) = serde_json::to_string(&ev) {
+                    let _ = writeln!(stdout, "{line}");
+                    let _ = stdout.flush();
+                }
+                ev = json!({});
+                let _ = ev;
+                last_progress = Instant::now();
+            }
+            if started.elapsed() > budget {
+                // Attempt best-effort cancel of this session's task kind.
+                let stop_method = match kind_hint {
+                    "rtt_stream" => "rtt_stop",
+                    "serial_capture" => "serial_stop",
+                    _ => "sample_stop",
+                };
+                let _ = client.request(
+                    stop_method,
+                    json!({ "backend": backend, "opts": rpc_opts }),
+                    Duration::from_secs(5),
+                );
+                return Err(ErrorInfo::timeout(format!(
+                    "等待后台任务 {kind_hint}（task_id={task_id}）完成超过预算"
+                )));
+            }
+        }
+    };
+
+    let result: Result<Value, ErrorInfo> = match &cli.command {
+        Commands::Rtt(sub) => match &sub.command {
+            crate::args::RttCommand::Read(args) => {
+                let rtt = json!({
+                    "channel": args.channel,
+                    "max_bytes": args.max_bytes,
+                    "regex": args.regex,
+                    "format": args.format,
+                    "cb_address": args.cb_address,
+                });
+                client.request(
+                    "rtt_read",
+                    json!({ "backend": backend, "rtt": rtt, "opts": rpc_opts }),
+                    client_timeout,
+                )
+            }
+            crate::args::RttCommand::Stream(args) => {
+                let rtt = json!({
+                    "channel": args.channel,
+                    "max_bytes": args.max_bytes,
+                    "duration": args.duration,
+                    "interval_ms": args.interval_ms,
+                    "regex": args.regex,
+                    "cb_address": args.cb_address,
+                });
+                match client.request(
+                    "rtt_stream_start",
+                    json!({ "backend": backend, "rtt": rtt, "opts": rpc_opts }),
+                    client_timeout,
+                ) {
+                    Ok(st) => {
+                        let task_id = st
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let budget = Duration::from_secs(
+                            args.duration.saturating_add(cli.global.timeout).max(15),
+                        );
+                        wait_bg_task(&task_id, "rtt_stream", budget)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            crate::args::RttCommand::Stop => client.request(
+                "rtt_stop",
+                json!({ "backend": backend, "opts": rpc_opts }),
+                client_timeout,
+            ),
+        },
+        Commands::Serial(sub) => match &sub.command {
+            crate::args::SerialCommand::List => {
+                client.request("serial_list", json!({}), client_timeout)
+            }
+            crate::args::SerialCommand::Capture(args) => {
+                let serial = json!({
+                    "port": args.port,
+                    "baud": args.baud,
+                    "duration": args.duration,
+                    "until": args.until,
+                    "max_bytes": args.max_bytes,
+                });
+                match client.request(
+                    "serial_capture_start",
+                    json!({ "backend": backend, "serial": serial, "opts": rpc_opts }),
+                    client_timeout,
+                ) {
+                    Ok(st) => {
+                        let task_id = st
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let budget = Duration::from_secs(
+                            args.duration.saturating_add(cli.global.timeout).max(15),
+                        );
+                        wait_bg_task(&task_id, "serial_capture", budget)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+            crate::args::SerialCommand::Write(args) => {
+                let serial = json!({
+                    "port": args.port,
+                    "baud": args.baud,
+                    "data": args.data,
+                    "hex": args.hex,
+                    "capture_ms": args.capture_ms,
+                });
+                let mut ro = rpc_opts.clone();
+                ro.dry_run = cli.global.dry_run;
+                client.request(
+                    "serial_write",
+                    json!({ "backend": backend, "serial": serial, "opts": ro }),
+                    client_timeout,
+                )
+            }
+            crate::args::SerialCommand::Stop => client.request(
+                "serial_stop",
+                json!({ "backend": backend, "opts": rpc_opts }),
+                client_timeout,
+            ),
+        },
+        Commands::Sample(sub) => {
+            if let Some(crate::args::SampleCommand::Stop) = &sub.command {
+                client.request(
+                    "sample_stop",
+                    json!({ "backend": backend, "opts": rpc_opts }),
+                    client_timeout,
+                )
+            } else {
+                let sample_json = json!({
+                    "symbols": sub.symbols,
+                    "duration": sub.duration,
+                    "period_ms": sub.period_ms,
+                    "output": sub.output,
+                    "max_samples": sub.max_samples,
+                });
+
+                match client.request(
+                    "sample_start",
+                    json!({ "backend": backend, "sample": sample_json, "opts": rpc_opts }),
+                    client_timeout,
+                ) {
+                    Ok(st) => {
+                        let task_id = st
+                            .get("task_id")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_owned();
+                        let budget = Duration::from_secs(
+                            sub.duration.saturating_add(cli.global.timeout).max(15),
+                        );
+                        wait_bg_task(&task_id, "sample", budget)
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        }
+        _ => unreachable!("execute_m3_command called for non-M3"),
+    };
+
+    let cmd_name = match &cli.command {
+        Commands::Rtt(sub) => match sub.command {
+            crate::args::RttCommand::Read(_) => "rtt read",
+            crate::args::RttCommand::Stream(_) => "rtt stream",
+            crate::args::RttCommand::Stop => "rtt stop",
+        },
+        Commands::Serial(sub) => match sub.command {
+            crate::args::SerialCommand::List => "serial list",
+            crate::args::SerialCommand::Capture(_) => "serial capture",
+            crate::args::SerialCommand::Write(_) => "serial write",
+            crate::args::SerialCommand::Stop => "serial stop",
+        },
+        Commands::Sample(sub) => match sub.command {
+            Some(crate::args::SampleCommand::Stop) => "sample stop",
+            None => "sample",
+        },
+        _ => "m3",
+    };
+    let _ = session_id;
+    if ndjson {
+        return match result {
+            Ok(value) => match serde_json::to_string(&value) {
+                Ok(line) => {
+                    let _ = writeln!(stdout, "{line}");
+                    ExitCode::Success.as_i32()
+                }
+                Err(err) => emit_error(&ErrorInfo::internal(err.to_string()), json, stdout, stderr),
+            },
+            Err(err) => emit_error(&err, json, stdout, stderr),
+        };
+    }
+    finish_value(cmd_name, result, json, stdout, stderr)
 }
 
 fn resolve_cli_svd(cli: &Cli, explicit_file: Option<&str>) -> Result<PathBuf, ErrorInfo> {
@@ -1583,6 +1965,89 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
                 value["was_running"].as_bool().unwrap_or(false),
                 value["stopped"].as_bool().unwrap_or(false)
             );
+        }
+        "rtt read" => {
+            let _ = writeln!(
+                out,
+                "rtt read：channel={} cb={} mode={} bytes_read={} overflow_suspected={}",
+                value.get("channel").and_then(Value::as_u64).unwrap_or(0),
+                value
+                    .get("cb_address")
+                    .and_then(Value::as_u64)
+                    .map(|a| format!("0x{a:08X}"))
+                    .unwrap_or_else(|| "-".to_owned()),
+                str_field(value, "rtt_mode"),
+                value.get("bytes_read").and_then(Value::as_u64).unwrap_or(0),
+                value
+                    .get("overflow_suspected")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            );
+            if let Some(mc) = value.get("matched_count").and_then(Value::as_u64) {
+                let _ = writeln!(out, "  matched_count: {mc}");
+            }
+            let _ = writeln!(out, "  file: {}", str_field(value, "file"));
+            if let Some(p) = value.get("text_preview").and_then(Value::as_str) {
+                let _ = writeln!(out, "  preview:\n{p}");
+            }
+            if let Some(ws) = value.get("warnings").and_then(Value::as_array) {
+                for w in ws.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
+        }
+        "rtt stream" | "serial capture" | "sample" => {
+            if let Ok(text) = serde_json::to_string_pretty(value) {
+                let _ = writeln!(out, "{text}");
+            }
+        }
+        "rtt stop" | "serial stop" | "sample stop" => {
+            let _ = writeln!(
+                out,
+                "{}：stopped_count={}",
+                command,
+                value
+                    .get("stopped_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0)
+            );
+        }
+        "serial list" => {
+            let _ = writeln!(
+                out,
+                "serial list：count={}（注意区分 USB 转串口如 CH340 与调试器 VCOM）",
+                value.get("count").and_then(Value::as_u64).unwrap_or(0)
+            );
+            if let Some(ports) = value.get("ports").and_then(Value::as_array) {
+                for p in ports {
+                    let _ = writeln!(
+                        out,
+                        "  {} ({})",
+                        str_field(p, "name"),
+                        p.get("description").and_then(Value::as_str).unwrap_or("-")
+                    );
+                }
+            }
+        }
+        "serial write" => {
+            let _ = writeln!(
+                out,
+                "serial write：port={} baud={} bytes_written={} dry_run={} reply_bytes={:?}",
+                str_field(value, "port"),
+                value.get("baud").and_then(Value::as_u64).unwrap_or(0),
+                value
+                    .get("bytes_written")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                value
+                    .get("dry_run")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                value.get("reply_bytes").and_then(Value::as_u64)
+            );
+            if let Some(rp) = value.get("reply_preview").and_then(Value::as_str) {
+                let _ = writeln!(out, "  reply_preview:\n{rp}");
+            }
         }
         _ => {
             if let Ok(text) = serde_json::to_string_pretty(value) {
