@@ -92,7 +92,7 @@ embedpilot daemon stop
 ### 3.2 probe-rs / GD32F303VE Flash 算法
 
 - `probe-rs 0.32.0` 使用 `builtin-targets`、`cmsisdap_v1`、`builtin-formats`（ELF/BIN/HEX）。
-- 优先使用 probe-rs 内置 `GD32F303VE` 目标。若内置目标或 Flash 算法缺失，可通过环境变量 `EMBEDPILOT_PROBE_RS_TARGET_YAML` 指定由 `GD32F30x_DFP` 导出的 probe-rs target YAML（含 `GD32F30x_512.FLM`）。找不到 Flash 算法时返回结构化错误，不会假装烧录成功。
+- 目标解析优先级：显式 `EMBEDPILOT_PROBE_RS_TARGET_YAML` > 内置带 Flash 算法的目标 > `pack import` 本地缓存（`EMBEDPILOT_TARGET_CACHE_DIR` 或默认 `%LOCALAPPDATA%\EmbedPilot\targets`）。连接后会自动从 `Target.memory_map` 同步真实 Flash/SRAM 大小（如 `N32G451VE` 自动匹配缓存变体 `N32G451VEL7`，`ram_size` 解析为 `0x18000`=96KB，而非默认 GD32 的 64KB）。`connect` / `reset` / `flash` 后 `run` 会执行 DP 重新同步并回读 `DHCSR` 校验 `S_HALT=0`，若仍未运行返回 `RESUME_NOT_RUNNING`（exit 2），不谎报运行。
 - 连接包含 SWD 速率设置、目标电压检查（<1500mV 返回 `TARGET_VOLTAGE_LOW`）、halt/复位后 PC 校验（`RESET_PC_INVALID` / 重 halt 自愈），寄存器/内存/断点/故障寄存器/异常帧读取。
 - OpenOCD 通用 cfg 不启用 Flash bank，故 `flash_program` 能力位为 `false`，烧录/擦除返回 `UNSUPPORTED_CAPABILITY`；仅在配置 flash bank 且可通过回读校验时启用。
 
