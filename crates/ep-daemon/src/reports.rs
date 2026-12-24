@@ -232,6 +232,46 @@ pub struct DiagnoseReport {
     pub evidence: Evidence,
 }
 
+/// Result of `embedpilot rtos tasks`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RtosTasksReport {
+    pub session_id: SessionId,
+    pub stop_id: StopId,
+    pub kernel: String,
+    pub kernel_version: Option<String>,
+    pub detected: bool,
+    pub tick_count: Option<u32>,
+    pub task_count: usize,
+    pub tasks: Vec<ep_target::RtosTask>,
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elf_matches_target: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+/// One dumped memory segment descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreSegmentInfo {
+    pub address: u32,
+    pub size: u64,
+}
+
+/// Result of `embedpilot core dump`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreDumpReport {
+    pub file: String,
+    pub manifest_file: String,
+    pub size_bytes: u64,
+    pub stop_id: StopId,
+    pub session_id: SessionId,
+    pub segments_count: usize,
+    pub segments: Vec<CoreSegmentInfo>,
+    pub warnings: Vec<String>,
+}
+
 /// Result of offline `svd list`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SvdListReport {

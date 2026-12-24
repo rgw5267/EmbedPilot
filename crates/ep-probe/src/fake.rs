@@ -851,6 +851,14 @@ impl FakeBackend {
         }
     }
 
+    /// Test helper: set thread PSP and mark CONTROL.SPSEL=1 so subsequent
+    /// fault injection builds an exception frame on that PSP stack.
+    pub fn set_psp(&mut self, psp: u32) {
+        self.registers.psp = psp;
+        self.registers.control |= 0x2;
+        self.sync_sp();
+    }
+
     fn sync_sp(&mut self) {
         self.registers.sp = self.current_sp();
     }

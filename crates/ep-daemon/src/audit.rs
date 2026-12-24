@@ -476,7 +476,25 @@ pub fn summarize_args(method: &str, params: &Value) -> Value {
 
 /// Classify an RPC method (+ params) into a `SafetyLevel` for audit records.
 pub fn classify_rpc_safety(method: &str, params: &Value) -> SafetyLevel {
-    let _ = params;
+    // `rtos_tasks` / `core_dump` are L0 reads by default, but requesting `--halt`
+    // performs an L1 target halt state transition that must show up in audit.
+    if matches!(method, "rtos_tasks" | "core_dump") {
+        let wants_halt = params
+            .get("halt")
+            .and_then(Value::as_bool)
+            .or_else(|| {
+                params
+                    .get("core")
+                    .and_then(|c| c.get("halt"))
+                    .and_then(Value::as_bool)
+            })
+            .unwrap_or(false);
+        return if wants_halt {
+            SafetyLevel::L1
+        } else {
+            SafetyLevel::L0
+        };
+    }
     match method {
         "halt" | "run" | "step" | "reset" | "connect" | "disconnect" | "break_set"
         | "break_clear" | "shutdown" | "daemon_stop" | "daemon_start" | "rtt_stop"

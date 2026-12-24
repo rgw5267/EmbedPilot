@@ -128,6 +128,34 @@ struct StepParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct RtosTasksRpcParams {
+    backend: BackendKind,
+    #[serde(default)]
+    halt: bool,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct CoreDumpRpcParams {
+    backend: BackendKind,
+    #[serde(default)]
+    address: Option<u32>,
+    #[serde(default)]
+    length: Option<u32>,
+    #[serde(default)]
+    all_sram: bool,
+    #[serde(default)]
+    include_flash: bool,
+    #[serde(default)]
+    halt: bool,
+    #[serde(default)]
+    out: Option<String>,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct ReadMemParams {
     backend: BackendKind,
     address: u32,
@@ -1041,6 +1069,24 @@ fn dispatch_inner(
             let p: BackendOptsParams = parse_params(params, method)?;
             let opts = p.opts.to_call_options();
             to_value(daemon.diagnose(p.backend, &opts)?, method)
+        }
+        "rtos_tasks" => {
+            let p: RtosTasksRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.rtos_tasks(p.backend, p.halt, &opts)?, method)
+        }
+        "core_dump" => {
+            let p: CoreDumpRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            let args = crate::rtos_ops::CoreDumpArgs {
+                address: p.address,
+                length: p.length,
+                all_sram: p.all_sram,
+                include_flash: p.include_flash,
+                halt: p.halt,
+                out: p.out,
+            };
+            to_value(daemon.core_dump(p.backend, &args, &opts)?, method)
         }
         "symbol" => {
             let p: SymbolParams = parse_params(params, method)?;

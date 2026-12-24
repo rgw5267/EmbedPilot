@@ -474,6 +474,7 @@ dependencies = [
  "getrandom 0.2.17",
  "httparse",
  "interprocess",
+ "object",
  "regex",
  "serde",
  "serde_json",
