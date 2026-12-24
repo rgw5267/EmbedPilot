@@ -13,3 +13,4 @@ Thumbs.db
 /m2-target-fault/
 scripts/m2-fixture/build/
 /m2-rsp-fixes/
+/m3-rtt-uart-sample/
