@@ -46,7 +46,20 @@ Files in this directory:
   - xDelayedTaskList1        0x200089C8  size 0x14 (List_t)
   - xDelayedTaskList2        0x200089DC  size 0x14 (List_t)
   - xSuspendedTaskList       0x20008A30  size 0x14 (List_t)
-  - SensorTask (fn)          0x080001A5  size 0x15A
-  - FaultTask (fn)           0x080000B1  size 0x2C
-  - WorkerTask (fn)          0x08000649  size 0x3C
-  - faulty_task_div (fn)     0x08000749  size 0x1E
+  - SensorTask (fn)          0x080001A9  size 0x15A
+  - FaultTask (fn)           0x080000B5  size 0x2C
+  - WorkerTask (fn)          0x0800068D  size 0x3C
+  - faulty_task_div (fn)     0x080007AD  size 0x1E
+  - SVC_Handler (Gb, unique)      0x08000189 (port.c; vector[11]=0x08000189)
+  - PendSV_Handler (Gb, unique)   0x080000E1 (port.c; vector[14]=0x080000E1)
+  - SysTick_Handler (Gb, unique)  0x08000305 (port.c; vector[15]=0x08000305)
+  - HardFault_Handler (Wk)        0x080000AF (startup.s default loop; vector[3]=0x080000AF)
+  - g_sensor_count (Gb)           0x200008AC size 0x4
+  Startup correctness notes:
+  - startup.s declares all default exception handlers `.weak` + `.thumb_func` so FreeRTOS
+    GCC ARM_CM4F port strong global handlers override vector-table relocations (no local Lc stubs).
+  - emit_both only calls taskENTER_CRITICAL()/taskEXIT_CRITICAL() when
+    xTaskGetSchedulerState() == taskSCHEDULER_RUNNING, avoiding nonzero uxCriticalNesting /
+    BASEPRI lock before vTaskStartScheduler() (which previously masked SysTick).
+  - Regression test `rtos_fixture_vector_table_points_to_free_rtos_port_handlers` in
+    crates/ep-target/tests/rtos_tests.rs checks vector slots 3/11/14/15 against ELF symbols.

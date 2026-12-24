@@ -58,27 +58,35 @@ hang:
     b hang
 
     .section .text.Default_Handler, "ax", %progbits
+    .weak NMI_Handler
     .thumb_func
 NMI_Handler:
     b Default_Handler
+    .weak MemManage_Handler
     .thumb_func
 MemManage_Handler:
     b Default_Handler
+    .weak BusFault_Handler
     .thumb_func
 BusFault_Handler:
     b Default_Handler
+    .weak UsageFault_Handler
     .thumb_func
 UsageFault_Handler:
     b Default_Handler
+    .weak SVC_Handler
     .thumb_func
 SVC_Handler:
     b Default_Handler
+    .weak DebugMon_Handler
     .thumb_func
 DebugMon_Handler:
     b Default_Handler
+    .weak PendSV_Handler
     .thumb_func
 PendSV_Handler:
     b Default_Handler
+    .weak SysTick_Handler
     .thumb_func
 SysTick_Handler:
     b Default_Handler
@@ -86,6 +94,7 @@ SysTick_Handler:
 Default_Handler:
     b Default_Handler
 
+    .weak HardFault_Handler
     .thumb_func
 HardFault_Handler:
     b HardFault_Handler
