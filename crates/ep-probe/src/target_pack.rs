@@ -1443,7 +1443,26 @@ fn pattern_matches_part(pattern: &str, part: &str) -> bool {
             .all(|(pc, nc)| *pc == *nc || *pc == 'x')
 }
 
-/// 在缓存根目录中查找匹配 `part` 的已导入 YAML（优先精确芯片名或变体表匹配，排除手写泛化误配）。
+/// 检查候选芯片名（variant / package_variant）是否能无歧义匹配短型号 `part`。
+///
+/// 规则：
+/// - `part` 长度至少 6 个字符（如 `N32G451VE` / `GD32F303`），避免过短前缀误配整个系列；
+/// - `candidate` 必须以 `part` 为前缀（大小写不敏感），且剩余后缀属于封装/温度/包装尾缀
+///   （由字母数字组成，但剩余段长度不超过 4，如 `L7` / `VE` 后的封装尾缀）。
+pub(crate) fn chip_name_matches_short_part(candidate: &str, part_trim: &str) -> bool {
+    let part_lower = part_trim.to_ascii_lowercase();
+    if part_lower.chars().count() < 6 || part_trim.contains('x') || part_trim.contains('X') {
+        return false;
+    }
+    let cand_lower = candidate.to_ascii_lowercase();
+    let Some(rest) = cand_lower.strip_prefix(&part_lower) else {
+        return false;
+    };
+    !rest.is_empty() && rest.chars().count() <= 4 && rest.chars().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 在缓存根目录中查找匹配 `part` 的已导入 YAML（优先精确芯片名或变体表匹配，排除手写泛化误配；
+/// 第三遍支持 `N32G451VE` -> `N32G451VEL7` 这类无歧义短型号前缀匹配）。
 pub fn find_cached_target_yaml(cache_root: &Path, part: &str) -> Option<CachedTargetHit> {
     let list = list_imported_targets(Some(cache_root)).ok()?;
     let part_trim = part.trim();
@@ -1484,6 +1503,51 @@ pub fn find_cached_target_yaml(cache_root: &Path, part: &str) -> Option<CachedTa
                 }
             }
         }
+    }
+
+    // 第三遍：无歧义短型号前缀匹配（收集全部候选后按规范化 variant 名去重，只有唯一命中才采用）
+    let mut prefix_hits: Vec<(PathBuf, String, String)> = Vec::new();
+    for entry in &list.families {
+        let mut candidates: Vec<String> = entry.chip_names.clone();
+        if let Ok(text) = fs::read_to_string(&entry.yaml_path) {
+            if let Ok(fam) = yaml_serde::from_str::<ChipFamily>(&text) {
+                for v in &fam.variants {
+                    candidates.push(v.name.clone());
+                    candidates.extend(v.package_variants.iter().cloned());
+                }
+            }
+        }
+        for cand in candidates {
+            if chip_name_matches_short_part(&cand, part_trim) {
+                // 命中候选后归属到具体的规范 variant 名（优先候选本身是 variant 名）
+                let mut variant_name = cand.clone();
+                if let Ok(text) = fs::read_to_string(&entry.yaml_path) {
+                    if let Ok(fam) = yaml_serde::from_str::<ChipFamily>(&text) {
+                        if let Some(owner) = fam.variants.iter().find(|v| {
+                            v.name.eq_ignore_ascii_case(&cand)
+                                || v.package_variants
+                                    .iter()
+                                    .any(|pv| pv.eq_ignore_ascii_case(&cand))
+                        }) {
+                            variant_name = owner.name.clone();
+                        }
+                    }
+                }
+                if !prefix_hits.iter().any(|(p, _, vn)| {
+                    p == &entry.yaml_path && vn.eq_ignore_ascii_case(&variant_name)
+                }) {
+                    prefix_hits.push((entry.yaml_path.clone(), entry.family.clone(), variant_name));
+                }
+            }
+        }
+    }
+    if prefix_hits.len() == 1 {
+        let (yaml_path, family, chip_name) = prefix_hits.remove(0);
+        return Some(CachedTargetHit {
+            yaml_path,
+            family,
+            chip_name,
+        });
     }
     None
 }
@@ -1618,6 +1682,12 @@ mod tests {
         let hit = find_cached_target_yaml(&cache, "gd32f303ve").unwrap();
         assert_eq!(hit.yaml_path, entry.yaml_path);
         assert!(find_cached_target_yaml(&cache, "STM32F407VG").is_none());
+        // 短型号前缀匹配：比 GD32F303VE 更短但 >=6 字符的型号片段在无歧义时命中
+        assert_eq!(
+            find_cached_target_yaml(&cache, "GD32F303").map(|h| h.chip_name),
+            Some("GD32F303VE".to_owned())
+        );
+        assert!(find_cached_target_yaml(&cache, "GD32").is_none());
 
         // 未匹配 target 返回 TARGET_NOT_SUPPORTED 且不写半成品目录
         let cache2 = work.join("cache2");
@@ -1626,5 +1696,90 @@ mod tests {
         assert_eq!(fs::read_dir(&cache2).map(|d| d.count()).unwrap_or(0), 0);
 
         let _ = fs::remove_dir_all(&work);
+    }
+
+    fn write_synthetic_cache_family(
+        cache: &Path,
+        dir_name: &str,
+        family_name: &str,
+        variant_names: &[&str],
+    ) {
+        let fam_dir = cache
+            .join(format!("SyntheticPack-{dir_name}"))
+            .join(family_name.replace(' ', "_"));
+        fs::create_dir_all(&fam_dir).unwrap();
+        let mut fam = ChipFamily {
+            name: family_name.to_owned(),
+            manufacturer: None,
+            chip_detection: Vec::new(),
+            generated_from_pack: false,
+            pack_file_release: None,
+            variants: Vec::new(),
+            flash_algorithms: Vec::new(),
+            source: TargetDescriptionSource::External,
+        };
+        fam.variants = variant_names
+            .iter()
+            .map(|name| Chip {
+                name: (*name).to_owned(),
+                part: None,
+                svd: None,
+                documentation: HashMap::new(),
+                package_variants: Vec::new(),
+                cores: vec![Core {
+                    name: "main".to_owned(),
+                    core_type: CoreType::Armv7em,
+                    core_access_options: CoreAccessOptions::Arm(ArmCoreAccessOptions::default()),
+                }],
+                memory_map: Vec::new(),
+                flash_algorithms: Vec::new(),
+                rtt_scan_ranges: None,
+                jtag: None,
+                default_binary_format: None,
+            })
+            .collect();
+        let yaml_text = yaml_serde::to_string(&fam).unwrap();
+        fs::write(fam_dir.join("target.yaml"), yaml_text).unwrap();
+        let manifest = serde_json::json!({
+            "family": family_name,
+            "chip_names": variant_names,
+            "yaml_file": "target.yaml",
+            "pack_name": "SyntheticPack",
+            "vendor": "Test",
+            "version": "1.0.0",
+            "flash_algorithms_count": 0
+        });
+        fs::write(
+            fam_dir.join("manifest.json"),
+            serde_json::to_string_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn short_part_prefix_matching_unique_and_ambiguous() {
+        let cache = temp_dir("short-prefix");
+        write_synthetic_cache_family(&cache, "1", "N32G45x Series", &["N32G451VEL7"]);
+
+        // Exact variant still hits
+        let exact = find_cached_target_yaml(&cache, "n32g451vel7").unwrap();
+        assert_eq!(exact.chip_name, "N32G451VEL7");
+        // Short part N32G451VE uniquely matches N32G451VEL7
+        let short = find_cached_target_yaml(&cache, "N32G451VE").unwrap();
+        assert_eq!(short.chip_name, "N32G451VEL7");
+        assert_eq!(short.family, "N32G45x Series");
+        // Too-short fragment (<6 chars) is rejected
+        assert!(find_cached_target_yaml(&cache, "N32G45").is_none());
+
+        // Add ambiguous sibling with the same N32G451VE prefix -> must refuse prefix match
+        write_synthetic_cache_family(&cache, "2", "OtherPack", &["N32G451VEB6"]);
+        assert!(find_cached_target_yaml(&cache, "N32G451VE").is_none());
+        // Full exact name still resolves uniquely even with ambiguous prefix
+        assert_eq!(
+            find_cached_target_yaml(&cache, "N32G451VEL7").map(|h| h.chip_name),
+            Some("N32G451VEL7".to_owned())
+        );
+
+        let _ = fs::remove_dir_all(&cache);
     }
 }

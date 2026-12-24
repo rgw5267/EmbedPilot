@@ -32,14 +32,14 @@ use ep_core::{
     codes, BackendKind, CoreRegisters, ErrorCategory, ErrorInfo, ExceptionFrame, FaultRegisters,
     ProbeCapabilities, StopId, StopInfo, StopReason, TargetInfo, TargetRunState, TraceCapability,
 };
-use probe_rs::config::{Registry, Target};
+use probe_rs::config::{CoreType, MemoryRegion, Registry, Target};
 use probe_rs::flashing::{
     download_file_with_options, erase, erase_all, BinLoader, BinOptions, DownloadOptions,
     ElfLoader, ElfOptions, FlashProgress, HexLoader,
 };
 use probe_rs::probe::list::Lister;
 use probe_rs::probe::{DebugProbeError, DebugProbeSelector, WireProtocol};
-use probe_rs::{Core, MemoryInterface, Permissions, Session};
+use probe_rs::{Core, CoreStatus, MemoryInterface, Permissions, Session};
 
 use crate::backend::{
     BackendFactory, BreakpointInfo, ConnectInfo, FirmwareFormat, FlashProgramRequest,
@@ -64,6 +64,9 @@ const SCS_DFSR: u64 = 0xE000_ED30;
 const SCS_MMFAR: u64 = 0xE000_ED34;
 const SCS_BFAR: u64 = 0xE000_ED38;
 const SCS_AFSR: u64 = 0xE000_ED3C;
+const SCS_DHCSR: u64 = 0xE000_EDF0;
+const DHCSR_S_HALT: u32 = 1 << 17;
+const DHCSR_S_LOCKUP: u32 = 1 << 19;
 
 /// Result of one probe enumeration attempt.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -258,6 +261,133 @@ fn probers_missing_target_next_action() -> &'static str {
     "可执行 `embedpilot pack import <GD32F30x DFP.pack>` 自动导入 Flash 算法（或设置 EMBEDPILOT_PROBE_RS_TARGET_YAML 显式指定 YAML，或改用 `--backend jlink-gdb-server`）"
 }
 
+/// 在 registry 内为 `part` 查找唯一芯片名：先精确匹配，再尝试 `search_chips` 唯一前缀（>=6 字符）。
+fn resolve_unique_registry_part(registry: &Registry, part: &str) -> Option<String> {
+    let trimmed = part.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if registry.get_target_by_name(trimmed).is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    if trimmed.chars().count() < 6 || trimmed.contains('x') || trimmed.contains('X') {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    for hit in registry.search_chips(trimmed) {
+        if !names.iter().any(|n| n.eq_ignore_ascii_case(&hit)) {
+            names.push(hit);
+        }
+    }
+    if names.len() == 1 {
+        names.pop()
+    } else {
+        None
+    }
+}
+
+/// 从 probe-rs `Target.memory_map` 解析真实 Flash/RAM 布局，避免沿用默认 GD32 64KB RAM。
+pub fn target_info_from_probe_rs(target: &Target, fallback: &TargetInfo) -> TargetInfo {
+    let mut info = fallback.clone();
+    if !target.name.trim().is_empty() {
+        info.part = target.name.clone();
+    }
+    if let Some(core) = target.cores.first() {
+        match core.core_type {
+            CoreType::Armv6m => {
+                info.cpu = "Cortex-M0/M0+".to_owned();
+                info.architecture = "armv6-m".to_owned();
+            }
+            CoreType::Armv7m => {
+                info.cpu = "Cortex-M3".to_owned();
+                info.architecture = "armv7-m".to_owned();
+            }
+            CoreType::Armv7em => {
+                if !info.part.starts_with("GD32F30") {
+                    info.cpu = "Cortex-M4".to_owned();
+                }
+                info.architecture = "armv7e-m".to_owned();
+            }
+            CoreType::Armv8m => {
+                info.architecture = "armv8-m".to_owned();
+            }
+            _ => {}
+        }
+    }
+
+    let mut ram_ranges: Vec<(u64, u64)> = target
+        .memory_map
+        .iter()
+        .filter_map(MemoryRegion::as_ram_region)
+        .filter(|r| {
+            !r.is_alias && r.range.end > r.range.start && r.range.start <= u64::from(u32::MAX)
+        })
+        .map(|r| (r.range.start, r.range.end.min(u64::from(u32::MAX) + 1)))
+        .collect();
+    let sram_band: Vec<(u64, u64)> = ram_ranges
+        .iter()
+        .copied()
+        .filter(|(s, _)| *s >= 0x2000_0000 && *s < 0x4000_0000)
+        .collect();
+    if !sram_band.is_empty() {
+        ram_ranges = sram_band;
+    }
+    if !ram_ranges.is_empty() {
+        let start = ram_ranges.iter().map(|(s, _)| *s).min().unwrap_or(0);
+        let end = ram_ranges.iter().map(|(_, e)| *e).max().unwrap_or(start);
+        if end > start && start + (end - start) <= u64::from(u32::MAX) + 1 {
+            info.ram_base = start as u32;
+            info.ram_size = (end - start) as u32;
+        }
+    }
+
+    let nvm_all: Vec<(u64, u64, bool, bool)> = target
+        .memory_map
+        .iter()
+        .filter_map(MemoryRegion::as_nvm_region)
+        .filter(|n| {
+            !n.is_alias && n.range.end > n.range.start && n.range.start <= u64::from(u32::MAX)
+        })
+        .map(|n| {
+            let boot = n.is_boot_memory();
+            let main_band = n.range.start >= 0x0800_0000 && n.range.start < 0x1000_0000;
+            (
+                n.range.start,
+                n.range.end.min(u64::from(u32::MAX) + 1),
+                boot,
+                main_band,
+            )
+        })
+        .collect();
+    let boot_nvm: Vec<(u64, u64)> = nvm_all
+        .iter()
+        .filter(|(_, _, boot, _)| *boot)
+        .map(|(s, e, _, _)| (*s, *e))
+        .collect();
+    let main_nvm: Vec<(u64, u64)> = nvm_all
+        .iter()
+        .filter(|(_, _, _, main_band)| *main_band)
+        .map(|(s, e, _, _)| (*s, *e))
+        .collect();
+    let chosen_nvm: Vec<(u64, u64)> = if !boot_nvm.is_empty() {
+        boot_nvm
+    } else if !main_nvm.is_empty() {
+        main_nvm
+    } else {
+        nvm_all.iter().map(|(s, e, _, _)| (*s, *e)).collect()
+    };
+    if !chosen_nvm.is_empty() {
+        let start = chosen_nvm.iter().map(|(s, _)| *s).min().unwrap_or(0);
+        let end = chosen_nvm.iter().map(|(_, e)| *e).max().unwrap_or(start);
+        if end > start && start + (end - start) <= u64::from(u32::MAX) + 1 {
+            info.flash_base = start as u32;
+            info.flash_size = (end - start) as u32;
+        }
+    }
+
+    info
+}
+
 /// 解析目标及附加告警（显式 YAML > 内置已有 Flash 算法的 target > 自动缓存查找）。
 pub fn resolve_probe_rs_target(
     config: &ProbeRsConfig,
@@ -266,8 +396,19 @@ pub fn resolve_probe_rs_target(
     if let Some(explicit) = resolve_target_yaml_path(config) {
         let mut registry = Registry::from_builtin_families();
         load_yaml_into_registry(&mut registry, &explicit)?;
+        let lookup = resolve_unique_registry_part(&registry, part).ok_or_else(|| {
+            ErrorInfo::new(
+                codes::TARGET_NOT_SUPPORTED,
+                ErrorCategory::Probe,
+                format!(
+                    "probe-rs 目标库（含显式 YAML `{}`）未找到目标 `{part}` 或存在多个前缀候选",
+                    explicit.display()
+                ),
+            )
+            .next_action(probers_missing_target_next_action())
+        })?;
         return registry
-            .get_target_by_name(part)
+            .get_target_by_name(&lookup)
             .map(|t| (t, None))
             .map_err(|err| {
                 ErrorInfo::new(
@@ -284,13 +425,15 @@ pub fn resolve_probe_rs_target(
 
     let mut registry = Registry::from_builtin_families();
     // 内置 registry 对该 part 已有非空 flash_algorithms 时优先用内置。
-    if let Ok(builtin) = registry.get_target_by_name(part) {
-        if !builtin.flash_algorithms.is_empty() {
-            return Ok((builtin, None));
+    if let Some(builtin_name) = resolve_unique_registry_part(&registry, part) {
+        if let Ok(builtin) = registry.get_target_by_name(&builtin_name) {
+            if !builtin.flash_algorithms.is_empty() {
+                return Ok((builtin, None));
+            }
         }
     }
 
-    // 自动查找本地缓存（`EMBEDPILOT_TARGET_CACHE_DIR` 或默认缓存目录）。
+    // 自动查找本地缓存（`EMBEDPILOT_TARGET_CACHE_DIR` 或默认缓存目录；支持无歧义短型号前缀）。
     let cache_root = resolve_target_cache_root(config.target_cache_dir.as_deref());
     if let Some(hit) = find_cached_target_yaml(&cache_root, part) {
         load_yaml_into_registry(&mut registry, &hit.yaml_path)?;
@@ -301,9 +444,10 @@ pub fn resolve_probe_rs_target(
         };
         if let Ok(target) = registry.get_target_by_name(&lookup_name) {
             let warning = format!(
-                "probe-rs 已自动加载本地缓存 target YAML（family={}，part={}）：{}",
+                "probe-rs 已自动加载本地缓存 target YAML（family={}，part={}，请求型号={}）：{}",
                 hit.family,
                 lookup_name,
+                part,
                 hit.yaml_path.display()
             );
             return Ok((target, Some(warning)));
@@ -447,6 +591,85 @@ fn core_of(session: &mut Option<Session>) -> Result<Core<'_>, ErrorInfo> {
     session.core(0).map_err(map_probers_error)
 }
 
+/// True when DHCSR shows the core is not halted and not in lockup (`S_HALT=0` and `S_LOCKUP=0`).
+pub fn dhcsr_shows_core_running(dhcsr: u32) -> bool {
+    (dhcsr & (DHCSR_S_HALT | DHCSR_S_LOCKUP)) == 0
+}
+
+fn resume_not_running_error(dhcsr: u32) -> ErrorInfo {
+    ErrorInfo::new(
+        codes::RESUME_NOT_RUNNING,
+        ErrorCategory::Target,
+        format!(
+            "probe-rs `run` 返回成功，但目标核实际未处于运行状态（DHCSR=0x{dhcsr:08X}，S_HALT/S_LOCKUP 检查未通过）"
+        ),
+    )
+    .retryable(true)
+    .with_detail("dhcsr", format!("0x{dhcsr:08X}"))
+    .next_action(
+        "执行 `reset` 后重试 `run`，或断开重连（`connect --attach-only`）恢复 SWD/DP 会话；若固件触发 HardFault 请用 `diagnose` 查看",
+    )
+}
+
+/// Runs the core, flushes batched memory writes, re-synchronizes the ARM DP (CMSIS-DAP v1
+/// probes can otherwise leave DRW pipelined reads returning NoAcknowledge after vector-catch
+/// step-out), and verifies via fresh DHCSR read + `core.status()` that S_HALT is clear.
+fn resume_core_and_reinit_dp(
+    session_slot: &mut Option<Session>,
+    pre_halt_timeout: Option<Duration>,
+) -> Result<(u32, bool), ErrorInfo> {
+    let session = session_slot.as_mut().ok_or_else(ErrorInfo::not_connected)?;
+
+    if let Some(timeout) = pre_halt_timeout {
+        {
+            let mut core = session.core(0).map_err(map_probers_error)?;
+            let _ = core.halt(timeout);
+        }
+        if let Ok(ai) = session.get_arm_interface() {
+            let _ = ai.reinitialize();
+        }
+    }
+
+    {
+        let mut core = session.core(0).map_err(map_probers_error)?;
+        core.run().map_err(map_probers_error)?;
+        core.flush().map_err(map_probers_error)?;
+    }
+
+    // Flush and re-synchronize DP/AP pipeline. Some CMSIS-DAP v1 HID probes lose AP DRW
+    // pipelining right after Core::run() steps out of vector-catch halt with C_MASKINTS set;
+    // `reinitialize()` performs debug_port_stop + debug_port_connect (line reset + ABORT + power-up)
+    // while leaving the core running freely.
+    if let Ok(ai) = session.get_arm_interface() {
+        ai.flush().map_err(map_arm_error)?;
+        ai.reinitialize().map_err(map_arm_error)?;
+    }
+
+    std::thread::sleep(Duration::from_millis(15));
+
+    let mut core = session.core(0).map_err(map_probers_error)?;
+    let mut dhcsr_buf = [0u8; 4];
+    core.read(SCS_DHCSR, &mut dhcsr_buf)
+        .map_err(map_probers_error)?;
+    let dhcsr = u32::from_le_bytes(dhcsr_buf);
+    let status_ok = match core.status() {
+        Ok(st) => st.is_running() || matches!(st, CoreStatus::Sleeping),
+        Err(_) => true,
+    };
+    Ok((dhcsr, dhcsr_shows_core_running(dhcsr) && status_ok))
+}
+
+fn map_arm_error(err: probe_rs::architecture::arm::ArmError) -> ErrorInfo {
+    let text = format!("{err:?}");
+    ErrorInfo::new(
+        codes::PROBE_ERROR,
+        ErrorCategory::Probe,
+        format!("probe-rs ARM DAP 接口错误：{text}"),
+    )
+    .retryable(true)
+    .next_action("检查探针连接与目标供电；必要时执行一次 disconnect 后重新 connect")
+}
+
 fn verify_reset_pc(
     target: &TargetInfo,
     halt_timeout: Duration,
@@ -494,6 +717,13 @@ fn verify_reset_pc(
         }
     }
     Ok(pc)
+}
+
+fn core_read_u32_le(session: &mut Option<Session>, address: u32) -> Option<u32> {
+    let mut b = [0u8; 4];
+    let mut core = core_of(session).ok()?;
+    core.read(u64::from(address), &mut b).ok()?;
+    Some(u32::from_le_bytes(b))
 }
 
 impl Drop for ProbeRsBackend {
@@ -587,6 +817,8 @@ impl ProbeBackend for ProbeRsBackend {
         if let Some(w) = cache_warning {
             self.warnings.push(w);
         }
+        let resolved_target_info = target_info_from_probe_rs(&target, &self.config.target);
+        self.config.target = resolved_target_info.clone();
         let has_flash_algo = !target.flash_algorithms.is_empty();
         let ps_selector = DebugProbeSelector {
             vendor_id: selected.vendor_id,
@@ -628,7 +860,7 @@ impl ProbeBackend for ProbeRsBackend {
             6,
         );
         let halt_timeout = self.config.halt_timeout;
-        let target_info = self.config.target.clone();
+        let target_info = resolved_target_info.clone();
         let mut session = probe
             .attach(target, Permissions::default())
             .map_err(map_probers_error)?;
@@ -710,13 +942,54 @@ impl ProbeBackend for ProbeRsBackend {
     }
 
     fn resume(&mut self) -> Result<(), ErrorInfo> {
-        {
-            let mut core = core_of(&mut self.session)?;
-            core.run().map_err(map_probers_error)?;
+        if self.session.is_none() {
+            return Err(ErrorInfo::not_connected());
         }
-        self.run_state = TargetRunState::Running;
-        self.last_stop_reason = None;
-        Ok(())
+        let timeout = self.config.halt_timeout;
+
+        // Attempt 1: probe-rs run + flush + DAP re-synchronization (needed by some CMSIS-DAP v1
+        // probes after vector-catch reset_and_halt where Core::run() pre-steps with C_MASKINTS).
+        match resume_core_and_reinit_dp(&mut self.session, None) {
+            Ok((_, true)) => {
+                self.run_state = TargetRunState::Running;
+                self.last_stop_reason = None;
+                return Ok(());
+            }
+            Ok((dhcsr, false)) => {
+                self.warnings.push(format!(
+                    "probe-rs resume 首次尝试未进入运行态（DHCSR=0x{dhcsr:08X}），执行受控恢复重试"
+                ));
+            }
+            Err(err) => {
+                self.warnings.push(format!(
+                    "probe-rs resume 首次尝试异常（{}），执行受控恢复重试",
+                    err.message
+                ));
+            }
+        }
+
+        // Attempt 2: halt (best-effort) -> core.run() -> flush + reinitialize DP -> verify DHCSR.
+        match resume_core_and_reinit_dp(&mut self.session, Some(timeout)) {
+            Ok((_, true)) => {
+                self.run_state = TargetRunState::Running;
+                self.last_stop_reason = None;
+                Ok(())
+            }
+            Ok((dhcsr, false)) => {
+                self.run_state = TargetRunState::Halted;
+                if let Ok(mut core) = core_of(&mut self.session) {
+                    if let Ok(info) = core.halt(timeout) {
+                        self.last_pc = (info.pc as u32) & !1;
+                        self.stop_id = self.stop_id.next();
+                    }
+                }
+                Err(resume_not_running_error(dhcsr))
+            }
+            Err(err) => {
+                self.run_state = TargetRunState::Halted;
+                Err(err)
+            }
+        }
     }
 
     fn step(&mut self) -> Result<StopInfo, ErrorInfo> {
@@ -903,11 +1176,30 @@ impl ProbeBackend for ProbeRsBackend {
         if (regs.lr & 0xFF00_0000) != 0xFF00_0000 {
             return Ok(None);
         }
+        // EXC_RETURN bit2 selects PSP (1) vs MSP (0) for the exception stack frame.
+        let frame_sp = if (regs.lr & 0x4) != 0 {
+            regs.psp
+        } else {
+            regs.msp
+        };
+        // EXC_RETURN bit4 == 0 indicates an FP extended frame (basic integer frame normally at +72).
+        // Validate xPSR Thumb bit (bit24) at SP+72 vs SP+0 so non-standard/lazy layouts with the
+        // basic frame at SP+0 do not misread caller locals as the exception PC.
+        let use_offset72 = (regs.lr & 0x10) == 0 && {
+            let sp72_thumb = core_read_u32_le(&mut self.session, frame_sp.saturating_add(100))
+                .map(|w| (w & (1 << 24)) != 0)
+                .unwrap_or(false);
+            let sp0_thumb = core_read_u32_le(&mut self.session, frame_sp.saturating_add(28))
+                .map(|w| (w & (1 << 24)) != 0)
+                .unwrap_or(false);
+            sp72_thumb || !sp0_thumb
+        };
+        let read_addr = frame_sp.saturating_add(if use_offset72 { 72 } else { 0 });
         let mut buf = [0u8; 32];
         {
             let mut core = core_of(&mut self.session)?;
-            core.read(u64::from(regs.sp), &mut buf)
-                .map_err(|err| map_probers_memory_error(err, regs.sp, 32))?;
+            core.read(u64::from(read_addr), &mut buf)
+                .map_err(|err| map_probers_memory_error(err, read_addr, 32))?;
         }
         let word = |offset: usize| -> u32 {
             u32::from_le_bytes([
@@ -937,6 +1229,12 @@ impl ProbeBackend for ProbeRsBackend {
         self.config.halt_timeout = timeout
             .min(Duration::from_secs(30))
             .max(Duration::from_millis(500));
+    }
+
+    fn set_swd_khz(&mut self, swd_khz: u32) {
+        if swd_khz > 0 {
+            self.config.swd_khz = swd_khz;
+        }
     }
 
     fn flash_program(
@@ -1100,6 +1398,9 @@ fn read_probe_rs_core_registers(core: &mut Core<'_>) -> Result<CoreRegisters, Er
             "r11" => out.r11 = value,
             "r12" => out.r12 = value,
             "sp" | "r13" => {
+                // probe-rs DCRSR REGSEL=13 ("SP") returns the CURRENT active stack pointer
+                // (MSP while in Handler mode or CONTROL.SPSEL=0, PSP when running on PSP).
+                // Do not overwrite an already-read banked MSP with this alias.
                 out.sp = value;
                 sp_set = true;
             }
@@ -1130,6 +1431,20 @@ fn read_probe_rs_core_registers(core: &mut Core<'_>) -> Result<CoreRegisters, Er
 
     if !sp_set && msp_set {
         out.sp = out.msp;
+    }
+    // On Cortex-M in Handler mode (or Thread mode with CONTROL.SPSEL=0), DCRSR REGSEL=13
+    // (exposed by probe-rs as "SP") aliases MSP and is enumerated after "MSP" in probe-rs's
+    // register table, which would clobber `out.msp` with the active SP if not restored.
+    if msp_set && (out.xpsr & 0x1FF) != 0 {
+        if let Some(msp_reg) = core
+            .registers()
+            .core_registers()
+            .find(|r| r.name().eq_ignore_ascii_case("msp"))
+        {
+            if let Ok(msp_val) = core.read_core_reg::<u32>(msp_reg.id()) {
+                out.msp = msp_val;
+            }
+        }
     }
     if !msp_set && sp_set {
         out.msp = out.sp;
@@ -1422,5 +1737,104 @@ mod tests {
         assert_eq!(chosen.cmsis_dap_version, Some(2));
         assert_eq!(chosen.transport, ProbeTransport::Bulk);
         let _ = backend.disconnect();
+    }
+
+    #[test]
+    fn set_swd_khz_updates_config_only_when_positive() {
+        let mut backend = ProbeRsBackend::new(ProbeRsConfig::default());
+        assert_eq!(backend.config.swd_khz, DEFAULT_PROBERS_SWD_KHZ);
+        backend.set_swd_khz(1000);
+        assert_eq!(backend.config.swd_khz, 1000);
+        backend.set_swd_khz(0);
+        assert_eq!(backend.config.swd_khz, 1000);
+        let caps = probers_capabilities_for_target(
+            &backend.resolve_target_offline().unwrap().0,
+            backend.config.swd_khz,
+            Some(1000 * 1000),
+            None,
+            6,
+        );
+        assert_eq!(caps.swd_frequency_hz, Some(1_000_000));
+    }
+
+    #[test]
+    fn dhcsr_running_truth_and_resume_error_are_strict() {
+        assert!(dhcsr_shows_core_running(0x0101_0001)); // S_HALT=0
+        assert!(!dhcsr_shows_core_running(0x0003_0003)); // S_HALT=1
+        assert!(!dhcsr_shows_core_running(0x0008_0001)); // S_LOCKUP=1
+        let err = resume_not_running_error(0x0003_0003);
+        assert_eq!(err.code, codes::RESUME_NOT_RUNNING);
+        assert_eq!(err.category, ErrorCategory::Target);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.retryable);
+        assert!(!err.next_action.is_empty());
+        assert_eq!(
+            err.details.get("dhcsr").and_then(|v| v.as_str()),
+            Some("0x00030003")
+        );
+    }
+
+    #[test]
+    fn target_info_from_memory_map_derives_n32_sram_96kb_and_flash() {
+        use probe_rs_target::{MemoryAccess, NvmRegion, RamRegion};
+
+        let mut reg = Registry::new();
+        let yaml = r#"
+name: TestFam
+variants:
+- name: N32G451VEL7
+  cores:
+  - name: main
+    type: armv7em
+    core_access_options: !Arm { ap: !v1 0, targetsel: null, debug_base: null, cti_base: null, jtag_tap: null }
+  memory_map:
+  - !Ram
+    name: IRAM1
+    range: { start: 0x20000000, end: 0x20018000 }
+    cores: [main]
+    is_alias: false
+    access: { read: true, write: true, execute: true, boot: false }
+  - !Nvm
+    name: IROM1
+    range: { start: 0x08000000, end: 0x08080000 }
+    cores: [main]
+    is_alias: false
+    access: { read: true, write: false, execute: true, boot: true }
+  flash_algorithms: []
+flash_algorithms: []
+"#;
+        reg.add_target_family_from_yaml(yaml).unwrap();
+        let mut target = reg.get_target_by_name("N32G451VEL7").unwrap();
+        assert_eq!(target.name, "N32G451VEL7");
+        assert_eq!(target.memory_map.len(), 2);
+        target.memory_map.push(MemoryRegion::Ram(RamRegion {
+            name: Some("CCM".into()),
+            range: 0x1000_0000..0x1001_0000,
+            cores: vec!["main".into()],
+            is_alias: false,
+            access: Some(MemoryAccess::default()),
+        }));
+        target.memory_map.push(MemoryRegion::Nvm(NvmRegion {
+            name: Some("OPT".into()),
+            range: 0x1FFF_F800..0x1FFF_F900,
+            cores: vec!["main".into()],
+            is_alias: false,
+            access: Some(MemoryAccess {
+                boot: false,
+                write: false,
+                ..MemoryAccess::default()
+            }),
+        }));
+
+        let fb = TargetInfo::gd32f303ve();
+        let info = target_info_from_probe_rs(&target, &fb);
+        assert_eq!(info.part, "N32G451VEL7");
+        assert_eq!(info.ram_base, 0x2000_0000);
+        assert_eq!(info.ram_size, 0x1_8000);
+        assert_eq!(info.flash_base, 0x0800_0000);
+        assert_eq!(info.flash_size, 0x8_0000);
+        assert!(info.contains_ram(0x2001_0000, 16));
+        assert!(info.contains_ram(0x2001_7FF0, 16));
+        assert!(!info.contains_ram(0x2001_8000, 4));
     }
 }

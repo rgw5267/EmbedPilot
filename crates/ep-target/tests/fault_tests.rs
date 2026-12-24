@@ -335,6 +335,40 @@ fn extended_fp_frame_and_stack_pointer_checks() {
         .iter()
         .any(|w| w.contains("possible_extended_fp_frame")));
 
+    // Variant: EXC_RETURN bit4==0 but basic integer frame is at SP+0 (observed on N32G451VE
+    // HardFault where SP+72 points into non-exception stack locals).
+    let mut mem_adj = Memory::new();
+    mem_adj.set_scs(REG_ICSR, 3);
+    mem_adj.set_scs(REG_CFSR, 1 << 25);
+    mem_adj.set_scs(REG_HFSR, 1 << 30);
+    mem_adj.write_ram_u32(msp, 0x1234_5678); // r0
+    mem_adj.write_frame(msp, 0x0800_27C9, 0x0800_251D);
+    let regs_adj = base_registers(0x0800_0185, msp, 0xFFFF_FFE9);
+    let fault_adj = FaultRegisters {
+        cfsr: 1 << 25,
+        hfsr: 1 << 30,
+        ..FaultRegisters::default()
+    };
+    let mut read_adj = |addr: u32, len: usize| mem_adj.read(addr, len);
+    let res_adj = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs_adj,
+        fault: &fault_adj,
+        read_memory: &mut read_adj,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame_adj = res_adj.exception_frame.as_ref().unwrap();
+    assert_eq!(frame_adj.basic_offset, 0);
+    assert_eq!(frame_adj.frame.pc, 0x0800_27C9);
+    assert_eq!(frame_adj.frame.r0, 0x1234_5678);
+    assert!(frame_adj.sp_in_ram);
+    assert!(res_adj
+        .warnings
+        .iter()
+        .any(|w| w.contains("extended_fp_layout_adjusted")));
+
     // SP outside RAM: warning + read failure, still no panic.
     let bad_sp = 0x1000_0000u32;
     let regs = base_registers(0x0800_0185, bad_sp, 0xFFFF_FFF9);

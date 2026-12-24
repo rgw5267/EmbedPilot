@@ -259,6 +259,19 @@ fn decode_bits(cfsr: u32, hfsr: u32, dfsr: u32) -> Vec<FaultBit> {
     out
 }
 
+fn probe_frame_has_thumb_xpsr(
+    read_memory: &mut dyn FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+    candidate_sp: u32,
+) -> bool {
+    if let Ok(buf) = read_memory(candidate_sp.saturating_add(28), 4) {
+        if buf.len() >= 4 {
+            let xpsr = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+            return (xpsr & 0x0100_0000) != 0;
+        }
+    }
+    false
+}
+
 fn read_exception_frame(
     registers: &CoreRegisters,
     read_memory: &mut dyn FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
@@ -283,21 +296,46 @@ fn read_exception_frame(
         };
         let extended = (lr >> 4) & 1 == 0;
         if extended {
-            warnings.push(
-                "possible_extended_fp_frame: EXC_RETURN bit4==0，检测到 FPU 扩展帧（26 字 / 104 字节，基本帧位于 SP+72）"
-                    .to_owned(),
-            );
-            (
-                base,
-                if use_psp {
-                    "psp_exc_return"
-                } else {
-                    "msp_exc_return"
-                },
-                "extended_fp",
-                72u32,
-                104usize,
-            )
+            // Standard Cortex-M FP extended frame: S0..S15+FPSCR+reserved (72B) then basic frame.
+            // However, on some Cortex-M4F cores / lazy-FP or non-standard frame layouts (observed
+            // on N32G451VE HardFault with EXC_RETURN=0xFFFFFFE9), SP+0..28 is the valid integer
+            // frame (xPSR.T=1) while SP+72 points into caller locals (not a valid exception xPSR).
+            // Only prefer SP+72 when SP+72 looks like an exception frame OR SP+0 does not.
+            let off72_valid = probe_frame_has_thumb_xpsr(read_memory, base.saturating_add(72));
+            let off0_valid = probe_frame_has_thumb_xpsr(read_memory, base);
+            if !off72_valid && off0_valid {
+                warnings.push(
+                    "extended_fp_layout_adjusted: EXC_RETURN bit4==0，但 SP+72 非 Thumb 异常帧而 SP+0 处 xPSR.T=1，已按 SP+0 基本帧回退解析"
+                        .to_owned(),
+                );
+                (
+                    base,
+                    if use_psp {
+                        "psp_exc_return"
+                    } else {
+                        "msp_exc_return"
+                    },
+                    "extended_fp",
+                    0u32,
+                    104usize,
+                )
+            } else {
+                warnings.push(
+                    "possible_extended_fp_frame: EXC_RETURN bit4==0，检测到 FPU 扩展帧（26 字 / 104 字节，基本帧位于 SP+72）"
+                        .to_owned(),
+                );
+                (
+                    base,
+                    if use_psp {
+                        "psp_exc_return"
+                    } else {
+                        "msp_exc_return"
+                    },
+                    "extended_fp",
+                    72u32,
+                    104usize,
+                )
+            }
         } else {
             (
                 base,

@@ -54,6 +54,7 @@ pub mod codes {
     pub const TARGET_VOLTAGE_LOW: &str = "TARGET_VOLTAGE_LOW";
     pub const TARGET_NOT_SUPPORTED: &str = "TARGET_NOT_SUPPORTED";
     pub const RESET_PC_INVALID: &str = "RESET_PC_INVALID";
+    pub const RESUME_NOT_RUNNING: &str = "RESUME_NOT_RUNNING";
     pub const PROBE_ERROR: &str = "PROBE_ERROR";
     pub const INVALID_FIRMWARE: &str = "INVALID_FIRMWARE";
     pub const DWARF_PARSE_ERROR: &str = "DWARF_PARSE_ERROR";
