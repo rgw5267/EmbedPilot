@@ -958,7 +958,13 @@ impl ProbeBackend for JLinkGdbServerBackend {
     }
 
     fn backend_warnings(&self) -> Vec<String> {
-        self.extra_warnings.clone()
+        let mut out = self.extra_warnings.clone();
+        for w in self.session.session.reset_warnings() {
+            if !out.contains(w) {
+                out.push(w.clone());
+            }
+        }
+        out
     }
 
     fn swd_negotiation_info(&self) -> Option<(u32, u32, Vec<serde_json::Value>)> {

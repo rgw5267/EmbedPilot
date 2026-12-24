@@ -63,6 +63,8 @@ pub struct MockServerConfig {
     pub multi_chunk_monitor: bool,
     /// Per-test `qRcmd` monitor reply overrides: `(prefix, reply_packets)`. First matching prefix wins.
     pub monitor_reply_overrides: Vec<(String, Vec<String>)>,
+    /// Optional initial values for GDB raw registers 25..31 (xpsr/MSP/PSP/PRIMASK/BASEPRI/FAULTMASK/CONTROL).
+    pub special_regs: HashMap<u32, u32>,
 }
 
 impl Default for MockServerConfig {
@@ -86,6 +88,7 @@ impl Default for MockServerConfig {
             reset_keeps_pc: false,
             multi_chunk_monitor: false,
             monitor_reply_overrides: Vec::new(),
+            special_regs: HashMap::new(),
         }
     }
 }
@@ -159,11 +162,18 @@ impl MockGdbServer {
             ErrorInfo::gdb_rsp(format!("mock server set_nonblocking failed: {err}"))
         })?;
 
-        let mut regs = vec![0u32; 17];
+        let mut regs = vec![0u32; 32];
         regs[13] = 0x2001_0000; // sp
         regs[14] = 0xFFFF_FFFF; // lr
         regs[15] = config.initial_pc;
-        regs[16] = 0x0100_0000; // xpsr
+        regs[16] = 0x0100_0000; // xpsr (g packet word 16)
+        regs[25] = 0x0100_0000; // xpsr (`p19`)
+        regs[26] = 0x2001_0000; // MSP (`p1a`) default mirrors initial SP
+        for (idx, val) in &config.special_regs {
+            if let Some(slot) = regs.get_mut(*idx as usize) {
+                *slot = *val;
+            }
+        }
         let mut memory = config.memory.clone();
         if config.segger_monitor {
             let word = (config.reset_pc | 1).to_le_bytes();
@@ -486,12 +496,14 @@ fn build_replies(
         return vec![stop_reply_05(pc)];
     }
     if payload == "g" {
-        let mut core = shared.core.lock().unwrap();
-        let mut raw = Vec::with_capacity(core.regs.len() * 4);
-        for word in &core.regs {
+        let core = shared.core.lock().unwrap();
+        // J-Link `g` only returns the 17 general-purpose words (r0..r12, sp, lr, pc, xpsr = 68 bytes),
+        // omitting MSP/PSP/special registers which must be read via `p` packets.
+        let count = core.regs.len().min(17);
+        let mut raw = Vec::with_capacity(count * 4);
+        for word in &core.regs[..count] {
             raw.extend_from_slice(&word.to_le_bytes());
         }
-        let _ = &mut core;
         return vec![encode_hex(&raw)];
     }
     if let Some(rest) = payload.strip_prefix('G') {

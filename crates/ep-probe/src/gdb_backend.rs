@@ -414,11 +414,48 @@ impl GdbBackendSession {
         if self.run_state != TargetRunState::Halted {
             return Err(ErrorInfo::target_running());
         }
-        let raw = {
+        let flavor = self.flavor;
+        let (regs, special_warnings) = {
             let client = self.client_mut()?;
-            client.read_registers_raw()?
+            let raw = client.read_registers_raw()?;
+            let mut regs = decode_cortex_m_registers(&raw);
+            let mut warnings = Vec::new();
+            if flavor == GdbServerFlavor::JLink {
+                // J-Link `g` returns only 17 words (r0..r12, sp, lr, pc, xpsr) without MSP/PSP.
+                // GDB ARM raw register numbers verified against J-Link GDB Server:
+                // 25=xpsr, 26=MSP, 27=PSP, 28=PRIMASK, 29=BASEPRI, 30=FAULTMASK, 31=CONTROL.
+                for reg_num in 25u8..=31u8 {
+                    let (field_name, slot) = match reg_num {
+                        25 => ("xpsr", &mut regs.xpsr),
+                        26 => ("msp", &mut regs.msp),
+                        27 => ("psp", &mut regs.psp),
+                        28 => ("primask", &mut regs.primask),
+                        29 => ("basepri", &mut regs.basepri),
+                        30 => ("faultmask", &mut regs.faultmask),
+                        _ => ("control", &mut regs.control),
+                    };
+                    match client.read_register(reg_num) {
+                        Ok(bytes) if bytes.len() == 4 => {
+                            *slot = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+                        }
+                        Ok(bytes) => warnings.push(format!(
+                            "J-Link `p{reg_num:02x}`（{field_name}）返回 {} 字节（期望 4），保留 g 包/默认值",
+                            bytes.len()
+                        )),
+                        Err(err) => warnings.push(format!(
+                            "J-Link `p{reg_num:02x}`（{field_name}）读取失败（{}），保留 g 包/默认值",
+                            err.code
+                        )),
+                    }
+                }
+            }
+            (regs, warnings)
         };
-        let regs = decode_cortex_m_registers(&raw);
+        for w in special_warnings {
+            if !self.warnings.contains(&w) {
+                self.warnings.push(w);
+            }
+        }
         self.last_pc = regs.pc;
         Ok(regs)
     }
@@ -456,7 +493,18 @@ impl GdbBackendSession {
         if !is_exc_return(regs.lr) {
             return Ok(None);
         }
-        let bytes = self.read_memory(regs.sp, 32)?;
+        // In handler mode `sp` is MSP, but when EXC_RETURN bit2=1 the hardware
+        // exception frame was stacked on PSP (Thread mode used PSP). Match fault.rs selection.
+        let use_psp = (regs.lr >> 2) & 1 != 0;
+        let is_plausible_sram = |addr: u32| (0x2000_0000..0x2008_0000).contains(&addr);
+        let frame_sp = if use_psp && regs.psp != 0 && is_plausible_sram(regs.psp) {
+            regs.psp
+        } else if regs.msp != 0 && is_plausible_sram(regs.msp) {
+            regs.msp
+        } else {
+            regs.sp
+        };
+        let bytes = self.read_memory(frame_sp, 32)?;
         if bytes.len() < 32 {
             return Ok(None);
         }
@@ -583,6 +631,7 @@ pub fn decode_cortex_m_registers(raw: &[u8]) -> CoreRegisters {
 }
 
 fn read_core_regs_optional(client: &mut GdbRspClient) -> Option<CoreRegisters> {
+    // Used only for reset pre/post PC verification; `g` packet already provides PC.
     client
         .read_registers_raw()
         .ok()

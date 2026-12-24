@@ -685,3 +685,138 @@ fn openocd_flavor_multi_chunk_console_and_reset_halt() {
         .iter()
         .any(|r| r.last().map(String::as_str) == Some("OK") && r.len() >= 3));
 }
+
+#[test]
+fn jlink_gdb_session_reads_real_msp_psp_and_psp_exception_frame() {
+    use ep_probe::gdb_backend::{ConnectMode, GdbBackendSession, GdbServerFlavor};
+
+    let psp = 0x2000_1AD8u32;
+    let msp = 0x2000_FFE0u32;
+    let fault_pc = 0x0800_04E8u32;
+
+    let mut psp_frame = Vec::new();
+    let psp_words = [
+        0x1234u32, // r0 = 1234
+        0,         // r1 = 0 (divisor)
+        0x2222_2222,
+        0x3333_3333,
+        0xCCCC_CCCC,
+        0x0800_00B7, // stacked lr
+        fault_pc,    // stacked pc
+        0x6100_0003, // xpsr (IPSR=3 HardFault)
+    ];
+    for w in psp_words {
+        psp_frame.extend_from_slice(&w.to_le_bytes());
+    }
+    // MSP has completely different decoy bytes that must NOT be picked for the frame.
+    let msp_decoy = [0xDEu8, 0xAD, 0xBE, 0xEF].repeat(8);
+
+    let mut special = std::collections::HashMap::new();
+    special.insert(25, 0x6100_0003u32); // xpsr
+    special.insert(26, msp); // MSP
+    special.insert(27, psp); // PSP
+    special.insert(28, 1u32); // PRIMASK
+    special.insert(29, 0x20u32); // BASEPRI
+    special.insert(30, 0u32); // FAULTMASK
+    special.insert(31, 2u32); // CONTROL (SPSEL=1)
+
+    let mut memory_cfg = MockServerConfig {
+        initial_pc: 0x0800_019B, // inside HardFault handler
+        special_regs: special,
+        ..MockServerConfig::default()
+    };
+    for (i, b) in psp_frame.iter().enumerate() {
+        memory_cfg.memory.insert(psp + i as u32, *b);
+    }
+    for (i, b) in msp_decoy.iter().enumerate() {
+        memory_cfg.memory.insert(msp + i as u32, *b);
+    }
+
+    let server = support::MockGdbServer::start(memory_cfg).unwrap();
+    let client = server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut session = GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        GdbServerFlavor::JLink,
+    );
+    session
+        .attach_client(client, ConnectMode::AttachOnly)
+        .unwrap();
+
+    // Set EXC_RETURN_THREAD_PSP (0xFFFFFFFD) in LR (reg 14) via GDB `P` write over the same session client.
+    session
+        .client_mut()
+        .unwrap()
+        .write_register(14, &0xFFFF_FFFDu32.to_le_bytes())
+        .unwrap();
+    let regs = session.read_core_registers().unwrap();
+    assert_eq!(regs.psp, psp, "psp must come from `p1b` (27), not 0");
+    assert_eq!(regs.msp, msp, "msp must come from `p1a` (26)");
+    assert_eq!(regs.xpsr, 0x6100_0003, "xpsr from `p19` (25)");
+    assert_eq!(regs.primask, 1);
+    assert_eq!(regs.basepri, 0x20);
+    assert_eq!(regs.faultmask, 0);
+    assert_eq!(regs.control, 2);
+    assert_eq!(regs.lr, 0xFFFF_FFFD);
+
+    let frame = session
+        .read_exception_frame()
+        .unwrap()
+        .expect("PSP exception frame");
+    assert_eq!(
+        frame.pc, fault_pc,
+        "stacked PC must come from PSP frame, not MSP decoy"
+    );
+    assert_eq!(frame.r0, 0x1234);
+    assert_eq!(frame.r1, 0);
+    assert_eq!(frame.xpsr, 0x6100_0003);
+
+    // Confirm wire requests actually used hex p19..p1f packet strings.
+    let log = server.log();
+    for expected_pkt in ["p19", "p1a", "p1b", "p1c", "p1d", "p1e", "p1f"] {
+        assert!(
+            log.requests.iter().any(|r| r == expected_pkt),
+            "mock log missing GDB packet `{expected_pkt}`: {:?}",
+            log.requests
+        );
+    }
+}
+
+#[test]
+fn jlink_psp_default_zero_and_openocd_does_not_query_jlink_special_regs() {
+    use ep_probe::gdb_backend::{ConnectMode, GdbBackendSession, GdbServerFlavor};
+
+    let server = support::MockGdbServer::start(MockServerConfig::default()).unwrap();
+    let client = server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut session = GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        GdbServerFlavor::JLink,
+    );
+    session
+        .attach_client(client, ConnectMode::AttachOnly)
+        .unwrap();
+    let regs = session.read_core_registers().unwrap();
+    assert_eq!(regs.psp, 0);
+    assert_eq!(regs.msp, 0x2001_0000);
+
+    // OpenOCD flavor must NOT send `p19`..`p1f` requests (keeps existing OpenOCD behavior unchanged).
+    let server2 = support::MockGdbServer::start(MockServerConfig::default()).unwrap();
+    let client2 = server2.connect_client(Duration::from_secs(2)).unwrap();
+    let mut session2 = GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        GdbServerFlavor::OpenOcd,
+    );
+    session2
+        .attach_client(client2, ConnectMode::AttachOnly)
+        .unwrap();
+    let before = server2.log().requests.len();
+    let _ = session2.read_core_registers().unwrap();
+    let reqs_after: Vec<String> = server2.log().requests[before..].to_vec();
+    assert_eq!(
+        reqs_after,
+        vec!["g".to_owned()],
+        "OpenOCD read_core_registers must only use `g`"
+    );
+}
