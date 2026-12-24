@@ -11,6 +11,8 @@ ep-probe.workspace = true
 ep-safety.workspace = true
 ep-target.workspace = true
 interprocess = "2.4"
+regex = "1"
+serialport = "4"
 serde.workspace = true
 serde_json.workspace = true
 

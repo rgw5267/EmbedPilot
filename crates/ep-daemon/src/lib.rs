@@ -1,16 +1,14 @@
 //! EmbedPilot resident daemon layer (M1).
-//!
-//! - [`Daemon`]: long-lived session/lease/safety/evidence/factory state
-//! - [`ipc`]: Windows named pipe / Unix domain socket JSON-RPC server & client
-//! - [`artifact`]: large-result artifact store
-//! - [`reports`]: stable JSON report contracts shared with the CLI
 
 pub mod artifact;
 pub mod daemon;
 pub mod environment;
 pub mod ipc;
 pub mod lease;
+pub mod m3_ops;
 pub mod reports;
+pub mod rtt;
+pub mod serial;
 
 pub use artifact::ArtifactStore;
 pub use daemon::{CallOptions, Daemon, FakeHookParams, INLINE_READ_MAX_BYTES};
@@ -22,11 +20,22 @@ pub use ipc::{
     RunningDaemonServer, PROTOCOL_VERSION,
 };
 pub use lease::{LeaseTable, ProbeLease, DEFAULT_LEASE_TTL_SECS};
+pub use m3_ops::{
+    parse_hex_data, wait_task_status, BgTaskHandle, RttParams, SampleParams, SerialCaptureParams,
+    SerialLeaseInfo, SerialWriteParams,
+};
 pub use reports::{
     BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport, DaemonStartReport,
     DaemonStatusReport, DaemonStopReport, DiagnoseReport, DisconnectReport, DoctorCheck,
     DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FaultSummary, FlashReport,
     PeriphReadReport, PeriphRegisterValue, PlanReport, ProbeEnumerationSummary, ProbeInfo,
-    ReadMemoryReport, SafetyPolicySummary, SetBreakpointReport, StateReport, SvdGetReport,
-    SvdListReport, SymbolReport, TargetControlReport, ToolInfo, WriteMemoryReport,
+    ReadMemoryReport, RttReadReport, RttStreamSummary, SafetyPolicySummary, SampleColumnStats,
+    SampleSummaryReport, SampleSymbolInfo, SerialCaptureReport, SerialListReport,
+    SerialWriteReport, SetBreakpointReport, StateReport, SvdGetReport, SvdListReport, SymbolReport,
+    TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo, WriteMemoryReport,
+};
+pub use rtt::{RttCursorState, RttMode, RttReadOutcome, UpDescriptor};
+pub use serial::{
+    MockSerialTransport, NativeSerialTransport, SerialPortHandle, SerialPortInfoRecord,
+    SerialTransport,
 };

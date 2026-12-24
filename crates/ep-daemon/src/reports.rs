@@ -423,3 +423,162 @@ pub struct DaemonStopReport {
     pub stopped: bool,
     pub was_running: bool,
 }
+
+/// Result of `rtt read`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RttReadReport {
+    pub session_id: SessionId,
+    pub channel: u16,
+    pub cb_address: u32,
+    pub rtt_mode: String,
+    pub bytes_read: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_count: Option<usize>,
+    pub text_preview: String,
+    pub overflow_suspected: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dropped_bytes_estimate: Option<u64>,
+    pub file: String,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}
+
+/// Final summary of an RTT background stream task.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RttStreamSummary {
+    pub task_id: String,
+    pub session_id: SessionId,
+    pub channel: u16,
+    pub duration_ms: u64,
+    pub bytes_collected: usize,
+    pub chunks: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_count: Option<usize>,
+    pub file: String,
+    pub rtt_mode: String,
+    pub overflow_suspected: bool,
+    pub limit_reached: bool,
+    pub cancelled: bool,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}
+
+/// Generic background task status (`task_status` RPC).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskStatusReport {
+    pub task_id: String,
+    pub kind: String,
+    pub session_id: SessionId,
+    /// "running" | "completed" | "cancelled" | "failed"
+    pub state: String,
+    pub elapsed_ms: u64,
+    pub samples: u64,
+    pub bytes_collected: u64,
+    pub limit_reached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ep_core::ErrorInfo>,
+}
+
+/// Result of `rtt stop` / `sample stop`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TaskStopReport {
+    pub session_id: SessionId,
+    pub kind: String,
+    pub stopped_count: usize,
+    pub stopped_task_ids: Vec<String>,
+    pub results: Vec<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_result: Option<serde_json::Value>,
+    pub evidence: Evidence,
+}
+
+/// Result of `serial list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SerialListReport {
+    pub ports: Vec<crate::serial::SerialPortInfoRecord>,
+    pub count: usize,
+}
+
+/// Final summary of `serial capture`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SerialCaptureReport {
+    pub task_id: String,
+    pub port: String,
+    pub baud: u32,
+    pub bytes_read: usize,
+    pub duration_ms: u64,
+    pub matched: bool,
+    pub stop_reason: String,
+    pub cancelled: bool,
+    pub head_preview: String,
+    pub tail_preview: String,
+    pub file: String,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}
+
+/// Result of `serial write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SerialWriteReport {
+    pub dry_run: bool,
+    pub bytes_written: usize,
+    pub port: String,
+    pub baud: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub capture_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_file: Option<String>,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+/// Per-symbol metadata inside `sample` summary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleSymbolInfo {
+    pub name: String,
+    pub address: u32,
+    pub byte_size: usize,
+    pub type_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_path: Option<String>,
+}
+
+/// Column statistics inside `sample` summary.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleColumnStats {
+    pub count: usize,
+    pub min: f64,
+    pub max: f64,
+    pub mean: f64,
+    pub first: f64,
+    pub last: f64,
+}
+
+/// Final summary of `sample`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SampleSummaryReport {
+    pub task_id: String,
+    pub session_id: SessionId,
+    pub file: String,
+    pub samples: usize,
+    pub duration_ms: u64,
+    pub requested_period_ms: u64,
+    pub actual_mean_period_ms: f64,
+    pub max_period_ms: f64,
+    pub missed_period_estimate: u64,
+    pub read_error_count: usize,
+    pub limit_reached: bool,
+    pub cancelled: bool,
+    pub symbols: Vec<SampleSymbolInfo>,
+    pub stats: std::collections::BTreeMap<String, SampleColumnStats>,
+    pub run_state_at_end: TargetRunState,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}

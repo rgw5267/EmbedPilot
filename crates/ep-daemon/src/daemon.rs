@@ -76,6 +76,8 @@ pub struct CallOptions {
     pub svd: Option<String>,
     /// Variable expansion depth (default 3, max 5).
     pub depth: Option<u8>,
+    /// Explicit dry-run flag for commands executed via daemon (`serial write --dry-run`).
+    pub dry_run: bool,
 }
 
 impl Default for CallOptions {
@@ -92,6 +94,7 @@ impl Default for CallOptions {
             elf: None,
             svd: None,
             depth: None,
+            dry_run: false,
         }
     }
 }
@@ -169,54 +172,94 @@ impl CallOptions {
         self.depth = depth;
         self
     }
+
+    #[must_use]
+    pub fn with_dry_run(mut self, dry_run: bool) -> Self {
+        self.dry_run = dry_run;
+        self
+    }
 }
 
-struct SessionRecord {
-    session_id: SessionId,
-    backend_kind: BackendKind,
-    probe_key: String,
-    probe_serial: Option<String>,
-    backend: Box<dyn ProbeBackend>,
-    target: TargetInfo,
-    backend_info: BackendInfo,
-    lease_id: String,
-    last_stop_reason: Option<StopReason>,
-    attach_only: bool,
-    extra_warnings: Vec<String>,
-    elf_path: Option<PathBuf>,
-    elf_cache: Option<Arc<LoadedElf>>,
-    svd_path: Option<PathBuf>,
-    svd_cache: Option<Arc<SvdDevice>>,
+pub type SharedBackend = std::sync::Arc<std::sync::Mutex<Box<dyn ProbeBackend>>>;
+
+pub(crate) fn lock_backend(b: &SharedBackend) -> std::sync::MutexGuard<'_, Box<dyn ProbeBackend>> {
+    b.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn check_shared_snapshot(
+    b: &SharedBackend,
+    stop_before: StopId,
+    run_before: TargetRunState,
+    label: &str,
+) -> Result<(), ErrorInfo> {
+    let guard = lock_backend(b);
+    let stop_after = guard.current_stop_id();
+    let run_after = guard.run_state();
+    if stop_after != stop_before || run_after != run_before {
+        return Err(ErrorInfo::mixed_stop_state(
+            stop_before,
+            stop_after,
+            run_after != run_before,
+            &format!("{label} 抓取期间目标状态发生变化"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) struct SessionRecord {
+    pub(crate) session_id: SessionId,
+    pub(crate) backend_kind: BackendKind,
+    pub(crate) probe_key: String,
+    pub(crate) probe_serial: Option<String>,
+    pub(crate) backend: SharedBackend,
+    pub(crate) target: TargetInfo,
+    pub(crate) backend_info: BackendInfo,
+    pub(crate) lease_id: String,
+    pub(crate) last_stop_reason: Option<StopReason>,
+    pub(crate) attach_only: bool,
+    pub(crate) extra_warnings: Vec<String>,
+    pub(crate) elf_path: Option<PathBuf>,
+    pub(crate) elf_cache: Option<Arc<LoadedElf>>,
+    pub(crate) svd_path: Option<PathBuf>,
+    pub(crate) svd_cache: Option<Arc<SvdDevice>>,
 }
 
 impl SessionRecord {
     fn stop_id(&self) -> StopId {
-        self.backend.current_stop_id()
+        lock_backend(&self.backend).current_stop_id()
     }
 
     fn run_state(&self) -> TargetRunState {
-        self.backend.run_state()
+        lock_backend(&self.backend).run_state()
     }
 }
 
-struct EvidenceMeta {
-    session_id: SessionId,
-    stop_id: StopId,
-    probe_serial: Option<String>,
-    target_part: String,
-    backend_kind: BackendKind,
-    backend_name: String,
-    warnings: Vec<String>,
+pub(crate) struct EvidenceMeta {
+    pub(crate) session_id: SessionId,
+    pub(crate) stop_id: StopId,
+    pub(crate) probe_serial: Option<String>,
+    pub(crate) target_part: String,
+    pub(crate) backend_kind: BackendKind,
+    pub(crate) backend_name: String,
+    pub(crate) warnings: Vec<String>,
 }
 
 /// Core service for EmbedPilot (owned by the resident daemon process).
 pub struct Daemon {
-    registry: BackendRegistry,
-    sessions: HashMap<SessionId, SessionRecord>,
-    leases: LeaseTable,
-    artifacts: ArtifactStore,
-    classifier: SafetyClassifier,
-    enumerator: Arc<dyn ProbeEnumerator>,
+    pub(crate) registry: BackendRegistry,
+    pub(crate) sessions: HashMap<SessionId, SessionRecord>,
+    pub(crate) leases: LeaseTable,
+    pub(crate) artifacts: ArtifactStore,
+    pub(crate) classifier: SafetyClassifier,
+    pub(crate) enumerator: Arc<dyn ProbeEnumerator>,
+    pub(crate) serial_transport: Arc<dyn crate::serial::SerialTransport>,
+    pub(crate) serial_leases:
+        std::sync::Arc<std::sync::Mutex<HashMap<String, crate::SerialLeaseInfo>>>,
+    pub(crate) sample_tick_hook: Option<crate::m3_ops::SampleTickHook>,
+    pub(crate) tasks: crate::m3_ops::SharedTaskMap,
+    pub(crate) rtt_cb_cache: crate::m3_ops::RttCbSessionCache,
+    pub(crate) rtt_cursors: crate::m3_ops::RttCursorSessionMap,
+    pub(crate) rtt_channel_locks: crate::m3_ops::RttChannelLockMap,
 }
 
 impl Default for Daemon {
@@ -273,6 +316,13 @@ impl Daemon {
             artifacts: artifact_store,
             classifier: SafetyClassifier::new(policy),
             enumerator: Arc::new(RealProbeEnumerator),
+            serial_transport: Arc::new(crate::serial::NativeSerialTransport::new()),
+            serial_leases: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            sample_tick_hook: None,
+            tasks: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            rtt_cb_cache: HashMap::new(),
+            rtt_cursors: HashMap::new(),
+            rtt_channel_locks: HashMap::new(),
         }
     }
 
@@ -311,9 +361,14 @@ impl Daemon {
 
     /// Disconnect all sessions and drop leases (daemon shutdown cleanup).
     pub fn shutdown(&mut self) {
-        for (_, mut record) in self.sessions.drain() {
-            let _ = record.backend.disconnect();
+        self.cancel_all_tasks();
+        for (_, record) in self.sessions.drain() {
+            let _ = lock_backend(&record.backend).disconnect();
         }
+        self.serial_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clear();
         self.leases.clear();
     }
 
@@ -830,7 +885,7 @@ impl Daemon {
                 session_id,
                 stop_id: meta.stop_id,
                 backend: record.backend_info.clone(),
-                capabilities: record.backend.capabilities(),
+                capabilities: lock_backend(&record.backend).capabilities(),
                 target: record.target.clone(),
                 probe_serial: record.probe_serial.clone(),
                 lease,
@@ -967,12 +1022,13 @@ impl Daemon {
                 return Err(err);
             }
         };
+        let backend_shared: SharedBackend = Arc::new(std::sync::Mutex::new(backend_impl));
         let record = SessionRecord {
             session_id: session_id.clone(),
             backend_kind: effective_backend,
             probe_key,
             probe_serial: probe_serial.clone(),
-            backend: backend_impl,
+            backend: backend_shared,
             target: target.clone(),
             backend_info: backend_info.clone(),
             lease_id: lease.lease_id.clone(),
@@ -1012,10 +1068,17 @@ impl Daemon {
         let session_id = self.resolve_session(backend, opts)?;
         let meta = self.evidence_meta(&session_id)?;
         let probe_key = self.session(&session_id)?.probe_key.clone();
+        self.cancel_session_tasks(&session_id);
         {
-            let record = self.session_mut(&session_id)?;
-            record.backend.disconnect()?;
+            let record = self.session(&session_id)?;
+            lock_backend(&record.backend).disconnect()?;
         }
+        self.serial_leases
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .retain(|_, l| l.session_id != session_id);
+        self.rtt_cb_cache.remove(&session_id);
+        self.rtt_cursors.remove(&session_id);
         self.leases.release(&probe_key, &session_id);
         self.sessions.remove(&session_id);
         check_elapsed(start, opts, "disconnect")?;
@@ -1045,7 +1108,7 @@ impl Daemon {
 
         let stop = {
             let record = self.session_mut(&session_id)?;
-            record.backend.halt()?
+            lock_backend(&record.backend).halt()?
         };
         if let Some(record) = self.sessions.get_mut(&session_id) {
             record.last_stop_reason = Some(stop.reason);
@@ -1085,9 +1148,11 @@ impl Daemon {
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
         {
-            let record = self.session_mut(&session_id)?;
-            record.backend.resume()?;
-            record.last_stop_reason = None;
+            let record = self.session(&session_id)?;
+            lock_backend(&record.backend).resume()?;
+        }
+        if let Some(rec) = self.sessions.get_mut(&session_id) {
+            rec.last_stop_reason = None;
         }
         let meta = self.evidence_meta(&session_id)?;
         check_elapsed(start, opts, "run")?;
@@ -1129,10 +1194,11 @@ impl Daemon {
         self.ensure_lease(&session_id)?;
 
         let stop = {
-            let record = self.session_mut(&session_id)?;
+            let backend = self.session(&session_id)?.backend.clone();
+            let mut b = lock_backend(&backend);
             let mut last: Option<StopInfo> = None;
             for _ in 0..count {
-                let current = record.backend.step()?;
+                let current = b.step()?;
                 let hit_breakpoint = current.reason == StopReason::Breakpoint;
                 last = Some(current);
                 if hit_breakpoint {
@@ -1181,7 +1247,7 @@ impl Daemon {
 
         let stop = {
             let record = self.session_mut(&session_id)?;
-            record.backend.reset()?
+            lock_backend(&record.backend).reset()?
         };
         if let Some(record) = self.sessions.get_mut(&session_id) {
             record.last_stop_reason = Some(stop.reason);
@@ -1230,11 +1296,12 @@ impl Daemon {
         let run_before = self.session(&session_id)?.run_state();
 
         if run_before == TargetRunState::Running {
-            let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
-                Ok(list) => list,
-                Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
-                Err(err) => return Err(err),
-            };
+            let breakpoints =
+                match lock_backend(&self.session(&session_id)?.backend).list_breakpoints() {
+                    Ok(list) => list,
+                    Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
+                    Err(err) => return Err(err),
+                };
             check_snapshot_state(self.session(&session_id)?, stop_before, run_before, "state")?;
             let stop_after = self.session(&session_id)?.stop_id();
             let stop_reason = self.session(&session_id)?.last_stop_reason;
@@ -1275,28 +1342,29 @@ impl Daemon {
             });
         }
 
-        let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
+        let breakpoints = match lock_backend(&self.session(&session_id)?.backend).list_breakpoints()
+        {
             Ok(list) => list,
             Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
             Err(err) => return Err(err),
         };
 
         let (regs, fault_regs_opt, frame) = {
-            let record = self.session_mut(&session_id)?;
-            let regs = record.backend.read_core_registers()?;
-            check_snapshot_state(record, stop_before, run_before, "state")?;
-            let fault = match record.backend.read_fault_registers() {
+            let backend = self.session(&session_id)?.backend.clone();
+            let regs = lock_backend(&backend).read_core_registers()?;
+            check_shared_snapshot(&backend, stop_before, run_before, "state")?;
+            let fault = match lock_backend(&backend).read_fault_registers() {
                 Ok(fault) => Some(fault),
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
-            check_snapshot_state(record, stop_before, run_before, "state")?;
-            let frame = match record.backend.read_exception_frame() {
+            check_shared_snapshot(&backend, stop_before, run_before, "state")?;
+            let frame = match lock_backend(&backend).read_exception_frame() {
                 Ok(frame) => frame,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
-            check_snapshot_state(record, stop_before, run_before, "state")?;
+            check_shared_snapshot(&backend, stop_before, run_before, "state")?;
             (regs, fault, frame)
         };
 
@@ -1318,11 +1386,11 @@ impl Daemon {
         }
 
         let (diagnosis, locals, elf_check) = {
-            let record = self.session_mut(&session_id)?;
+            let backend = self.session(&session_id)?.backend.clone();
             let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
-                check_snapshot_state(record, stop_before, run_before, "state")?;
-                let data = record.backend.read_memory(addr, len)?;
-                check_snapshot_state(record, stop_before, run_before, "state")?;
+                check_shared_snapshot(&backend, stop_before, run_before, "state")?;
+                let data = lock_backend(&backend).read_memory(addr, len)?;
+                check_shared_snapshot(&backend, stop_before, run_before, "state")?;
                 Ok(data)
             };
             let diagnosis = ep_target::diagnose_fault(FaultDiagnosisInput {
@@ -1486,10 +1554,10 @@ impl Daemon {
 
         let mut extra_warnings = Vec::new();
         let (registers, fault_registers, exception_frame) = {
-            let record = self.session_mut(&session_id)?;
-            let regs = record.backend.read_core_registers()?;
-            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
-            let fault = match record.backend.read_fault_registers() {
+            let backend = self.session(&session_id)?.backend.clone();
+            let regs = lock_backend(&backend).read_core_registers()?;
+            check_shared_snapshot(&backend, stop_before, run_before, "diagnose")?;
+            let fault = match lock_backend(&backend).read_fault_registers() {
                 Ok(fault) => fault,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => {
                     extra_warnings
@@ -1498,13 +1566,13 @@ impl Daemon {
                 }
                 Err(err) => return Err(err),
             };
-            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
-            let frame = match record.backend.read_exception_frame() {
+            check_shared_snapshot(&backend, stop_before, run_before, "diagnose")?;
+            let frame = match lock_backend(&backend).read_exception_frame() {
                 Ok(frame) => frame,
                 Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => None,
                 Err(err) => return Err(err),
             };
-            check_snapshot_state(record, stop_before, run_before, "diagnose")?;
+            check_shared_snapshot(&backend, stop_before, run_before, "diagnose")?;
             (regs, fault, frame)
         };
 
@@ -1520,11 +1588,11 @@ impl Daemon {
             .map(|e| e.image_info().path.display().to_string());
 
         let (diagnosis, elf_check) = {
-            let record = self.session_mut(&session_id)?;
+            let backend = self.session(&session_id)?.backend.clone();
             let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
-                check_snapshot_state(record, stop_before, run_before, "diagnose")?;
-                let data = record.backend.read_memory(addr, len)?;
-                check_snapshot_state(record, stop_before, run_before, "diagnose")?;
+                check_shared_snapshot(&backend, stop_before, run_before, "diagnose")?;
+                let data = lock_backend(&backend).read_memory(addr, len)?;
+                check_shared_snapshot(&backend, stop_before, run_before, "diagnose")?;
                 Ok(data)
             };
             let diagnosis = ep_target::diagnose_fault(FaultDiagnosisInput {
@@ -1665,11 +1733,11 @@ impl Daemon {
         let mut warnings = resolution.warnings.clone();
         let mut elf_check = None;
         if run_before == TargetRunState::Halted {
-            let record = self.session_mut(&session_id)?;
+            let backend = self.session(&session_id)?.backend.clone();
             let mut read_mem = |addr: u32, len: usize| -> Result<Vec<u8>, ErrorInfo> {
-                check_snapshot_state(record, stop_before, run_before, "symbol")?;
-                let data = record.backend.read_memory(addr, len)?;
-                check_snapshot_state(record, stop_before, run_before, "symbol")?;
+                check_shared_snapshot(&backend, stop_before, run_before, "symbol")?;
+                let data = lock_backend(&backend).read_memory(addr, len)?;
+                check_shared_snapshot(&backend, stop_before, run_before, "symbol")?;
                 Ok(data)
             };
             let report = elf.compare_flash(target.flash_base, target.flash_size, &mut read_mem)?;
@@ -1766,10 +1834,10 @@ impl Daemon {
             let address = periph.base_address.wrapping_add(reg.address_offset);
             let byte_len = (usize::from(reg.size_bits.max(8)) / 8).clamp(1, 4);
             let read_result = {
-                let record = self.session_mut(&session_id)?;
-                check_snapshot_state(record, stop_before, run_before, "periph")?;
-                let res = record.backend.read_memory(address, byte_len);
-                check_snapshot_state(record, stop_before, run_before, "periph")?;
+                let backend = self.session(&session_id)?.backend.clone();
+                check_shared_snapshot(&backend, stop_before, run_before, "periph")?;
+                let res = lock_backend(&backend).read_memory(address, byte_len);
+                check_shared_snapshot(&backend, stop_before, run_before, "periph")?;
                 res
             };
             match read_result {
@@ -1860,12 +1928,15 @@ impl Daemon {
                 _ => return Err(ErrorInfo::session_required()),
             }
         };
-        let record = self.session_mut(&session_id)?;
-        if record.backend_kind != BackendKind::Fake {
+        let (backend_kind, backend_arc) = {
+            let record = self.session(&session_id)?;
+            (record.backend_kind, record.backend.clone())
+        };
+        if backend_kind != BackendKind::Fake {
             return Err(ErrorInfo::unsupported_capability("debug_fake_hook"));
         }
-        let fake = record
-            .backend
+        let mut guard = lock_backend(&backend_arc);
+        let fake = guard
             .as_any_mut()
             .and_then(|any| any.downcast_mut::<FakeBackend>())
             .ok_or_else(|| ErrorInfo::unsupported_capability("debug_fake_hook"))?;
@@ -1926,6 +1997,37 @@ impl Daemon {
                 fake.arm_resume_after_reads(params.reads.unwrap_or(1));
                 Ok(json!({ "armed": "resume_after_reads", "reads": params.reads.unwrap_or(1) }))
             }
+            "push_rtt" => {
+                let bytes = if let Some(h) = &params.data_hex {
+                    decode_hex_helper(h)?
+                } else {
+                    params.data_text.clone().unwrap_or_default().into_bytes()
+                };
+                let ch = params.channel.unwrap_or(0);
+                let written = fake.push_rtt_data(ch, &bytes);
+                Ok(json!({
+                    "written": written,
+                    "requested": bytes.len(),
+                    "simulated_target_dropped": fake.simulated_target_dropped(),
+                }))
+            }
+            "set_memory_value" => {
+                let addr = params
+                    .address
+                    .ok_or_else(|| ErrorInfo::invalid_argument("set_memory_value 需要 address"))?;
+                let bytes = if let Some(h) = &params.data_hex {
+                    decode_hex_helper(h)?
+                } else {
+                    params.data_text.clone().unwrap_or_default().into_bytes()
+                };
+                fake.set_memory_value(addr, &bytes);
+                Ok(json!({ "address": addr, "bytes_written": bytes.len() }))
+            }
+            "arm_read_failure" => {
+                let addr = params.address.unwrap_or(0x2000_0000);
+                fake.arm_read_failure(addr, params.reads.unwrap_or(1));
+                Ok(json!({ "address": addr, "reads": params.reads.unwrap_or(1) }))
+            }
             other => Err(ErrorInfo::invalid_argument(format!(
                 "未知 fake hook 动作 `{other}`"
             ))),
@@ -1948,7 +2050,7 @@ impl Daemon {
 
         let bytes = {
             let record = self.session_mut(&session_id)?;
-            record.backend.read_memory(address, length)?
+            lock_backend(&record.backend).read_memory(address, length)?
         };
         let stop_after = self.session(&session_id)?.stop_id();
         if stop_after != stop_before {
@@ -2011,9 +2113,10 @@ impl Daemon {
         let stop_before = self.session(&session_id)?.stop_id();
 
         let verified = {
-            let record = self.session_mut(&session_id)?;
-            record.backend.write_memory(address, data)?;
-            let readback = record.backend.read_memory(address, data.len())?;
+            let backend = self.session(&session_id)?.backend.clone();
+            let mut b = lock_backend(&backend);
+            b.write_memory(address, data)?;
+            let readback = b.read_memory(address, data.len())?;
             readback == data
         };
         let stop_after = self.session(&session_id)?.stop_id();
@@ -2087,10 +2190,10 @@ impl Daemon {
         };
         let result = {
             let record = self.session_mut(&session_id)?;
-            if !record.backend.capabilities().flash_program {
+            if !lock_backend(&record.backend).capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("flash_program"));
             }
-            record.backend.flash_program(&request)?
+            lock_backend(&record.backend).flash_program(&request)?
         };
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
@@ -2151,10 +2254,10 @@ impl Daemon {
                     "超出目标 Flash 映射范围",
                 ));
             }
-            if !record.backend.capabilities().flash_program {
+            if !lock_backend(&record.backend).capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("flash_erase"));
             }
-            record.backend.flash_erase(address, length)?;
+            lock_backend(&record.backend).flash_erase(address, length)?;
         }
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
@@ -2200,10 +2303,10 @@ impl Daemon {
         let stop_before = self.session(&session_id)?.stop_id();
         {
             let record = self.session_mut(&session_id)?;
-            if !record.backend.capabilities().flash_program {
+            if !lock_backend(&record.backend).capabilities().flash_program {
                 return Err(ErrorInfo::unsupported_capability("chip_erase"));
             }
-            record.backend.chip_erase()?;
+            lock_backend(&record.backend).chip_erase()?;
         }
         let stop_after = self.session(&session_id)?.stop_id();
         if let Some(record) = self.sessions.get_mut(&session_id) {
@@ -2249,9 +2352,10 @@ impl Daemon {
 
         let breakpoint = {
             let record = self.session_mut(&session_id)?;
-            record.backend.set_breakpoint(address)?
+            lock_backend(&record.backend).set_breakpoint(address)?
         };
-        let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
+        let breakpoints = match lock_backend(&self.session(&session_id)?.backend).list_breakpoints()
+        {
             Ok(list) => list,
             Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => vec![breakpoint.address],
             Err(err) => return Err(err),
@@ -2298,9 +2402,10 @@ impl Daemon {
 
         {
             let record = self.session_mut(&session_id)?;
-            record.backend.clear_breakpoint(address)?;
+            lock_backend(&record.backend).clear_breakpoint(address)?;
         }
-        let breakpoints = match self.session(&session_id)?.backend.list_breakpoints() {
+        let breakpoints = match lock_backend(&self.session(&session_id)?.backend).list_breakpoints()
+        {
             Ok(list) => list,
             Err(err) if err.code == codes::UNSUPPORTED_CAPABILITY => Vec::new(),
             Err(err) => return Err(err),
@@ -2340,7 +2445,7 @@ impl Daemon {
         let session_id = self.resolve_session(backend, opts)?;
         self.ensure_lease(&session_id)?;
         let stop_before = self.session(&session_id)?.stop_id();
-        let breakpoints = self.session(&session_id)?.backend.list_breakpoints()?;
+        let breakpoints = lock_backend(&self.session(&session_id)?.backend).list_breakpoints()?;
         let stop_after = self.session(&session_id)?.stop_id();
         if stop_after != stop_before {
             return Err(ErrorInfo::stale_stop_id(stop_before, stop_after));
@@ -2453,7 +2558,7 @@ impl Daemon {
         self.registry.describe(backend).map(|desc| desc.target)
     }
 
-    fn resolve_session(
+    pub(crate) fn resolve_session(
         &mut self,
         backend: BackendKind,
         opts: &CallOptions,
@@ -2532,7 +2637,7 @@ impl Daemon {
             backend_kind: BackendKind::Fake,
             probe_key,
             probe_serial,
-            backend,
+            backend: Arc::new(std::sync::Mutex::new(backend)),
             target,
             backend_info,
             lease_id: lease.lease_id,
@@ -2548,19 +2653,19 @@ impl Daemon {
         Ok(session_id)
     }
 
-    fn session(&self, id: &SessionId) -> Result<&SessionRecord, ErrorInfo> {
+    pub(crate) fn session(&self, id: &SessionId) -> Result<&SessionRecord, ErrorInfo> {
         self.sessions
             .get(id)
             .ok_or_else(|| ErrorInfo::session_not_found(id))
     }
 
-    fn session_mut(&mut self, id: &SessionId) -> Result<&mut SessionRecord, ErrorInfo> {
+    pub(crate) fn session_mut(&mut self, id: &SessionId) -> Result<&mut SessionRecord, ErrorInfo> {
         self.sessions
             .get_mut(id)
             .ok_or_else(|| ErrorInfo::session_not_found(id))
     }
 
-    fn ensure_lease(&mut self, session_id: &SessionId) -> Result<(), ErrorInfo> {
+    pub(crate) fn ensure_lease(&mut self, session_id: &SessionId) -> Result<(), ErrorInfo> {
         let probe_key = self.session(session_id)?.probe_key.clone();
         self.leases.renew(&probe_key, session_id).map(|_| ())
     }
@@ -2598,7 +2703,7 @@ impl Daemon {
         Ok((elf_path, elf_cache, svd_path, svd_cache))
     }
 
-    fn ensure_elf(
+    pub(crate) fn ensure_elf(
         &mut self,
         session_id: &SessionId,
         opts: &CallOptions,
@@ -2688,7 +2793,7 @@ impl Daemon {
         Ok(Some((resolved, dev)))
     }
 
-    fn build_evidence_auto(
+    pub(crate) fn build_evidence_auto(
         &mut self,
         meta: &EvidenceMeta,
         value: serde_json::Value,
@@ -2707,9 +2812,9 @@ impl Daemon {
         }
     }
 
-    fn evidence_meta(&self, session_id: &SessionId) -> Result<EvidenceMeta, ErrorInfo> {
+    pub(crate) fn evidence_meta(&self, session_id: &SessionId) -> Result<EvidenceMeta, ErrorInfo> {
         let record = self.session(session_id)?;
-        let mut warnings = record.backend.backend_warnings();
+        let mut warnings = lock_backend(&record.backend).backend_warnings();
         if record.backend_kind == BackendKind::Fake {
             warnings.insert(0, FAKE_WARNING.to_owned());
         }
@@ -2724,7 +2829,7 @@ impl Daemon {
             probe_serial: record.probe_serial.clone(),
             target_part: record.target.part.clone(),
             backend_kind: record.backend_kind,
-            backend_name: record.backend.backend_name().to_owned(),
+            backend_name: lock_backend(&record.backend).backend_name().to_owned(),
             warnings,
         })
     }
@@ -2779,6 +2884,14 @@ pub struct FakeHookParams {
     pub extended_fp: Option<bool>,
     #[serde(default)]
     pub reads: Option<usize>,
+    #[serde(default)]
+    pub channel: Option<usize>,
+    #[serde(default)]
+    pub data_text: Option<String>,
+    #[serde(default)]
+    pub data_hex: Option<String>,
+    #[serde(default)]
+    pub address: Option<u32>,
 }
 
 fn probe_key_for(kind: BackendKind, serial: Option<&str>) -> String {
@@ -2794,7 +2907,7 @@ fn normalized_identity(raw: Option<&str>) -> Option<String> {
     })
 }
 
-fn timeout_guard(opts: &CallOptions, label: &str) -> Result<(), ErrorInfo> {
+pub(crate) fn timeout_guard(opts: &CallOptions, label: &str) -> Result<(), ErrorInfo> {
     if opts.timeout.is_zero() {
         return Err(ErrorInfo::timeout(format!(
             "{label} 超时：--timeout 0（零时间预算，模拟超时）"
@@ -2815,7 +2928,7 @@ fn check_elapsed(start: Instant, opts: &CallOptions, label: &str) -> Result<(), 
     Ok(())
 }
 
-fn build_evidence(
+pub(crate) fn build_evidence(
     meta: &EvidenceMeta,
     data: EvidenceData,
     extra_warnings: Vec<String>,
@@ -2856,4 +2969,26 @@ fn hex_encode(bytes: &[u8]) -> String {
         out.push(HEX[(byte & 0x0f) as usize] as char);
     }
     out
+}
+
+fn decode_hex_helper(raw: &str) -> Result<Vec<u8>, ErrorInfo> {
+    let clean: String = raw
+        .trim()
+        .trim_start_matches("0x")
+        .trim_start_matches("0X")
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '_')
+        .collect();
+    if clean.len() % 2 != 0 {
+        return Err(ErrorInfo::invalid_argument("hex 字符串长度须为偶数"));
+    }
+    let mut out = Vec::with_capacity(clean.len() / 2);
+    for pair in clean.as_bytes().chunks(2) {
+        let s =
+            std::str::from_utf8(pair).map_err(|e| ErrorInfo::invalid_argument(e.to_string()))?;
+        out.push(
+            u8::from_str_radix(s, 16).map_err(|e| ErrorInfo::invalid_argument(e.to_string()))?,
+        );
+    }
+    Ok(out)
 }

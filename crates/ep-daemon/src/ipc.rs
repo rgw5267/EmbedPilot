@@ -76,6 +76,8 @@ pub struct RpcOptions {
     /// Variable expansion depth (default 3, max 5).
     #[serde(default)]
     pub depth: Option<u8>,
+    #[serde(default)]
+    pub dry_run: bool,
 }
 
 impl RpcOptions {
@@ -97,6 +99,7 @@ impl RpcOptions {
             .elf(self.elf.clone())
             .svd(self.svd.clone())
             .depth(self.depth)
+            .with_dry_run(self.dry_run)
     }
 }
 
@@ -690,6 +693,43 @@ fn handle_client(stream: Stream, state: &Arc<ServerState>) {
     }
 }
 
+#[derive(Debug, Clone, Deserialize)]
+struct RttRpcParams {
+    backend: BackendKind,
+    rtt: crate::m3_ops::RttParams,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct TaskIdParams {
+    task_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SerialCaptureRpcParams {
+    backend: BackendKind,
+    serial: crate::m3_ops::SerialCaptureParams,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SerialWriteRpcParams {
+    backend: BackendKind,
+    serial: crate::m3_ops::SerialWriteParams,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SampleRpcParams {
+    backend: BackendKind,
+    sample: crate::m3_ops::SampleParams,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
 fn parse_params<T: for<'de> Deserialize<'de>>(params: Value, method: &str) -> Result<T, ErrorInfo> {
     serde_json::from_value(params)
         .map_err(|err| ErrorInfo::invalid_argument(format!("RPC `{method}` 参数无效：{err}")))
@@ -714,6 +754,25 @@ fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Result<Val
             "shutting_down": true,
             "endpoint": state.endpoint,
         }));
+    }
+
+    if method == "task_wait" {
+        #[derive(Deserialize)]
+        struct TaskWaitParams {
+            task_id: String,
+            #[serde(default)]
+            timeout_ms: Option<u64>,
+        }
+        let p: TaskWaitParams = parse_params(params, method)?;
+        let tasks = {
+            let d = state.daemon.lock().unwrap_or_else(|e| e.into_inner());
+            d.shared_tasks()
+        };
+        let timeout = Duration::from_millis(p.timeout_ms.unwrap_or(1000).min(60_000));
+        return to_value(
+            crate::m3_ops::wait_task_status(&tasks, &p.task_id, timeout)?,
+            method,
+        );
     }
 
     let mut daemon = state
@@ -859,6 +918,67 @@ fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Result<Val
             let p: BackendOptsParams = parse_params(params, method)?;
             let opts = p.opts.to_call_options();
             to_value(daemon.list_breakpoints(p.backend, &opts)?, method)
+        }
+        "rtt_read" => {
+            let p: RttRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.rtt_read(p.backend, p.rtt, &opts)?, method)
+        }
+        "rtt_stream_start" => {
+            let p: RttRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.rtt_stream_start(p.backend, p.rtt, &opts)?, method)
+        }
+        "rtt_stop" => {
+            let p: BackendOptsParams = parse_params(params, method)?;
+            to_value(
+                daemon.rtt_stop(p.backend, &p.opts.to_call_options())?,
+                method,
+            )
+        }
+        "task_status" => {
+            let p: TaskIdParams = parse_params(params, method)?;
+            to_value(daemon.task_status(&p.task_id)?, method)
+        }
+        "serial_list" => to_value(daemon.serial_list()?, method),
+        "serial_capture_start" => {
+            let p: SerialCaptureRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(
+                daemon.serial_capture_start(p.backend, p.serial, &opts)?,
+                method,
+            )
+        }
+        "serial_write" => {
+            let p: SerialWriteRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.serial_write(p.backend, p.serial, &opts)?, method)
+        }
+        "serial_stop" => {
+            let p: BackendOptsParams = parse_params(params, method)?;
+            to_value(
+                daemon.serial_stop(p.backend, &p.opts.to_call_options())?,
+                method,
+            )
+        }
+        "sample_start" => {
+            let p: SampleRpcParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.sample_start(p.backend, p.sample, &opts)?, method)
+        }
+        "sample_stop" => {
+            let p: BackendOptsParams = parse_params(params, method)?;
+            to_value(
+                daemon.sample_stop(p.backend, &p.opts.to_call_options())?,
+                method,
+            )
+        }
+        "swo_read" => {
+            let p: BackendOptsParams = parse_params(params, method)?;
+            to_value(
+                daemon.read_swo(p.backend, &p.opts.to_call_options())?,
+                method,
+            )
         }
         "plan" => {
             let p: PlanParams = parse_params(params, method)?;
@@ -1006,6 +1126,7 @@ mod tests {
             elf: Some("build/app.axf".to_owned()),
             svd: Some("GD32F30x_HD.svd".to_owned()),
             depth: Some(4),
+            dry_run: false,
         };
         let mapped = opts.to_call_options();
         assert_eq!(mapped.timeout, Duration::ZERO);
