@@ -799,30 +799,43 @@ fn spawn_daemon_background(
                 "重试或手动运行 `embedpilot daemon run`",
             )
         })?;
-        let mut launch = Launch::new(&exe);
-        launch.args(["--pipe", pipe_name, "daemon", "run"]);
-        launch.env("EMBEDPILOT_NO_AUTO_DAEMON", "1");
-        if no_web {
-            launch.args(["--no-web"]);
-        }
-        if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
-            launch.env("EMBEDPILOT_AUDIT_DIR", dir);
-        }
-        launch.stdin(&null);
-        launch.stdout(&null);
-        if let Some(file) = &log_file {
-            launch.stderr(file);
-        } else {
-            launch.stderr(&null);
-        }
+        let spawn_with_flags = |flags: u32| {
+            let mut launch = Launch::new(&exe);
+            launch.args(["--pipe", pipe_name, "daemon", "run"]);
+            launch.env("EMBEDPILOT_NO_AUTO_DAEMON", "1");
+            if no_web {
+                launch.args(["--no-web"]);
+            }
+            if let Some(dir) = audit_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                launch.env("EMBEDPILOT_AUDIT_DIR", dir);
+            }
+            launch.stdin(&null);
+            launch.stdout(&null);
+            if let Some(file) = &log_file {
+                launch.stderr(file);
+            } else {
+                launch.stderr(&null);
+            }
+            launch.creation_flags(flags);
+            launch.spawn()
+        };
+        // CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW:
+        // escape the caller's KILL_ON_JOB_CLOSE job (e.g. Antigravity per-command
+        // shell sandbox) so closing the job handle does not reap the daemon.
+        const BREAKAWAY_FLAGS: u32 = 0x0100_0000 | 0x0800_0000 | 0x0000_0008;
         // DETACHED_PROCESS | CREATE_NO_WINDOW
-        launch.creation_flags(0x0800_0008);
-        let child = launch.spawn().map_err(|err| {
-            ErrorInfo::daemon_unavailable(
-                format!("无法启动后台 daemon：{err}"),
-                "检查可执行文件权限后重试，或手动运行 `embedpilot daemon run` 查看错误",
-            )
-        })?;
+        const FALLBACK_FLAGS: u32 = 0x0800_0008;
+        // If the caller's job policy forbids breakaway (e.g. ERROR_ACCESS_DENIED),
+        // retry once with plain detached flags so the daemon still starts.
+        let child = match spawn_with_flags(BREAKAWAY_FLAGS) {
+            Ok(child) => child,
+            Err(_) => spawn_with_flags(FALLBACK_FLAGS).map_err(|err| {
+                ErrorInfo::daemon_unavailable(
+                    format!("无法启动后台 daemon：{err}"),
+                    "检查可执行文件权限后重试，或手动运行 `embedpilot daemon run` 查看错误",
+                )
+            })?,
+        };
         // Detach: closing the process handle does not terminate the daemon.
         drop(child);
     }

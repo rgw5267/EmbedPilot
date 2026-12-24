@@ -16,7 +16,7 @@
 所有命令都经本地 daemon 的 JSON-RPC 执行：
 - 端点：Windows `\\.\pipe\embedpilot-<user>-<hash>`，Unix 临时目录本地 socket；`--pipe <NAME>` / `EMBEDPILOT_DAEMON_PIPE` 可指定隔离端点。
 - 帧格式：每行一个 JSON，携带 `protocol_version`(1)、`id`、`method`、`params`；响应为 `protocol_version`/`id` + `result` 或结构化 `ErrorInfo`。
-- 普通命令在 daemon 未运行且未设置 `--no-auto-daemon` / `EMBEDPILOT_NO_AUTO_DAEMON=1` 时，会自动拉起后台 `embedpilot --pipe <pipe> daemon run` 并等待就绪。Windows 下使用 `win-custody` 的显式句柄列表启动，避免 detached daemon 继承调用方 stdout/stderr 管道。
+- 普通命令在 daemon 未运行且未设置 `--no-auto-daemon` / `EMBEDPILOT_NO_AUTO_DAEMON=1` 时，会自动拉起后台 `embedpilot --pipe <pipe> daemon run` 并等待就绪。Windows 下使用 `win-custody` 的显式句柄列表启动并保留句柄隔离，同时携带 `CREATE_BREAKAWAY_FROM_JOB` 脱离调用方 Job（策略禁止 breakaway 时回退普通后台 flags），避免 Antigravity/沙箱逐命令结束关闭 Job 时回收 daemon。
 - 会话（`session_id`）、目标状态、内存/断点与 `stop_id` 跨 CLI 进程持久化；同一探针单拥有者租约（TTL 续期 + `disconnect` 显式释放），冲突返回 `PROBE_BUSY`（exit 2, `retryable=true`）。
 
 ## 2. 快速开始

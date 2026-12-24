@@ -27,5 +27,8 @@ win-custody = "0.1.7"
 [dev-dependencies]
 tungstenite = "0.29"
 
+[target.'cfg(windows)'.dev-dependencies]
+win32job = "2.1"
+
 [lints]
 workspace = true
