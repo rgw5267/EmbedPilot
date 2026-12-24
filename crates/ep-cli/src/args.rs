@@ -47,8 +47,9 @@ M2 语义能力（ep-target）：
   --svd <FILE>             CMSIS-SVD 路径；也可用环境变量 EMBEDPILOT_SVD 或 EMBEDPILOT_CMSIS_PACK_DIR + PDSC。
   --depth <N>              变量递归展开深度（1..=5，默认 3）。
   --attach-only            仅附着目标：不擦 Flash、不自动复位目标（透传至 GDB Server -noreset / 后端 halt）。
-  --confirm                M1 显式确认 L2 运行时状态写入（如写 RAM）；未加确认返回 exit 4。M4 升级为绑定操作参数哈希的确认令牌。
-  --confirm-flash          M1 显式高风险确认 L3 Flash 烧录/擦除（默认策略拒绝）；M4 升级为限位文件 + 人工确认令牌。L4 逃逸默认禁用且无放行开关。
+  --confirm                防呆显式确认 L2 运行时状态写入（写 RAM / 受控外设窗口、串口注入）；防手滑开关，非安全授权令牌。未加返回 exit 4。
+  --confirm-flash          防呆显式确认 L3 Flash 烧录/范围擦除（默认拒绝）；防手滑开关，非安全授权令牌。
+  --confirm-chip-erase     全片擦除（erase --all）额外独立防呆确认：必须与 --confirm-flash 同时提供，缺一返回 exit 4。
   --pipe <NAME>            daemon 本地 IPC 管道/套接字名（也可用环境变量 EMBEDPILOT_DAEMON_PIPE）。
   --no-auto-daemon         禁用 CLI 自动拉起 daemon（测试用；也可用环境变量 EMBEDPILOT_NO_AUTO_DAEMON=1）。
   --events <FORMAT>        预留长操作事件流，目前仅接受 ndjson。
@@ -56,14 +57,16 @@ M2 语义能力（ep-target）：
 退出码约定（固定）：
   0  成功
   1  用法/参数错误（含未知命令、缺失必填参数、非法数值、symbol 查询参数冲突）
-  2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / 内存越界 / 目标运行中 /
-     INVALID_FIRMWARE / DWARF_PARSE_ERROR / SVD_NOT_FOUND / SVD_PARSE_ERROR / MIXED_STOP_STATE；未到里程碑的占位命令返回 BACKEND_UNIMPLEMENTED）
+  2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / RECOVERY_EXHAUSTED / 内存或 Flash 范围越界 /
+     INVALID_FIRMWARE / DWARF_PARSE_ERROR / SVD_NOT_FOUND / SVD_PARSE_ERROR / MIXED_STOP_STATE；BACKEND_UNIMPLEMENTED）
   3  超时（TIMEOUT / PROBE_CONNECT_TIMEOUT / TARGET_CONNECT_TIMEOUT）
   4  被安全策略拒绝或需要确认（SAFETY_DENIED / CONFIRMATION_REQUIRED）
 
-安全分级：
-  L0 只读；L1 执行状态改变；L2 运行时状态写入（M1 需 --confirm）；L3 持久破坏性（默认拒绝，仅 --confirm-flash 放行）；
-  L4 宿主逃逸（默认禁用）。所有安全拦截强制在 daemon 调用路径上执行，不靠 prompt 劝告。
+安全分级（P0 M4 精简防呆定位：防手滑、防重试风暴、留审计证据，不防本机有 shell 的恶意绕过）：
+  L0 只读；L1 执行状态改变；L2 运行时写入需 `--confirm`；L3 Flash 烧录/范围擦除需 `--confirm-flash`；全片擦除 `erase --all` 额外需
+  `--confirm-chip-erase`；L4 逃逸默认禁用且无 CLI 放行开关。范围硬校验在 daemon 执行后端写之前完成，绝不钳位。
+  有界恢复纪律：会话发生传输超时/断连时，daemon 自动执行至多 1 次轻量状态探测 + 至多 1 次受控重连（flash/erase 失败绝不自动重烧）；
+  仍失败或紧接再故障则冻结会话，后续目标操作立即返回 RECOVERY_EXHAUSTED（exit 2, retryable=false, 零后端 I/O），直到显式 disconnect 或重新 connect。
 
 输出约定：--json 下成功结果为单个 JSON 对象；错误为
   {"code","category","message","retryable","next_action","requires_confirmation"}。
@@ -83,6 +86,8 @@ M2 语义能力（ep-target）：
   embedpilot connect --backend fake --session sess-demo --elf build/app.axf --svd GD32F30x_HD.svd --json
   embedpilot state --session sess-demo --depth 3 --json
   embedpilot diagnose --session sess-demo --json
+  embedpilot audit list --limit 20 --json
+  embedpilot skill install --dir ./.claude/skills --json
   embedpilot daemon stop --json
   embedpilot --pipe embedpilot-dev daemon run
 "#;
@@ -140,7 +145,7 @@ const CONNECT_LONG: &str = r#"用途：
   返回 PROBE_BUSY（exit 2, retryable=true）；不同探针序列号可并行会话。--dry-run 只返回计划动作（L1）与安全分类。
 
 安全级别 / 目标状态：
-  L1（改变执行状态/会话生命周期）；默认放行并写审计（审计日志在 M4 落地）；连接后目标进入 halted。
+  L1（改变执行状态/会话生命周期）；默认放行并写审计日志（JSONL 审计，可通过 `audit list` 查询）；连接后目标进入 halted。
 
 JSON 返回与退出码：
   成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, probe_serial, lease, attach_only, evidence }。
@@ -175,21 +180,21 @@ const FLASH_LONG: &str = r#"用途：
   将固件文件（.bin / .elf / .hex）烧录到目标 Flash。
 
 参数约束：
-  --file <FILE> 必填，固件路径；--address <ADDR> 可选，默认 0x08000000。
-  J-Link 后端（jlink-gdb-server）会协调占用探针的 GDB Server：暂停/断开 RSP → 运行官方 JLink.exe 批处理
-  脚本（loadfile/verify/r/g/exit）并严格校验输出 → 重新拉起 GDB Server 恢复会话并更新 stop_id；
-  probe-rs 后端使用内置/CMSIS-Pack（EMBEDPILOT_PROBE_RS_TARGET_YAML）Flash 算法并开启校验；
-  OpenOCD 后端仅在配置了 Flash bank 且可回读校验时执行；FakeBackend 执行模拟烧录。
-  --confirm-flash 必填（高风险确认）；--dry-run 预览动作与安全分类；--events ndjson 预留。
+  --file <FILE> 必填，固件路径；--address <ADDR> 可选，默认 0x08000000（对 bin 生效；hex/elf 使用文件内记录/PT_LOAD 地址）。
+  范围硬校验（daemon 在调用 JLink.exe / probe-rs / OpenOCD 或任何后端擦写之前执行）：
+  - 文件不能为空；
+  - bin 的 [address, address+file_size) 必须完整落在目标 Flash 区间（默认 GD32F303VE 为 0x08000000..0x08080000，512KB）；
+  - hex（Intel HEX 数据记录解析）与 elf（PT_LOAD p_paddr/vaddr 加载段）所有数据段必须全部落在目标 Flash 区间内；
+  - 任一地址越界或溢出立即返回 FLASH_RANGE_INVALID（exit 2, category=target），绝不钳位、绝不把越界地址交给官方烧录器。
+  烧录失败后 daemon 绝不自动重烧；若发生传输断连，按有界恢复纪律处理。
+  --confirm-flash 必填（L3 防呆显式确认，防手滑开关，非安全授权令牌）；--dry-run 预览动作与安全分类；--events ndjson 预留。
 
 安全级别 / 目标状态：
-  L3（持久破坏性，修改 Flash）：默认拒绝（exit 4，SAFETY_DENIED）；M1 需显式提供 --confirm-flash 高风险标志
-  方可在测试/HIL 路径放行执行；M4 升级为限位文件显式开启 + 绑定参数的确认令牌。
+  L3（持久破坏性，修改 Flash）：无 --confirm-flash 返回 SAFETY_DENIED（exit 4）；有 --confirm-flash 后先过范围硬校验再执行，写审计日志。
 
 JSON 返回与退出码：
-  默认拒绝 exit 4；文件缺失/参数错 exit 1；探针/工具/目标错或校验无法确认 exit 2；超时 exit 3；
+  安全拒绝 exit 4；文件缺失/空文件 exit 1；范围越界 FLASH_RANGE_INVALID / 工具或目标错 / 校验失败 exit 2；超时 exit 3；
   成功 exit 0，--json 返回 { session_id, stop_id, file, address, bytes_written, verified, warnings, evidence }。
-  --dry-run 成功 exit 0，返回 { dry_run, command, action, safety, target, session_id, note }。
 
 示例：
   embedpilot flash --backend fake --file build/app.bin --dry-run --json
@@ -202,20 +207,24 @@ const ERASE_LONG: &str = r#"用途：
 
 参数约束：
   --all 全片擦除；或同时提供 --address <ADDR> 与 --length <BYTES>。两者不可混用；都不提供为用法错（exit 1）。
-  --confirm-flash 必填（高风险确认）；--dry-run 预览动作与安全分类。
+  --confirm-flash 必填（L3 防呆显式确认，防手滑开关，非安全授权令牌）。
+  全片擦除（--all）除 --confirm-flash 外，还必须显式携带全局参数 --confirm-chip-erase（独立双确认，防止改一个参数误抹整片 Flash
+  含 Bootloader、校准数据与用户参数区）；缺 --confirm-chip-erase 即使加了 --confirm-flash 也返回 exit 4。
+  范围擦除区间必须完整落在目标 Flash 内（GD32F303VE 为 0x08000000..0x08080000，512KB），且 --length > 0 不溢出；
+  越界在任何后端擦除调用前直接拒绝（返回 FLASH_RANGE_INVALID，exit 2），绝不钳位截断。
+  --dry-run 预览动作与安全分类（exit 0，不需要确认参数）。
 
 安全级别 / 目标状态：
-  L3（持久破坏性）：默认拒绝（exit 4，SAFETY_DENIED）；M1 需显式提供 --confirm-flash 方可在测试/HIL 路径放行；
-  M4 升级为限位文件显式开启 + 确认令牌。擦除后后端会校验结果（无法确认时返回失败而非假装成功）。
+  L3（持久破坏性）：默认拒绝（exit 4，SAFETY_DENIED / CONFIRMATION_REQUIRED，requires_confirmation=true）；
+  范围擦除需 --confirm-flash；全片擦除需同时 --confirm-flash --confirm-chip-erase。擦除后后端校验结果并写审计日志。
 
 JSON 返回与退出码：
-  安全拒绝 exit 4；用法错 exit 1；范围越界/工具缺失/校验失败 exit 2；超时 exit 3；
+  缺确认/双确认不齐 exit 4；用法错（缺参数、混用、length=0）exit 1；范围越界 FLASH_RANGE_INVALID 或探针/校验错误 exit 2；超时 exit 3；
   成功 exit 0，返回 { session_id, stop_id, chip_erase, address, length, verified, evidence }。
-  --dry-run 返回计划动作（chip_erase / flash_erase）与 L3 判定（exit 0），不触碰目标。
 
 示例：
   embedpilot erase --backend fake --all --dry-run --json
-  embedpilot erase --backend fake --all --confirm-flash --session s1 --json
+  embedpilot erase --backend fake --all --confirm-flash --confirm-chip-erase --session s1 --json
   embedpilot erase --backend fake --address 0x08000000 --length 0x10000 --confirm-flash --session s1 --json
 "#;
 
@@ -368,28 +377,31 @@ JSON 返回与退出码：
 "#;
 
 const WRITE_MEM_LONG: &str = r#"用途：
-  向目标内存写入数据（SRAM 属 L2 运行时状态写入；落在 Flash 区间属 L3 持久破坏性）。
+  向目标内存写入数据（仅允许目标 SRAM 区间或受控外设寄存器窗口，L2 运行时状态写入）。
 
 参数约束：
-  --address <ADDR> 必填；--data <HEX> 必填，十六进制字节串（如 deadbeef，可带 0x 前缀，需偶数长度）。
-  M1 写入确认：SRAM（L2）需显式 --confirm；M4 将升级为绑定操作参数哈希的确认令牌。
-  Flash 区间（L3）默认拒绝，仅在显式 --confirm-flash 高风险标志存在时放行；L4 逃逸始终禁用。
-  --dry-run 返回计划动作与安全分类（exit 0），不访问或修改状态。
+  --address <ADDR> 必填；--data <HEX> 必填，十六进制字节串（如 deadbeef，可带 0x 前缀，需偶数长度、非空）。
+  硬范围规则（daemon 在任何后端写调用之前校验，绝不钳位截断）：
+  1. 地址区间必须完整落在以下两个窗口之一，且不允许跨段：
+     - 目标 SRAM：0x20000000..0x20010000（GD32F303VE 64KB，取自 TargetInfo.ram_base..ram_base+ram_size）；
+     - 受控外设寄存器窗口：0x40000000..0x40100000（APB/AHB 1MB 窗口，便于调试用外设寄存器写入）。
+     Flash（0x08000000 起）、SCS（0xE000_EDxx）、其它任意总线地址一律拒绝写入，返回 MEMORY_OUT_OF_RANGE（exit 2, category=target）。
+  2. length > 0 且 address+length 不溢出 32 位/u64；
+  3. 单次 --data 解码后字节长度 <= 64KiB（65536 字节），超出返回 INVALID_ARGUMENT（exit 1），防误粘贴超长 hex 打爆总线。
+  4. 确认开关：属 L2，防手滑显式确认需加 --confirm（不是安全授权令牌）；未加返回 CONFIRMATION_REQUIRED（exit 4）。
+  写入后 daemon 自动回读校验（write_memory + read_memory 比对）。--dry-run 返回计划动作与安全分类（exit 0）。
 
 安全级别 / 目标状态：
-  SRAM 写入为 L2：未加 --confirm 返回 CONFIRMATION_REQUIRED（exit 4，requires_confirmation=true），
-  加 --confirm 后执行并回读校验。Flash 区间为 L3：默认返回 SAFETY_DENIED（exit 4），仅 --confirm-flash 放行。
-  安全拦截在 daemon 入口先于后端执行。
+  L2（运行时状态写入）：需 --confirm；未确认返回 exit 4（requires_confirmation=true），确认后写后回读并写审计日志。
 
 JSON 返回与退出码：
-  默认拒绝/需确认 exit 4；--dry-run 成功 exit 0，返回 { dry_run, command, action, safety, target,
-  session_id, note }。参数错误 exit 1；越界 exit 2；超时 exit 3；成功返回 { session_id, stop_id,
-  address, length, bytes_written, verified, evidence }。
+  未确认 exit 4；空数据/超 64KiB 参数约束 INVALID_ARGUMENT exit 1；越出允许窗口 MEMORY_OUT_OF_RANGE exit 2；超时 exit 3；
+  成功返回 { session_id, stop_id, address, length, bytes_written, verified, evidence }。
 
 示例：
   embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --dry-run --json
   embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --confirm --session s1 --json
-  embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --json   # exit 4
+  embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --json   # exit 4（缺 --confirm）
 "#;
 
 const DAEMON_LONG: &str = r#"用途：
@@ -866,20 +878,31 @@ JSON 返回与退出码：
 "#;
 
 const BREAK_SET_LONG: &str = r#"用途：
-  在指定地址设置硬件断点（L1，默认放行）。
+  在指定地址设置硬件断点（L1，默认放行），并在响应中附带不阻断正常设置的断点预检 precheck（M4）。
 
 参数约束：
-  --address <ADDR> 必填；地址须在 Flash/SRAM 内，Thumb 位会被清除；最多 6 个断点，重复设置幂等。
+  --address <ADDR> 必填；地址须在目标 Flash/SRAM 内，Thumb 位会被清除（address & !1）；最多 6 个断点，重复设置幂等。
+  --elf <FILE>（全局参数）可选；若未传但 connect 时配置了会话 elf_path，则复用会话 ELF 做预检。
+
+precheck 预检含义（新增字段，不破坏原有顶层字段）：
+  返回 precheck: { warnings: [...], hints: [...], elf_matches_target: bool|null, in_code_section: bool|null }
+  - BREAKPOINT_OUTSIDE_FLASH（warnings）：去 Thumb 位后不在目标 Flash 区间（RAM 软件断点提示，不无故阻断后端支持的断点）。
+  - ELF_FLASH_MISMATCH（warnings）：复用 M2 ELF↔Flash 比对（同一 stop_id 下读），若 elf_matches_target=false 给出该 warning，
+    并在 hints 提示“代码已修改或未烧录到当前目标，请先执行 embedpilot flash 烧录后再设断点”（仅警告，不阻断手动强设）。
+  - in_code_section：检查地址是否落在 ELF 可加载段/函数符号区间内，false 时在 hints 提示可能被 --gc-sections 回收、内联或非代码地址。
+  - ELF 缺少 .debug_line（如 -O2/release 构建）时给温和 hints 提示（建议 -O0 -g 调试构建体验更佳），绝不硬编码拒绝 -O2 硬件断点。
+  - 超硬件断点上限且后端未声明软件断点支持时返回 BREAKPOINT_LIMIT（exit 2）与清除旧断点提示。
 
 安全级别 / 目标状态：
-  L1（执行状态改变），不改变 stop_id 与内存。
+  L1（执行状态改变），不改变 stop_id 与内存；预检只读 Flash。
 
 JSON 返回与退出码：
-  成功 exit 0；--json 返回 { session_id, stop_id, breakpoint:{address,index}, breakpoints, evidence }。
+  成功 exit 0；--json 返回 { session_id, stop_id, breakpoint:{address,index}, breakpoints, precheck, evidence }。
   地址越界/达上限 exit 2；--dry-run 返回计划与安全分类（exit 0）。
 
 示例：
   embedpilot break set --backend fake --address 0x08000410 --json
+  embedpilot break set --session s1 --elf build/app.axf --address 0x08000410 --json
 "#;
 
 const BREAK_CLEAR_LONG: &str = r#"用途：
@@ -917,37 +940,82 @@ JSON 返回与退出码：
 "#;
 
 const SKILL_LONG: &str = r#"用途：
-  EmbedPilot Skill（SOP 层）管理入口：skill install 将 SKILL.md 与 references 安装到指定或检测到的
-  客户端 skills 目录（M4 实现；M0 仅占位）。
+  EmbedPilot Skill（SOP 层）管理入口：skill install 将编译期内嵌的 SKILL.md 与 references/ 完整目录安装到目标客户端 skills 目录。
 
 参数约束：
-  使用子命令 install（--dir <DIR> 可选）。
+  使用子命令 install（--dir <DIR> 可选，别名 --dest）。
 
 安全级别 / 目标状态：
-  宿主文件写入（非目标操作），不触碰目标或探针。
+  宿主本地文件写入（非目标操作），不触碰目标、探针或串口，不需要 daemon 在线或 --session。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2（next_action 指向 M4）。
+  成功 exit 0，返回 { installed, skill_name, target_dir, files, file_count }；参数错误 exit 1；本地写入失败 exit 2。
 
 示例：
-  embedpilot skill install --dir ./.claude/skills/embedpilot --json
+  embedpilot skill install --dir ./.claude/skills --json
 "#;
 
 const SKILL_INSTALL_LONG: &str = r#"用途：
-  安装 EmbedPilot Skill 文件（SKILL.md + references）到客户端 skills 目录（M4 实现）。
+  把编译期内嵌在 embedpilot 二进制中的 skills/embedpilot 目录（SKILL.md + references/troubleshooting.md +
+  references/safety.md）安装到 `<DIR>/embedpilot/`。单二进制在任意当前工作目录运行都无需仓库源文件即可完整安装。
 
 参数约束：
-  --dir <DIR> 可选；省略时自动检测常见客户端 skills 目录，检测不到则要求显式 --dir。
+  --dir <DIR>（别名 --dest <DIR>）：目标客户端的 **skills 根目录**，文件写入 `<DIR>/embedpilot/...`
+  （例如 `--dir .claude/skills` 会生成 `.claude/skills/embedpilot/SKILL.md`，不会多嵌套一层 embedpilot）。
+  若省略 --dir，按以下优先级选择第一个已存在的目录作为 skills 根目录（顺序固定）：
+    1. 当前工作目录下存在 `.claude/` 时的 `<cwd>/.claude/skills`
+    2. `~/.claude/skills`（Claude Code）
+    3. `~/.gemini/skills`（Antigravity / Gemini CLI）
+    4. `~/.codex/skills`（Codex）
+    5. `~/.cursor/skills`（Cursor）
+  若以上均不存在且未指定 --dir，返回 INVALID_ARGUMENT（exit 1）并提示显式传 --dir（非交互命令，不弹窗）。
+  拒绝将磁盘根目录（如 `C:\` 或 `/`）作为 --dir；只清理并重建受管子目录 `<DIR>/embedpilot`，绝不删除 `<DIR>` 根目录或其它 skill，
+  保证重复安装干净幂等、不残留旧 reference 文件。
 
 安全级别 / 目标状态：
-  宿主文件写入（非目标操作），不触碰目标或探针；M0 返回占位错误。
+  宿主本地文件写入（非目标硬件操作）；L0 硬件只读（不碰目标/探针/串口/daemon），无需 --session 或 daemon 在线，不需要 --confirm。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M4 成功 exit 0 返回安装路径清单。
+  成功 exit 0，返回 { installed: true, skill_name: "embedpilot", target_dir, files: [...], file_count }。
+  参数错误（根目录路径、自动检测无候选）exit 1；文件系统创建/删除/写入失败 exit 2。
 
 示例：
-  embedpilot skill install --dir ./skills/embedpilot --json
+  embedpilot skill install --dir ./.claude/skills --json
+  embedpilot skill install --dest ~/.claude/skills --json
+  embedpilot skill install --json
 "#;
+
+const AUDIT_LONG: &str = r#"用途：
+  查询 daemon 本地 JSONL 操作审计日志（M4）。包含全部经 daemon 处理的 RPC（含被安全门拒绝的写操作），
+  为 Agent 自查与后续 Web GUI 审计时间线提供数据源。
+
+参数约束：
+  子命令 list（支持 --session <ID>、--limit <N> 默认 50 最大 1000、--safety-level <L0..L4> 过滤）。
+  审计文件位置优先级：daemon 启动参数 `--audit-dir` > 环境变量 `EMBEDPILOT_AUDIT_DIR` >
+  系统本地数据目录（Windows `%LOCALAPPDATA%\EmbedPilot\audit`，Linux `~/.local/share/EmbedPilot/audit` 或 `$XDG_DATA_HOME/EmbedPilot/audit`，
+  macOS `~/Library/Application Support/EmbedPilot/audit`）下的 `audit.jsonl`。
+  单文件追加写，单文件超过 10MiB 简单轮换为 `audit.jsonl.1`（只保留 1 份轮换）；写失败不影响调试命令执行（stderr 记一次 warning）。
+  CLI 查询 `audit list` 走 daemon RPC 读取当前 daemon 正在写入的同一审计文件，因此 daemon 未运行时会按常规规则拉起（或用 `--no-auto-daemon`）。
+
+安全级别 / 目标状态：
+  L0（只读审计文件），不访问探针或目标内存，不改变目标状态。
+
+JSON 返回与退出码：
+  成功 exit 0，返回 { audit_dir, file, count, entries: [...], warnings }；审计文件不存在或为空返回 count=0, entries=[]（exit 0）。
+  返回的 entries 按时间正序（旧→新，页内最早在前最新在最后）排列。
+  每条 entry 字段：ts（ISO8601/RFC3339 UTC）、ts_ms、request_id、session_id、method（RPC 方法名）、safety_level（L0..L4）、
+  confirmed（是否带 --confirm）、confirm_flash（是否带 --confirm-flash）、confirm_chip_erase、args_summary（只含地址/长度/端口/文件名等摘要，
+  write-mem 数据只记 data_len 与前 16 字节 data_prefix_hex，不整段写 hex）、outcome（"ok" 或错误码如 SAFETY_DENIED）、exit_code、duration_ms、
+  probe_serial、backend。
+  非法 --safety-level 返回 INVALID_ARGUMENT（exit 1）；超限时 --limit 截断至 1000。
+
+示例：
+  embedpilot audit list --json
+  embedpilot audit list --session sess-1 --limit 20 --json
+  embedpilot audit list --safety-level L3 --limit 100 --json
+"#;
+
+const AUDIT_LIST_LONG: &str = AUDIT_LONG;
 
 /// Top-level CLI arguments.
 #[derive(Parser, Debug)]
@@ -1020,13 +1088,21 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub attach_only: bool,
 
-    /// M1 显式确认 L2 运行时写入（如写 RAM）；M4 升级为绑定参数哈希的确认令牌
+    /// 防呆显式确认 L2 运行时写入（写 RAM/受控外设窗口、串口注入）；非安全授权令牌
     #[arg(long, global = true)]
     pub confirm: bool,
 
-    /// M1 显式高风险确认 L3 Flash 烧录/擦除（默认拒绝）；M4 升级为限位文件 + 确认令牌
+    /// 防呆显式确认 L3 Flash 烧录/范围擦除（默认拒绝）；非安全授权令牌
     #[arg(long, global = true)]
     pub confirm_flash: bool,
+
+    /// 全片擦除额外独立防呆确认（erase --all 必须与 --confirm-flash 同时提供）
+    #[arg(long, global = true)]
+    pub confirm_chip_erase: bool,
+
+    /// 审计日志目录（也可通过环境变量 EMBEDPILOT_AUDIT_DIR；自动拉起 daemon 时传递给子进程）
+    #[arg(long, global = true, env = "EMBEDPILOT_AUDIT_DIR", value_name = "DIR")]
+    pub audit_dir: Option<String>,
 
     /// daemon 本地 IPC 管道/套接字名（也可用环境变量 EMBEDPILOT_DAEMON_PIPE）
     #[arg(long, global = true, value_name = "NAME")]
@@ -1154,9 +1230,13 @@ pub enum Commands {
     #[command(about = "管理硬件断点：set / clear / list（L1/L0）", long_about = BREAK_LONG)]
     Break(BreakArgs),
 
-    /// EmbedPilot Skill 安装（M4 实现）
-    #[command(about = "EmbedPilot Skill 安装（M4 实现）", long_about = SKILL_LONG)]
+    /// EmbedPilot Skill 安装（编译期内嵌，纯本地文件操作）
+    #[command(about = "EmbedPilot Skill 安装（编译期内嵌，纯本地文件操作）", long_about = SKILL_LONG)]
     Skill(SkillArgs),
+
+    /// 查询 daemon 本地 JSONL 操作审计日志（L0 只读）
+    #[command(about = "查询 daemon 本地 JSONL 操作审计日志（L0 只读）", long_about = AUDIT_LONG)]
+    Audit(AuditArgs),
 
     /// 管理常驻本地 daemon：start / status / stop / run
     #[command(about = "管理常驻本地 daemon：start / status / stop / run", long_about = DAEMON_LONG)]
@@ -1558,9 +1638,37 @@ pub enum SkillCommand {
 
 #[derive(Args, Debug)]
 pub struct SkillInstallArgs {
-    /// 目标 skills 目录（省略时自动检测）
-    #[arg(long, value_name = "DIR")]
+    /// 目标客户端 skills 根目录（安装到 <DIR>/embedpilot/；省略时按 --help 优先级自动检测）
+    #[arg(long, visible_alias = "dest", value_name = "DIR")]
     pub dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub command: AuditCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum AuditCommand {
+    /// 列出最近 N 条审计记录（默认 50，最大 1000，按时间正序返回）
+    #[command(about = "列出最近 N 条审计记录（默认 50，最大 1000，按时间正序返回）", long_about = AUDIT_LIST_LONG)]
+    List(AuditListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct AuditListArgs {
+    /// 按会话 ID 过滤（只返回该 session_id 的记录）
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+
+    /// 返回最近记录条数（默认 50，范围 1..=1000，超过 1000 截断为 1000）
+    #[arg(long, value_name = "N", default_value_t = 50, value_parser = clap::value_parser!(u64).range(1..=10_000))]
+    pub limit: u64,
+
+    /// 按安全等级过滤：L0 | L1 | L2 | L3 | L4（大小写不敏感）
+    #[arg(long, value_name = "LEVEL")]
+    pub safety_level: Option<String>,
 }
 
 fn parse_u64_auto(input: &str) -> Result<u64, String> {

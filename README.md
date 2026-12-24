@@ -54,7 +54,7 @@ daemon 生命周期：`embedpilot daemon start|status|stop|run`（`start` 幂等
 
 ### 3.1 J-Link 协调烧录流程
 
-`flash` / `erase` / `erase --all` 在 L3 安全门（`--confirm-flash`）放行后：
+`flash` / `erase` / `erase --all` 在 L3 防呆确认门放行后（全片擦除另需 `--confirm-chip-erase`，且先过 Flash 范围硬校验）：
 1. 暂停/断开当前 GDB RSP 会话并停止 `JLinkGDBServerCL.exe`（释放探针）。
 2. 调用官方 `JLink.exe -CommanderScript <script> -ExitOnError 1 -AutoConnect 1 -NoGui 1`（有界超时）。
    - 烧录脚本：`device <part>` / `si SWD` / `speed <khz>` / 可选 `SelectEmuBySN` / `loadfile "<file>" 0x<addr>` / `verify "<file>" 0x<addr>`（ELF 不带地址）/ `r` / `g` / `exit`。
@@ -69,19 +69,22 @@ daemon 生命周期：`embedpilot daemon start|status|stop|run`（`start` 幂等
 - 连接包含 SWD 速率设置、目标电压检查（<1500mV 返回 `TARGET_VOLTAGE_LOW`）、halt/复位后 PC 校验（`RESET_PC_INVALID` / 重 halt 自愈），寄存器/内存/断点/故障寄存器/异常帧读取。
 - OpenOCD 通用 cfg 不启用 Flash bank，故 `flash_program` 能力位为 `false`，烧录/擦除返回 `UNSUPPORTED_CAPABILITY`；仅在配置 flash bank 且可通过回读校验时启用。
 
-## 4. 安全策略（M1 过渡语义）
+## 4. 安全策略（M4 精简防呆定位：2026-12-24 拍板）
 
-所有安全拦截在 daemon 调用路径执行（不依赖 prompt 劝告）：
+P0 的本地 Agent 本身拥有 shell 权限，因此安全定位是**防手滑误操作、防失控重试风暴、全程留审计证据**，而非参数哈希令牌或签字 TOML 的形式主义授权（后两者后置到 P1）。所有拦截在 daemon 后端调用前强制执行：
 
-| 级别 | 默认行为 | M1 显式开关 |
+| 级别 | 默认行为 | 防呆显式确认开关（非授权令牌） |
 |---|---|---|
-| L0 只读 | allow | — |
+| L0 只读 | allow（受地址范围合法性约束） | — |
 | L1 执行状态改变 | allow（需会话持有租约） | — |
-| L2 运行时写入（写 RAM） | `CONFIRMATION_REQUIRED`（exit 4） | `--confirm` 放行并回读校验 |
-| L3 持久破坏性（Flash 烧录/擦除、写 Flash） | `SAFETY_DENIED`（exit 4） | `--confirm-flash` 高风险显式确认放行（仅测试/HIL 路径） |
-| L4 宿主逃逸 | `SAFETY_DENIED`（exit 4） | M1 无放行开关 |
+| L2 运行时写入（写 RAM / 受控外设窗口 `0x40000000..0x40100000` / 串口激励） | `CONFIRMATION_REQUIRED`（exit 4） | `--confirm`（写 RAM 单次 <=64KiB，写后回读校验） |
+| L3 持久破坏性（`flash` / `erase`） | `SAFETY_DENIED`（exit 4） | `--confirm-flash`；`erase --all` 全片擦除额外必须加 `--confirm-chip-erase`（缺它 exit 4） |
+| L4 宿主逃逸 | `SAFETY_DENIED`（exit 4） | 永久禁用，无 CLI 放行开关 |
 
-M4 将把 L2/L3 升级为限位文件 + 绑定操作参数哈希的确认令牌。
+- **范围硬校验（越界不钳位、不交给官方烧录器兜底）**：`write-mem` 只允许写 SRAM（默认 `0x20000000..0x20010000`）或受控外设窗口 `0x40000000..0x40100000`，越界返回 `MEMORY_OUT_OF_RANGE`（exit 2）；`flash`（bin 起始地址+长度、Intel HEX 数据段、ELF PT_LOAD 段）与 `erase` 范围擦越出 Flash（默认 `0x08000000..0x08080000`）返回 `FLASH_RANGE_INVALID`（exit 2）或空文件/零长度 `INVALID_ARGUMENT`（exit 1）。
+- **有界超时恢复纪律**：传输类超时/断连后 daemon 自动执行至多 1 次轻量探测 + 至多 1 次受控重连（幂等读可重试 1 次；`flash`/`erase` 绝不自动重放），仍失败则冻结会话并返回 `RECOVERY_EXHAUSTED`（exit 2，`retryable=false`，后续命令零后端 I/O）。执行 `disconnect` 或新建/重连 `connect` 成功可清除恢复锁。
+- **JSONL 审计**：daemon 将每条 RPC（含被安全门拒绝的请求）追加写入 `audit.jsonl`（目录优先级：`--audit-dir` > `EMBEDPILOT_AUDIT_DIR` > 系统本地数据目录 `EmbedPilot/audit`）。查询：`embedpilot audit list [--session <ID>] [--limit N] [--safety-level L0..L4] --json`。
+- **Skill 安装**：`skills/embedpilot/`（SKILL.md + references）编译期内嵌进二进制；`embedpilot skill install --dir <SKILLS_ROOT>`（别名 `--dest`）安装到 `<SKILLS_ROOT>/embedpilot/`，纯本地文件操作、不走 daemon、可在任意目录离线执行。
 
 ## 5. 环境变量
 
@@ -95,6 +98,7 @@ M4 将把 L2/L3 升级为限位文件 + 绑定操作参数哈希的确认令牌�
 | `EMBEDPILOT_OPENOCD` | 覆盖 `openocd` 路径 |
 | `EMBEDPILOT_PROBE_RS_TARGET_YAML` | 指定 probe-rs 目标 YAML（GD32F303VE 含 `GD32F30x_512.FLM`） |
 | `EMBEDPILOT_SKIP_USB_ENUM=1` | 测试隔离：跳过真实 USB 枚举，返回 0 探针 + 告警 |
+| `EMBEDPILOT_AUDIT_DIR` | 覆盖审计日志目录（等价全局 `--audit-dir`；默认 `%LOCALAPPDATA%\EmbedPilot\audit`） |
 
 ## 6. 测试与质量门
 

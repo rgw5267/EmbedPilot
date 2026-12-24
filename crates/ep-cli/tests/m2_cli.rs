@@ -109,7 +109,8 @@ impl TestDaemon {
         let pipe = unique_pipe("test");
         let server = RunningDaemonServer::start(DaemonServerConfig {
             pipe_name: pipe.clone(),
-            daemon: Daemon::new(),
+            daemon: Daemon::new()
+                .with_audit_dir(std::env::temp_dir().join(format!("ep-test-audit-{}", pipe))),
         })
         .expect("start test daemon");
         Self {

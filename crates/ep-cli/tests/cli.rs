@@ -36,6 +36,11 @@ fn run_raw(args: &[&str], envs: &[(&str, &str)], remove_session_env: bool) -> Ou
     command.env_remove("EMBEDPILOT_JLINK_GDB_SERVER");
     command.env_remove("EMBEDPILOT_JLINK_EXE");
     command.env_remove("EMBEDPILOT_OPENOCD");
+    if !envs.iter().any(|(k, _)| *k == "EMBEDPILOT_AUDIT_DIR") {
+        let isolated_audit =
+            std::env::temp_dir().join(format!("ep-cli-run-raw-audit-{}", std::process::id()));
+        command.env("EMBEDPILOT_AUDIT_DIR", isolated_audit);
+    }
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -84,7 +89,8 @@ impl TestDaemon {
     fn start() -> Self {
         init_test_env();
         let pipe = unique_pipe("test");
-        let daemon = Daemon::new();
+        let daemon = Daemon::new()
+            .with_audit_dir(std::env::temp_dir().join(format!("ep-test-audit-{pipe}")));
         let server = RunningDaemonServer::start(DaemonServerConfig {
             pipe_name: pipe.clone(),
             daemon,
@@ -500,23 +506,18 @@ fn usage_errors_return_exit_1_with_json_error_object() {
 }
 
 #[test]
-fn unimplemented_later_milestone_commands_return_exit_2() {
-    let cases: &[&[&str]] = &[&["skill", "install", "--json"]];
-    for args in cases {
-        let output = run(args);
-        assert_exit(&output, 2);
-        let value = stdout_json(&output);
-        assert_eq!(value["code"], "BACKEND_UNIMPLEMENTED", "args={args:?}");
-        assert_eq!(value["category"], "probe", "args={args:?}");
-        assert_eq!(value["retryable"], false, "args={args:?}");
-        assert_eq!(value["requires_confirmation"], false, "args={args:?}");
-        assert!(
-            value["next_action"]
-                .as_str()
-                .is_some_and(|action| action.contains("fake") && action.contains("M")),
-            "args={args:?} value={value}"
-        );
-    }
+fn skill_install_requires_safe_dir_and_never_writes_global_on_bad_args() {
+    let dir = temp_dir("skill-install-safe");
+    let dir_str = dir.display().to_string();
+    let output = run(&["skill", "install", "--dir", &dir_str, "--json"]);
+    assert_exit(&output, 0);
+    let value = stdout_json(&output);
+    assert_eq!(value["installed"], true);
+    assert!(dir.join("embedpilot/SKILL.md").exists());
+    // Root path as --dir is rejected with exit 1 without touching disk root.
+    let root_out = run(&["skill", "install", "--dir", "C:\\", "--json"]);
+    assert_exit(&root_out, 1);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -582,10 +583,10 @@ fn safety_denials_and_confirmation_requirements_return_exit_4() {
         "deadbeef",
         "--json",
     ]);
-    assert_exit(&flash_write, 4);
+    assert_exit(&flash_write, 2);
     let value = stdout_json(&flash_write);
-    assert_eq!(value["code"], "SAFETY_DENIED");
-    assert_eq!(value["category"], "safety");
+    assert_eq!(value["code"], "MEMORY_OUT_OF_RANGE");
+    assert_eq!(value["category"], "target");
 
     for args in [
         vec!["flash", "--backend", "fake", "--file", "app.bin", "--json"],
@@ -758,6 +759,7 @@ fn m1_confirm_flags_allow_l2_and_l3_paths_on_fake() {
         "s-confirm",
         "--all",
         "--confirm-flash",
+        "--confirm-chip-erase",
         "--json",
     ]);
     assert_exit(&chip, 0);
@@ -1159,12 +1161,11 @@ fn human_mode_uses_stdout_for_results_and_stderr_for_errors() {
     assert_eq!(value["category"], "probe");
 
     // Unimplemented placeholder human/JSON error formatting.
-    let human_unimpl = run(&["skill", "install"]);
-    assert_exit(&human_unimpl, 2);
+    let human_unimpl = run(&["skill", "install", "--dir"]);
+    assert_exit(&human_unimpl, 1);
     assert!(human_unimpl.stdout.is_empty());
     let stderr = text(&human_unimpl.stderr);
-    assert!(stderr.contains("BACKEND_UNIMPLEMENTED"));
-    assert!(stderr.contains("next_action"));
+    assert!(stderr.contains("error"));
 }
 
 #[test]
