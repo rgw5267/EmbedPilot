@@ -194,6 +194,57 @@ pub(crate) fn lock_backend(b: &SharedBackend) -> std::sync::MutexGuard<'_, Box<d
     b.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+pub(crate) fn acquire_session_op_lock(
+    locks: &Arc<std::sync::Mutex<HashMap<SessionId, Arc<SessionOpLockInner>>>>,
+    session_id: &SessionId,
+    timeout: Duration,
+) -> Result<SessionOpGuard, ErrorInfo> {
+    let entry = {
+        let mut map = locks.lock().unwrap_or_else(|p| p.into_inner());
+        Arc::clone(map.entry(session_id.clone()).or_insert_with(|| {
+            Arc::new(SessionOpLockInner {
+                state: std::sync::Mutex::new(false),
+                cvar: std::sync::Condvar::new(),
+            })
+        }))
+    };
+    let deadline = Instant::now() + timeout;
+    let mut locked = entry
+        .state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    while *locked {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(ErrorInfo::new(
+                "SESSION_BUSY",
+                ErrorCategory::Target,
+                format!("会话 {session_id} 正忙（另一客户端正在执行操作），请稍后重试"),
+            )
+            .retryable(true)
+            .next_action("稍后重试或先在网页查看实时事件；不要强杀或断开正在执行的连接"));
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let (guard, res) = entry
+            .cvar
+            .wait_timeout(locked, rem.min(Duration::from_millis(100)))
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locked = guard;
+        if res.timed_out() && *locked {
+            return Err(ErrorInfo::new(
+                "SESSION_BUSY",
+                ErrorCategory::Target,
+                format!("会话 {session_id} 正忙（等待互斥锁超时）"),
+            )
+            .retryable(true)
+            .next_action("会话正忙，AI 可能正在执行命令；请稍后重试"));
+        }
+    }
+    *locked = true;
+    drop(locked);
+    Ok(SessionOpGuard { inner: entry })
+}
+
 fn check_shared_snapshot(
     b: &SharedBackend,
     stop_before: StopId,
@@ -233,12 +284,46 @@ pub(crate) struct SessionRecord {
 }
 
 impl SessionRecord {
-    fn stop_id(&self) -> StopId {
+    pub(crate) fn stop_id(&self) -> StopId {
         lock_backend(&self.backend).current_stop_id()
     }
 
-    fn run_state(&self) -> TargetRunState {
+    pub(crate) fn run_state(&self) -> TargetRunState {
         lock_backend(&self.backend).run_state()
+    }
+}
+
+/// Cached full diagnosis report stored in memory (bounded ring of 20).
+#[derive(Debug, Clone)]
+pub struct DiagnosisCacheEntry {
+    pub id: String,
+    pub session_id: SessionId,
+    pub created_ms: u64,
+    pub report: serde_json::Value,
+}
+
+/// Per-session cross-transport operation mutex state (shared by IPC and Web).
+#[derive(Debug)]
+pub struct SessionOpLockInner {
+    state: std::sync::Mutex<bool>,
+    cvar: std::sync::Condvar,
+}
+
+/// RAII guard that releases the per-session operation lock on drop.
+#[derive(Debug)]
+pub struct SessionOpGuard {
+    inner: Arc<SessionOpLockInner>,
+}
+
+impl Drop for SessionOpGuard {
+    fn drop(&mut self) {
+        let mut locked = self
+            .inner
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *locked = false;
+        self.inner.cvar.notify_all();
     }
 }
 
@@ -270,8 +355,15 @@ pub struct Daemon {
     pub(crate) rtt_channel_locks: crate::m3_ops::RttChannelLockMap,
     pub(crate) recovery: crate::recovery::RecoveryTracker,
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
+    pub(crate) event_bus: crate::event_bus::EventBus,
+    pub(crate) diagnoses_cache:
+        Arc<std::sync::Mutex<std::collections::VecDeque<DiagnosisCacheEntry>>>,
+    pub(crate) samples_cache: Arc<std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>>,
+    pub(crate) sample_files: Arc<std::sync::Mutex<HashMap<String, PathBuf>>>,
+    pub(crate) session_op_locks: Arc<std::sync::Mutex<HashMap<SessionId, Arc<SessionOpLockInner>>>>,
+    pub(crate) web_enabled: bool,
+    pub(crate) web_port: u16,
 }
-
 impl Default for Daemon {
     fn default() -> Self {
         Self::new()
@@ -298,6 +390,7 @@ impl Daemon {
             SafetyPolicy::default(),
         );
         d.audit = Arc::new(crate::audit::AuditLogger::new(audit_dir));
+        d.audit.set_event_bus(d.event_bus.clone());
         d
     }
 
@@ -322,6 +415,11 @@ impl Daemon {
         artifact_store: ArtifactStore,
         policy: SafetyPolicy,
     ) -> Self {
+        let event_bus = crate::event_bus::EventBus::new();
+        let audit = Arc::new(crate::audit::AuditLogger::new(
+            crate::audit::resolve_audit_dir(default_audit_override().as_deref()),
+        ));
+        audit.set_event_bus(event_bus.clone());
         Self {
             registry,
             sessions: HashMap::new(),
@@ -337,17 +435,84 @@ impl Daemon {
             rtt_cursors: HashMap::new(),
             rtt_channel_locks: HashMap::new(),
             recovery: crate::recovery::RecoveryTracker::default(),
-            audit: Arc::new(crate::audit::AuditLogger::new(
-                crate::audit::resolve_audit_dir(default_audit_override().as_deref()),
+            audit,
+            event_bus,
+            diagnoses_cache: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::with_capacity(20),
             )),
+            samples_cache: Arc::new(std::sync::Mutex::new(
+                std::collections::VecDeque::with_capacity(20),
+            )),
+            sample_files: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            session_op_locks: std::sync::Arc::new(std::sync::Mutex::new(HashMap::new())),
+            web_enabled: !crate::web::env_flag_enabled_name("EMBEDPILOT_NO_WEB"),
+            web_port: std::env::var("EMBEDPILOT_WEB_PORT")
+                .ok()
+                .and_then(|s| s.trim().parse::<u16>().ok())
+                .unwrap_or(0),
         }
+    }
+
+    /// Enable or disable the embedded Web GUI server for this daemon instance.
+    #[must_use]
+    pub fn with_web_enabled(mut self, enabled: bool) -> Self {
+        self.web_enabled = enabled;
+        self
+    }
+
+    /// Set preferred Web TCP port (`0` = OS-assigned ephemeral port).
+    #[must_use]
+    pub fn with_web_port(mut self, port: u16) -> Self {
+        self.web_port = port;
+        self
     }
 
     /// Override the audit log directory (tests / `--audit-dir`).
     #[must_use]
     pub fn with_audit_dir(mut self, dir: PathBuf) -> Self {
         self.audit = Arc::new(crate::audit::AuditLogger::new(dir));
+        self.audit.set_event_bus(self.event_bus.clone());
         self
+    }
+
+    /// Clone of the daemon event bus handle.
+    pub fn event_bus(&self) -> crate::event_bus::EventBus {
+        self.event_bus.clone()
+    }
+
+    /// Shared handle to per-session cross-transport operation locks.
+    pub fn session_op_locks_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<HashMap<SessionId, Arc<SessionOpLockInner>>>> {
+        Arc::clone(&self.session_op_locks)
+    }
+
+    /// Acquire the per-session cross-transport operation lock with a bounded timeout.
+    pub fn try_acquire_session_op(
+        &self,
+        session_id: &SessionId,
+        timeout: Duration,
+    ) -> Result<SessionOpGuard, ErrorInfo> {
+        acquire_session_op_lock(&self.session_op_locks, session_id, timeout)
+    }
+
+    /// Shared handle to recent diagnosis reports cache.
+    pub fn diagnoses_cache_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<std::collections::VecDeque<DiagnosisCacheEntry>>> {
+        Arc::clone(&self.diagnoses_cache)
+    }
+
+    /// Shared handle to recent sample summaries cache.
+    pub fn samples_cache_handle(
+        &self,
+    ) -> Arc<std::sync::Mutex<std::collections::VecDeque<serde_json::Value>>> {
+        Arc::clone(&self.samples_cache)
+    }
+
+    /// Shared handle mapping `task_id` -> server-side CSV path.
+    pub fn sample_files_handle(&self) -> Arc<std::sync::Mutex<HashMap<String, PathBuf>>> {
+        Arc::clone(&self.sample_files)
     }
 
     /// Shared audit logger handle.
@@ -399,6 +564,84 @@ impl Daemon {
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         self.leases.clear();
+        self.event_bus.publish(
+            serde_json::json!({"type": "session", "action": "daemon_shutdown", "connected": false}),
+        );
+        self.event_bus.close_all();
+    }
+
+    /// Emit a `session` summary event for a known session (if present).
+    pub(crate) fn publish_session_event(&self, session_id: &SessionId, action: &str) {
+        let Some(rec) = self.sessions.get(session_id) else {
+            return;
+        };
+        let (stop_id, run_state, caps) = {
+            let g = lock_backend(&rec.backend);
+            (g.current_stop_id(), g.run_state(), g.capabilities())
+        };
+        let connected = true;
+        let lease = self.leases.holder(&rec.probe_key).cloned();
+        self.event_bus.publish(json!({
+            "type": "session",
+            "action": action,
+            "session_id": rec.session_id,
+            "probe_serial": rec.probe_serial,
+            "backend": rec.backend_kind.as_str(),
+            "run_state": run_state,
+            "stop_id": stop_id,
+            "connected": connected,
+            "swo_itm": caps.trace.swo_itm,
+            "lease": lease,
+        }));
+    }
+
+    pub(crate) fn push_diagnosis_cache(&self, report: &DiagnoseReport) {
+        let Ok(report_val) = serde_json::to_value(report) else {
+            return;
+        };
+        let id = report.evidence.evidence_id.as_str().to_owned();
+        let entry = DiagnosisCacheEntry {
+            id: id.clone(),
+            session_id: report.session_id.clone(),
+            created_ms: ep_core::time::now_unix_ms(),
+            report: report_val.clone(),
+        };
+        {
+            let mut cache = self
+                .diagnoses_cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            cache.retain(|e| e.id != id);
+            cache.push_back(entry);
+            while cache.len() > 20 {
+                cache.pop_front();
+            }
+        }
+        let diag = report.diagnosis.as_ref();
+        let pc_location = diag
+            .and_then(|d| d.fault_location.pc_resolution.as_ref())
+            .and_then(|r| {
+                r.location
+                    .as_ref()
+                    .map(|loc| format!("{}:{}", loc.basename, loc.line))
+                    .or_else(|| r.function.clone())
+            });
+        let exception_name = diag.map(|d| d.exception.name.clone());
+        let summary = diag
+            .map(|d| d.summary.clone())
+            .unwrap_or_else(|| report.note.clone());
+        self.event_bus.publish(json!({
+            "type": "diagnosis",
+            "id": id,
+            "evidence_id": report.evidence.evidence_id,
+            "session_id": report.session_id,
+            "stop_id": report.stop_id,
+            "active_fault": report.active_fault,
+            "fault_detected": report.fault_detected,
+            "summary": summary,
+            "exception_name": exception_name,
+            "pc_location": pc_location,
+        }));
     }
 
     /// Collect the host environment diagnostics snapshot.
@@ -932,7 +1175,7 @@ impl Daemon {
                 Vec::new(),
             )?;
             let report = ConnectReport {
-                session_id,
+                session_id: session_id.clone(),
                 stop_id: meta.stop_id,
                 backend: record.backend_info.clone(),
                 capabilities: lock_backend(&record.backend).capabilities(),
@@ -943,6 +1186,7 @@ impl Daemon {
                 evidence,
             };
             check_elapsed(start, opts, "connect")?;
+            self.publish_session_event(&session_id, "connect");
             return Ok(report);
         }
 
@@ -1092,6 +1336,7 @@ impl Daemon {
         };
         self.sessions.insert(session_id.clone(), record);
         self.recovery.clear(&session_id);
+        self.publish_session_event(&session_id, "connect");
 
         Ok(ConnectReport {
             session_id,
@@ -1135,6 +1380,14 @@ impl Daemon {
         self.leases.release(&probe_key, &session_id);
         self.sessions.remove(&session_id);
         self.recovery.clear(&session_id);
+        self.event_bus.publish(json!({
+            "type": "session",
+            "action": "disconnect",
+            "session_id": session_id,
+            "connected": false,
+            "run_state": "disconnected",
+            "lease": null,
+        }));
         check_elapsed(start, opts, "disconnect")?;
         let evidence = build_evidence(
             &meta,
@@ -1601,6 +1854,10 @@ impl Daemon {
         let res = self.diagnose_inner(backend, opts);
         if let Some(id) = sid {
             self.observe_transport_result(&id, &res);
+        }
+        if let Ok(report) = &res {
+            self.push_diagnosis_cache(report);
+            self.publish_session_event(&report.session_id, "diagnose");
         }
         res
     }
@@ -2823,6 +3080,7 @@ impl Daemon {
             svd_cache: None,
         };
         self.sessions.insert(session_id.clone(), record);
+        self.publish_session_event(&session_id, "connect");
         Ok(session_id)
     }
 
@@ -2868,7 +3126,7 @@ impl Daemon {
         let backend = self.session(session_id)?.backend.clone();
         let ram_base = self.session(session_id)?.target.ram_base;
         let attach_only = self.session(session_id)?.attach_only;
-        self.recovery.run_with_recovery(
+        let res = self.recovery.run_with_recovery(
             session_id,
             &backend,
             ram_base,
@@ -2876,7 +3134,16 @@ impl Daemon {
             label,
             allow_retry,
             op,
-        )
+        );
+        if res.is_ok()
+            && matches!(
+                label,
+                "halt" | "run" | "step" | "reset" | "connect" | "disconnect"
+            )
+        {
+            self.publish_session_event(session_id, label);
+        }
+        res
     }
 
     /// Observe transport failures from multi-read composite operations

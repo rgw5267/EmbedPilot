@@ -4,6 +4,7 @@ pub mod artifact;
 pub mod audit;
 pub mod daemon;
 pub mod environment;
+pub mod event_bus;
 pub mod ipc;
 pub mod lease;
 pub mod m3_ops;
@@ -12,6 +13,7 @@ pub mod recovery;
 pub mod reports;
 pub mod rtt;
 pub mod serial;
+pub mod web;
 
 pub use artifact::ArtifactStore;
 pub use audit::{AuditEntry, AuditListReport, AuditLogger, AUDIT_ENV_DIR};
@@ -19,6 +21,7 @@ pub use daemon::{CallOptions, Daemon, FakeHookParams, SharedBackend, INLINE_READ
 pub use ep_safety::{
     Action, SafetyAssessment, SafetyClassifier, SafetyDecision, SafetyLevel, SafetyPolicy,
 };
+pub use event_bus::{EventBus, Subscription, EVENT_CHANNEL_CAPACITY};
 pub use ipc::{
     endpoint_display, resolve_pipe_name, DaemonClient, DaemonServerConfig, RpcOptions,
     RunningDaemonServer, PROTOCOL_VERSION,
@@ -46,3 +49,4 @@ pub use serial::{
     MockSerialTransport, NativeSerialTransport, SerialPortHandle, SerialPortInfoRecord,
     SerialTransport,
 };
+pub use web::{generate_token, start_web_server, WebServerHandle, ACTION_WHITELIST};

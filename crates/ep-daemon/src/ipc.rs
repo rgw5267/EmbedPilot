@@ -455,6 +455,7 @@ struct ServerState {
     pid: u32,
     endpoint: String,
     shutdown: Arc<AtomicBool>,
+    web_slot: Arc<Mutex<Option<crate::web::WebServerHandle>>>,
 }
 
 /// Handle to a running daemon IPC server (used both by `daemon run` and tests).
@@ -464,6 +465,7 @@ pub struct RunningDaemonServer {
     pid: u32,
     shutdown: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
+    web_slot: Arc<Mutex<Option<crate::web::WebServerHandle>>>,
 }
 
 impl RunningDaemonServer {
@@ -482,12 +484,30 @@ impl RunningDaemonServer {
         let pid = std::process::id();
         let endpoint = endpoint_display(&config.pipe_name);
         let shutdown = Arc::new(AtomicBool::new(false));
+        let daemon_arc = Arc::new(Mutex::new(config.daemon));
+        let (web_enabled, web_port) = {
+            let d = daemon_arc.lock().unwrap_or_else(|p| p.into_inner());
+            (d.web_enabled, d.web_port)
+        };
+        let web_slot: Arc<Mutex<Option<crate::web::WebServerHandle>>> = Arc::new(Mutex::new(None));
+        if web_enabled {
+            match crate::web::ensure_web_server(&daemon_arc, &web_slot, Some(web_port)) {
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "embedpilot daemon warning: 启动 Web GUI 服务失败（不影响 IPC）：{}",
+                        err.message
+                    );
+                }
+            }
+        }
         let state = Arc::new(ServerState {
-            daemon: Arc::new(Mutex::new(config.daemon)),
+            daemon: daemon_arc,
             started_at_ms: now_unix_ms(),
             pid,
             endpoint: endpoint.clone(),
             shutdown: Arc::clone(&shutdown),
+            web_slot: Arc::clone(&web_slot),
         });
 
         let loop_state = Arc::clone(&state);
@@ -512,6 +532,10 @@ impl RunningDaemonServer {
             if let Ok(mut daemon) = loop_state.daemon.lock() {
                 daemon.shutdown();
             }
+            // Close Web listener & all WS client sockets promptly on daemon shutdown.
+            if let Ok(mut slot) = loop_state.web_slot.lock() {
+                slot.take();
+            }
         });
 
         Ok(Self {
@@ -520,6 +544,7 @@ impl RunningDaemonServer {
             pid,
             shutdown,
             join: Some(join),
+            web_slot,
         })
     }
 
@@ -558,6 +583,16 @@ impl RunningDaemonServer {
 impl Drop for RunningDaemonServer {
     fn drop(&mut self) {
         self.signal_and_join();
+        // Ensure Web accept + worker threads and listening socket are closed before drop returns.
+        if let Ok(mut guard) = self.state_web_slot().lock() {
+            guard.take();
+        }
+    }
+}
+
+impl RunningDaemonServer {
+    fn state_web_slot(&self) -> Arc<Mutex<Option<crate::web::WebServerHandle>>> {
+        Arc::clone(&self.web_slot)
     }
 }
 
@@ -784,8 +819,13 @@ fn dispatch(
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| "local".to_owned());
-            (d.audit_logger(), sid, ps, bk)
+            (d.audit_logger(), sid.clone(), ps, bk)
         };
+        if matches!(method, "halt" | "run" | "step" | "reset" | "state") && !session_id.is_empty() {
+            if let Ok(d) = state.daemon.lock() {
+                d.publish_session_event(&ep_core::SessionId::new(session_id.clone()), method);
+            }
+        }
         let safety_level = crate::audit::classify_rpc_safety(method, &params);
         let opts_val = params.get("opts").unwrap_or(&params);
         let confirmed = opts_val
@@ -836,6 +876,42 @@ fn dispatch_inner(
             "ok": true,
             "protocol_version": PROTOCOL_VERSION,
             "pid": state.pid,
+            "endpoint": state.endpoint,
+        }));
+    }
+    if method == "web_info" {
+        #[derive(Deserialize)]
+        struct WebInfoParams {
+            #[serde(default)]
+            start: bool,
+        }
+        let p: WebInfoParams =
+            serde_json::from_value(params).unwrap_or(WebInfoParams { start: false });
+        let already = state
+            .web_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|h| h.info()));
+        if let Some(info) = already {
+            let mut v = info;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("endpoint".to_owned(), json!(state.endpoint));
+            }
+            return Ok(v);
+        }
+        if p.start {
+            let mut info = crate::web::ensure_web_server(&state.daemon, &state.web_slot, None)?;
+            if let Some(obj) = info.as_object_mut() {
+                obj.insert("endpoint".to_owned(), json!(state.endpoint));
+            }
+            return Ok(info);
+        }
+        return Ok(json!({
+            "running": false,
+            "listen": "127.0.0.1",
+            "port": null,
+            "url": null,
+            "token": null,
             "endpoint": state.endpoint,
         }));
     }

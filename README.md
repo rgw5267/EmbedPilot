@@ -40,6 +40,33 @@ cargo run --bin embedpilot -- daemon stop --json
 
 daemon 生命周期：`embedpilot daemon start|status|stop|run`（`start` 幂等，`status` 报告活跃会话/租约/安全策略，`stop` 优雅断开并清理子进程）。
 
+### 2.1 Web GUI 使用（M5）
+
+Web GUI 内嵌在 `embedpilot` 二进制中（`web/index.html`、`app.js`、`style.css` 编译期内嵌），由 daemon 在回环地址 `127.0.0.1` 伺服，与 CLI 共享同一 daemon 会话、后端连接与探针租约（不另开 GDB Server、不直连探针）：
+
+```powershell
+# 自动拉起 daemon（若未运行）并打印带 #token= 的访问 URL
+embedpilot web
+embedpilot web --json
+
+# 用默认浏览器直接打开
+embedpilot web --open
+
+# 不需要 Web 时可在启动 daemon 时关闭（或设环境变量 EMBEDPILOT_NO_WEB=1）
+embedpilot --no-web daemon start
+# 随 daemon 一起关闭 Web 监听：
+embedpilot daemon stop
+```
+
+五个视图：
+- **概览与自检**：daemon 状态/运行时长、探针序列号/SWD/VTref、目标 Flash/RAM、Trace 能力徽章、活跃会话与租约表（点击选中会话）、L0–L4 防呆策略说明与 `doctor` 自检。
+- **实时曲线**：原生 `<canvas>` 多列曲线（拖拽框选放大、滚轮缩放、十字游标最近点 tooltip、图例显隐与 min/max/last），WS 实时推送 AI 或 GUI 发起的 `sample` 曲线批次，完成后自动加载 min/max 保峰降采样数据。
+- **日志台**：实时显示 `rtt stream` 文本分块与串口采集摘要、RTT 溢出/`NO_BLOCK_SKIP` 告警横幅、本地正则过滤与匹配计数、自动滚动与 5000 行上限裁剪。
+- **故障现场**：实时刷新 AI 或 GUI 发起的 `diagnose` 报告：故障横幅、寄存器逐位解码与 `valid_flags`、异常栈帧与对齐/RAM 校验、stacked PC/LR 源码行映射、调用栈、最多 3 条排序假设（一键复制命令）、SVD 地址反解与证据 JSON 下载。
+- **操作审计时间线**：实时推送每次 RPC / Web 动作的 JSONL 审计摘要（L0–L4 彩色徽章、确认标志、错误码高亮、会话/级别/拒绝过滤、暂停追加合并）。
+
+安全边界：仅监听 `127.0.0.1`；每次 daemon 启动生成新的 32 字节随机十六进制令牌放在 URL fragment `#token=`（不随 HTTP 请求发送）；所有 `/api/*` 与 `/ws` 校验 Bearer token 或 `?token=`；严格校验 `Host`/`Origin` 防 DNS rebinding 与 CSRF；`/api/action` 仅接受白名单动作（只读现场、运行控制、断点、采样/RTT 监听），不开放写内存、烧录、擦除。
+
 ## 3. 后端策略（2026-12-23 M1 拍板：免 WinUSB 优先）
 
 | `--backend` | 实现 | 驱动/工具策略 |

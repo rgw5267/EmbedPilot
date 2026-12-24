@@ -1017,6 +1017,38 @@ JSON 返回与退出码：
 
 const AUDIT_LIST_LONG: &str = AUDIT_LONG;
 
+const WEB_LONG: &str = r#"用途：
+  查询（并在需要时拉起）本地常驻 daemon 的内嵌 Web GUI 服务地址与一次性访问令牌（M5）。
+  Web 服务仅绑定 IPv4 回环地址 127.0.0.1（OS 分配空闲端口或 EMBEDPILOT_WEB_PORT 指定端口），与 CLI 共用同一个 daemon 会话、后端连接与探针租约。
+
+参数约束：
+  --open（可选）：使用系统默认浏览器打开返回的带 `#token=` URL（Windows 使用 `cmd /c start "" <url>`，macOS `open`，Linux `xdg-open`）。
+  --start（可选，兼容开关）：默认 `embedpilot web` 已会自动拉起 daemon 并确保 Web 监听已启动（通过内部 `web_info` RPC 幂等启动）。
+  全局 --pipe / --audit-dir / --json / --no-auto-daemon 同样生效：默认在 daemon 未运行时自动拉起后台 daemon；若后台 daemon 以 EMBEDPILOT_NO_WEB=1 运行且未指定 --start，则返回 running=false 提示。
+
+安全级别 / 与鉴权说明：
+  安全级别：L0（本机回环查询与观测控制台，无目标副作用；主动动作走 `/api/action` 白名单与 daemon 安全门）。
+  - 每次 daemon 启动生成独立的 32 字节安全随机十六进制令牌，不复用固定字符串。
+  - URL 形如 http://127.0.0.1:<port>/#token=<token>：令牌放在 `#` fragment 中，浏览器不会把 fragment 发送给 HTTP 服务器。
+  - 静态资源（/、/app.js、/style.css）允许无 token 加载；所有 /api/* 与 /ws 必须校验令牌（Bearer 头或 ?token=）。
+  - 校验 Host 仅允许 127.0.0.1/localhost 对应端口；Origin 必须与自身匹配，防止 DNS rebinding 与跨站 CSRF。
+  - Web GUI 与 CLI 共享同一 daemon 会话与探针租约，不另开 GDB Server；写内存/烧录/擦除不在 Web 动作白名单内。
+
+如何停止：
+  随 daemon 一起关闭：`embedpilot daemon stop`（或对应 `--pipe` 隔离端点的 `daemon stop`）。也可设置 `EMBEDPILOT_NO_WEB=1` 启动 daemon 以完全关闭 Web 监听。
+
+JSON 返回与退出码：
+  成功 exit 0。--json 返回 { running, url, listen, port, token? }（浏览器打开失败仅写 stderr warning，不影响返回 URL 与 exit 0）。
+  Web REST `/api/action` 响应约定：成功 HTTP 200 `{ ok: true, result: <daemon报告JSON> }`；业务失败（如 SESSION_NOT_FOUND、SESSION_BUSY、PROBE_BUSY）HTTP 200 `{ ok: false, error: { code, message, retryable, next_action, ... } }`；非白名单动作/非 JSON Content-Type 返回 HTTP 400；未授权返回 401；Origin/Host 拒绝返回 403。
+  daemon 未运行且禁用自动拉起、或 Web 被关闭且未加 --start 时返回明确错误或 running=false（退出码 0 表示查询成功但 running=false，或 DAEMON_UNAVAILABLE exit 2）。
+  退出码：0 成功；1 参数/用法错误；2 daemon/目标不可用；3 超时。
+
+示例：
+  embedpilot web --json
+  embedpilot web --open
+  embedpilot --pipe my-bench web --start --open
+"#;
+
 /// Top-level CLI arguments.
 #[derive(Parser, Debug)]
 #[command(
@@ -1111,6 +1143,10 @@ pub struct GlobalArgs {
     /// 禁用 CLI 自动拉起 daemon（测试用；也可用环境变量 EMBEDPILOT_NO_AUTO_DAEMON=1）
     #[arg(long, global = true)]
     pub no_auto_daemon: bool,
+
+    /// 禁用内嵌 Web GUI 服务（等价环境变量 EMBEDPILOT_NO_WEB=1；daemon run/start 时生效）
+    #[arg(long, global = true)]
+    pub no_web: bool,
 
     /// 预留长操作事件流格式，目前仅接受 ndjson
     #[arg(long, global = true, value_name = "FORMAT", value_parser = ["ndjson"])]
@@ -1238,9 +1274,23 @@ pub enum Commands {
     #[command(about = "查询 daemon 本地 JSONL 操作审计日志（L0 只读）", long_about = AUDIT_LONG)]
     Audit(AuditArgs),
 
+    /// 获取内嵌 Web GUI 的回环访问 URL（含 #token= 令牌），可选打开浏览器（L0）
+    #[command(about = "获取内嵌 Web GUI 的回环访问 URL（含 #token= 令牌），可选打开浏览器（L0）", long_about = WEB_LONG)]
+    Web(WebArgs),
+
     /// 管理常驻本地 daemon：start / status / stop / run
     #[command(about = "管理常驻本地 daemon：start / status / stop / run", long_about = DAEMON_LONG)]
     Daemon(DaemonArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct WebArgs {
+    /// 使用系统默认浏览器打开带 #token= 令牌的 Web GUI URL
+    #[arg(long)]
+    pub open: bool,
+    /// 若 daemon 以 EMBEDPILOT_NO_WEB=1 关闭 Web 启动，则通过 RPC 动态拉起 Web 服务
+    #[arg(long)]
+    pub start: bool,
 }
 
 #[derive(Args, Debug, Default)]
