@@ -229,6 +229,38 @@ fn doctor_fake_json_succeeds_with_structured_contract() {
 }
 
 #[test]
+fn doctor_probe_open_default_off_and_fake_reports_warning() {
+    let td = TestDaemon::start();
+    let help = td.run(&["doctor", "--help"]);
+    assert_exit(&help, 0);
+    assert!(text(&help.stdout).contains("--probe-open"));
+
+    let default_out = td.run(&["doctor", "--backend", "fake", "--json"]);
+    assert_exit(&default_out, 0);
+    let default_value = stdout_json(&default_out);
+    assert!(!default_value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|check| check["name"] == "probe_open"));
+
+    let probe_out = td.run(&["doctor", "--backend", "fake", "--probe-open", "--json"]);
+    assert_exit(&probe_out, 0);
+    let probe_value = stdout_json(&probe_out);
+    let probe_check = probe_value["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "probe_open")
+        .expect("probe_open check");
+    assert_eq!(probe_check["status"], "warn");
+    assert!(probe_check["detail"]
+        .as_str()
+        .unwrap()
+        .contains("jlink-gdb-server"));
+}
+
+#[test]
 fn doctor_environment_only_backends_and_tool_errors() {
     let td = TestDaemon::start();
     for backend in ["auto", "probe-rs"] {
@@ -243,9 +275,9 @@ fn doctor_environment_only_backends_and_tool_errors() {
         for name in [
             "fake_backend",
             "probe_rs_backend",
-            "jlink_gdb_server",
-            "jlink_exe",
-            "openocd",
+            "jlink_gdb_server_binary",
+            "jlink_exe_binary",
+            "openocd_binary",
             "driver_policy",
             "safety_policy",
         ] {

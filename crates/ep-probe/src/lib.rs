@@ -31,8 +31,9 @@ pub use fake::{
 };
 pub use gdbrsp::{GdbBreakKind, GdbMonitorResult, GdbRspClient, GdbStopReply, GdbSupported};
 pub use gdbserver::{
-    allocate_loopback_port, GdbServerLauncher, LaunchedGdbServer, ManagedServer, ServerSpec,
-    SupervisedGdbServerLauncher, SupervisedServer, LOOPBACK_BIND_HOST,
+    allocate_loopback_port, classify_jlink_startup_stage, GdbServerLauncher, JLinkStartupStage,
+    LaunchedGdbServer, ManagedServer, ServerFlavor, ServerSpec, SupervisedGdbServerLauncher,
+    SupervisedServer, LOOPBACK_BIND_HOST,
 };
 pub use jlink::{
     jlink_gdb_capabilities, JLinkConfig, JLinkExecOutcome, JLinkFlashExecutor,

@@ -205,6 +205,17 @@ impl OpenOcdBackend {
     }
 
     fn launch_server(&mut self, attach_only: bool) -> Result<ConnectInfo, ErrorInfo> {
+        let total_budget = self.config.rsp_timeout;
+        if total_budget.is_zero() {
+            return Err(ErrorInfo::timeout(
+                "OpenOCD 连接超时为 0 ms（剩余时间预算耗尽）",
+            ));
+        }
+        let ready_budget = if self.config.ready_timeout.is_zero() {
+            total_budget
+        } else {
+            self.config.ready_timeout.min(total_budget)
+        };
         let program = self.resolve_openocd()?;
         let port = allocate_loopback_port()?;
         fs::create_dir_all(&self.config.log_dir).map_err(|err| {
@@ -238,13 +249,13 @@ impl OpenOcdBackend {
         })?;
         let mut spec = ServerSpec::new(program, port, self.config.log_dir.clone(), "openocd");
         spec.args = vec!["-f".to_owned(), cfg_path.display().to_string()];
-        spec.ready_timeout = self.config.ready_timeout;
+        spec.ready_timeout = ready_budget;
         let launcher: Arc<dyn GdbServerLauncher> = self
             .config
             .launcher
             .clone()
             .unwrap_or_else(|| Arc::new(SupervisedGdbServerLauncher));
-        let launched = match launcher.launch(&spec, self.config.rsp_timeout) {
+        let launched = match launcher.launch(&spec, total_budget) {
             Ok(launched) => launched,
             Err(err) => {
                 let _ = fs::remove_file(&cfg_path);
@@ -418,6 +429,7 @@ impl ProbeBackend for OpenOcdBackend {
 
     fn set_timeout(&mut self, timeout: Duration) {
         self.config.rsp_timeout = timeout;
+        self.config.ready_timeout = timeout;
         self.session.session.set_timeout(timeout);
     }
 

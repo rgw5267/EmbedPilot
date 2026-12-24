@@ -1,3 +1,6 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -7,7 +10,8 @@ use ep_daemon::{
 };
 use ep_probe::{
     BackendFactory, BackendRegistry, EnumeratedProbe, EnumerationResult, FakeBackendFactory,
-    FakeConfig, ProbeDescriptor, ProbeEnumerator, ProbeFamily, ProbeSelector, ProbeTransport,
+    FakeConfig, JLinkConfig, JLinkGdbServerFactory, ProbeDescriptor, ProbeEnumerator, ProbeFamily,
+    ProbeSelector, ProbeTransport,
 };
 
 fn opts_with_session(id: &str) -> CallOptions {
@@ -277,9 +281,9 @@ fn doctor_auto_and_probe_rs_are_environment_only_without_hardware() {
         for check_name in [
             "fake_backend",
             "probe_rs_backend",
-            "jlink_gdb_server",
-            "jlink_exe",
-            "openocd",
+            "jlink_gdb_server_binary",
+            "jlink_exe_binary",
+            "openocd_binary",
             "driver_policy",
             "safety_policy",
         ] {
@@ -314,6 +318,103 @@ fn doctor_explicit_jlink_and_openocd_report_tool_not_found_or_succeed() {
             }
         }
     }
+}
+
+#[test]
+fn doctor_jlink_probe_open_is_default_off_and_reports_structured_fast_failure() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "embedpilot-doctor-probe-open-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::create_dir_all(&dir);
+    let marker: PathBuf = dir.join("launched.marker");
+    let script = dir.join(if cfg!(windows) {
+        "FakeJLinkGDBServerCL.cmd"
+    } else {
+        "fake-jlink-gdbserver.sh"
+    });
+    #[cfg(windows)]
+    {
+        fs::write(
+            &script,
+            format!(
+                "@echo launched > \"{}\"\r\n@echo Could not select J-Link with specified S/N (69745445). 1>&2\r\n@exit /b 1\r\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+    }
+    #[cfg(not(windows))]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho launched > '{}'\necho 'Could not select J-Link with specified S/N (69745445).' >&2\nexit 1\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+    }
+    let config = JLinkConfig {
+        gdb_server_path: Some(script),
+        log_dir: dir.join("logs"),
+        ready_timeout: Duration::from_secs(2),
+        rsp_timeout: Duration::from_secs(2),
+        ..JLinkConfig::default()
+    };
+    let mut registry = BackendRegistry::new();
+    registry.register(Box::new(FakeBackendFactory::new()));
+    registry.register(Box::new(JLinkGdbServerFactory::with_config(config)));
+    let mut daemon = Daemon::with_registry(registry).with_enumerator(Arc::new(MockEnumerator {
+        probes: vec![],
+        warning: Some("mock 枚举：0 个探针（测试）".to_owned()),
+    }));
+
+    // Default doctor (no --probe-open) must not launch the GDB server script.
+    let report = daemon
+        .doctor(BackendKind::Auto, &CallOptions::default())
+        .expect("auto doctor should be environment-only");
+    assert!(
+        !marker.exists(),
+        "default doctor must not start GDB server / open USB"
+    );
+    assert!(report
+        .checks
+        .iter()
+        .any(|check| check.name == "jlink_gdb_server_binary"));
+
+    for backend in [BackendKind::JLinkGdbServer, BackendKind::Auto] {
+        let opts = CallOptions::default()
+            .probe(Some("jlink:000069745445".to_owned()))
+            .timeout(Duration::from_secs(2))
+            .probe_open(true);
+        let err = daemon
+            .doctor(backend, &opts)
+            .expect_err("fake J-Link fast-exit must return structured error");
+        assert_eq!(err.code, "PROBE_NOT_FOUND", "backend={backend:?} err={err}");
+        assert_eq!(err.category, ErrorCategory::Probe);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.retryable);
+        assert!(
+            err.message
+                .contains("Could not select J-Link with specified S/N (69745445)."),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("阶段 = 连接 J-Link USB 探针"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("doctor"), "{}", err.next_action);
+    }
+    let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]

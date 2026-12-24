@@ -37,7 +37,7 @@
   - 连接：SWD 速率设置、目标电压检查（<1500mV → `TARGET_VOLTAGE_LOW`）、halt/reset-and-halt、复位后 PC 校验（`RESET_PC_INVALID`，含重 halt 自愈）；核心/内存/断点/SCS 故障寄存器/异常帧读写；Flash 下载+校验+擦除，无 Flash 算法时结构化报错不假装成功。
   - GD32F303VE Flash 算法来源：优先 probe-rs 内置目标；否则通过 `EMBEDPILOT_PROBE_RS_TARGET_YAML` 提供由 `GD32F30x_DFP` 导出的 target YAML（含 `GD32F30x_512.FLM`）。
   - J-Link 官方驱动红线：selector `jlink:<SN>` 或枚举到 J-Link 路由到 `probe-rs` 时在 open/resolve 阶段即返回 `DRIVER_MISMATCH`（exit2），`next_action` 指向 `--backend jlink-gdb-server`，绝不自动切换 WinUSB。
-- `JLinkGdbServerBackend`（`jlink-gdb-server`）：托管 `JLinkGDBServerCL.exe`（参数：`-device <part> -if SWD -speed <khz> -port <dynamic> -nogui -silent -localhostonly [-SelectEmuBySN <SN>] [-noreset]`）。
+- `JLinkGdbServerBackend`（`jlink-gdb-server`）：托管 `JLinkGDBServerCL.exe`（参数：`-device <part> -if SWD -speed <khz> -port <dynamic> -nogui -silent -localhostonly [-timeout <ms>] [-USB <十进制SN>] [-noreset]`；首次 HIL 实测后将 `-SelectEmuBySN` 修正为 `-USB`，详见文末“首次 HIL 实测发现与修复记录”）。
   - 工具发现：`EMBEDPILOT_JLINK_GDB_SERVER` / `EMBEDPILOT_JLINK_EXE` → PATH → 常见 SEGGER 安装目录；缺失返回 `TOOL_NOT_FOUND`（exit2）+ 安装提示（本机发现 `C:\Program Files\SEGGER\JLink_V846\...`）。
 - `OpenOcdBackend`（`openocd`）：临时 cfg（`adapter driver`、`transport select swd`、`adapter speed`、`adapter serial`、`swd newdap`、`cortex_m`、`bindto 127.0.0.1`、动态 `gdb_port`、`telnet_port disabled`、`tcl_port disabled`），复用 `GdbServerSession`；断开/退出删除临时 cfg。通用 cfg 不启用 Flash bank，故 `flash_program=false` 且烧录/擦除返回 `UNSUPPORTED_CAPABILITY`。
 - 路由 `auto`：CMSIS-DAP → `probe-rs`；J-Link → `jlink-gdb-server`；ST-Link/兜底 → `openocd`；支持 `cmsisdap:` / `jlink:` / `stlink:` / `openocd:` 前缀与序列号匹配。
@@ -110,7 +110,7 @@
 ### B. 探测与路由
 - [ ] CMSIS-DAP v1（HID）真机：`doctor` 枚举到（VID/PID/SN/transport=hid/v1）；`connect --backend probe-rs --probe cmsisdap:<SN>` 成功并 halt。
 - [ ] CMSIS-DAP v2（Bulk）真机：同 SN 同时暴露 v1/v2 时自动/显式选择 v2 Bulk；`connect` 成功。
-- [ ] J-Link 真机：`connect --backend jlink-gdb-server --probe jlink:<SN> --json` 启动 `JLinkGDBServerCL.exe`（`-localhostonly -SelectEmuBySN <SN>`），GDB Server 日志落盘，仅监听 127.0.0.1 动态端口。
+- [ ] J-Link 真机：`connect --backend jlink-gdb-server --probe jlink:<十进制SN> --json` 启动 `JLinkGDBServerCL.exe`（`-localhostonly -USB <十进制SN>`，`-timeout <ms>` 由预算传入；不再传 `-SelectEmuBySN`），GDB Server 日志落盘，仅监听 127.0.0.1 动态端口；可先用 `doctor --backend jlink-gdb-server --probe-open --json` 做有硬超时的启动探测。
 - [ ] 把 J-Link selector 传给 `--backend probe-rs` 得到 `DRIVER_MISMATCH`（exit2，next_action 指向 `jlink-gdb-server`），不会触碰驱动。
 - [ ] `--backend auto` 分别接 J-Link / CMSIS-DAP / ST-Link 验证路由；0 探针返回 `PROBE_NOT_FOUND`。
 - [ ] `--attach-only`：JLink 参数带 `-noreset`，不擦 Flash、不自动复位，保留当前 PC。
@@ -146,3 +146,15 @@
 - [ ] 记录各探针序列号/固件版本、`JLinkGDBServerCL.exe`/`JLink.exe`/probe-rs/OpenOCD 版本、Windows 驱动类型（官方驱动/厂商驱动）。
 - [ ] 保存 `doctor --json`、J-Link 烧录日志、失败注入命令的 JSON 输出（含 ErrorInfo）作为 HIL 证据。
 - [ ] 将 HIL 结果、发现的问题与所需后续修复（如 GD32F30x target YAML 细节）回填到后续里程碑计划。
+
+## 8. 首次 HIL 实测发现与修复记录
+
+- 实测环境：Windows 本机，J-Link V9.3 Plus（USB 序列号字符串 `000069745445`），SEGGER J-Link Software V8.46（`C:\Program Files\SEGGER\JLink_V846\`），目标板 GD32F303VE。
+- **USB 探针假死（阶段区分）**：实测探针 USB 端点假死时，官方 `JLink.exe` 与 `JLinkGDBServerCL.exe` 均卡在 `Connecting to J-Link...`（超过 45s 不动，Ctrl-C 无效，属内核 USB IOCTL 阻塞，需拔插 USB 复位探针）。此类卡死发生在 **连接 J-Link USB 探针** 阶段，尚未出现 `J-Link is connected`；与之相对，若日志已出现 `J-Link is connected` 后停在 `Connecting to target...`/电压检查，则属于 **连接目标板（SWD/供电/接线）** 阶段。修复后启动超时会解析 GDB Server 日志并返回阶段化错误：
+  - 阶段 = 连接 J-Link USB 探针：`PROBE_CONNECT_TIMEOUT`（`category=timeout`，exit 3，`retryable=true`），`next_action` 提示检查探针 USB 占用、拔插 USB/换线、确认官方驱动并用 `doctor --probe-open` 探测。
+  - 阶段 = 连接目标板（SWD/供电/接线）：`TARGET_CONNECT_TIMEOUT`（`category=timeout`，exit 3，`retryable=true`），`next_action` 提示检查供电 VTref、SWDIO/SWCLK/GND 接线与器件型号。
+- **`JLinkGDBServerCL.exe` 参数修正（`-SelectEmuBySN` → `-USB <十进制SN>`）**：SEGGER V8.46 实测对 `-SelectEmuBySN <SN>` 输出 `WARNING: Unknown command line parameter -SelectEmuBySN found.` / `WARNING: Unknown command line parameter <SN> found.`；对 `JLinkGDBServerCL.exe` 二进制字符串核查确认选探针参数为 `-USB`（程序字符串 `Select connection via USB (+ serial number of J-Link) %d`），传不存在的 S/N 会立即报 `Could not select J-Link with specified S/N (<SN>).` 并退出。现已改为仅传入十进制整数（去掉前导零，如 `000069745445` → `-USB 69745445`）；非纯数字序列号在 `open`/参数构建阶段返回 `INVALID_ARGUMENT`（exit 1）而不传非法参数。`JLink.exe` Commander 脚本里的 `SelectEmuBySN <SN>` 保持不变。
+- **目标连接超时参数**：在 `JLinkGDBServerCL.exe` 二进制字符串与 SEGGER ReleaseNotes 中核实存在 `-timeout` / `-notimeout` 选项（`Target connection timeout` 默认 0 ms = 无限；`-timeout` 接收毫秒数字）。现启动参数从连接预算传入 `-timeout <ms>`，并由监督器硬超时兜底强制结束子进程。
+- **超时预算传递**：此前 `daemon connect` 只把 `opts.timeout` 用于前置/事后检查，`JLinkGdbServerBackend::set_timeout` 仅更新 `rsp_timeout`，`spawn_and_wait_ready` 仍使用写死的 10s `ready_timeout`。现 `daemon connect` 计算剩余预算并透传 `set_timeout`，J-Link/OpenOCD 后端同步更新 `ready_timeout` 与 `rsp_timeout`，`JLinkGDBServerCL.exe` 启动等待与 `-timeout` 均取预算内合理值；单测可注入毫秒级短超时。
+- **快速失败原因透传**：对 `Could not select J-Link...` 快速退出场景补充单测，返回 `PROBE_NOT_FOUND`（exit 2，`retryable=true`）并在 `message` 中原样透传 `Could not select J-Link with specified S/N (...)` 与阶段提示，不再误报通用 `TIMEOUT`。
+- **`doctor` 表述与 `--probe-open`**：工具检查项更名为 `jlink_gdb_server_binary` / `jlink_exe_binary` / `openocd_binary`，detail 明确仅表示二进制/工具可用性，不暗示探针硬件或目标已连通；显式 `doctor --backend jlink-gdb-server` 不再输出误导性的 `connect` Pass，改为 `probe_open` Warn（默认未探测）。新增可选 `doctor --probe-open`（默认关闭）：仅在 `--backend jlink-gdb-server`（或 `auto`）时以受 `--timeout` 约束的独立子进程启动一次 `JLinkGDBServerCL.exe` 探测（透传 `-noreset`），结束时强制清理进程树（绝不泄漏），失败返回结构化 JSON 与对应退出码（如 `PROBE_CONNECT_TIMEOUT`/`TARGET_CONNECT_TIMEOUT` exit 3、`PROBE_NOT_FOUND` exit 2）。

@@ -46,7 +46,7 @@ const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固�
   1  用法/参数错误（含未知命令、缺失必填参数、非法数值）
   2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / 内存越界 / 目标运行中；
      未到里程碑的占位命令仍返回 BACKEND_UNIMPLEMENTED）
-  3  超时（TIMEOUT）
+  3  超时（TIMEOUT / PROBE_CONNECT_TIMEOUT / TARGET_CONNECT_TIMEOUT）
   4  被安全策略拒绝或需要确认（SAFETY_DENIED / CONFIRMATION_REQUIRED）
 
 安全分级：
@@ -78,29 +78,39 @@ const DOCTOR_LONG: &str = r#"用途：
   一键只读自检：报告当前后端信息、能力位图、目标内存映射与探针租约状态，并始终附带环境诊断（environment）：
   - fake 可用性（--backend fake 模拟器）
   - probe-rs 0.32.0 后端编译状态与探针枚举结果（无探针时正常列出 0 个，不 panic）
-  - JLinkGDBServerCL.exe 与 JLink.exe 查找结果/路径（按 EMBEDPILOT_JLINK_* -> PATH -> 常见安装目录；未安装给出安装提示）
-  - openocd 查找结果/路径（按 EMBEDPILOT_OPENOCD -> PATH；未安装给出安装提示）
+  - JLinkGDBServerCL.exe / JLink.exe / openocd 可执行文件查找结果（按 EMBEDPILOT_* / PATH / 常见安装目录）；
+    注意：这些 check（jlink_gdb_server_binary / jlink_exe_binary / openocd_binary）仅表示工具二进制可用性，
+    不表示 J-Link 探针硬件或目标板已连通（默认 doctor 不打开 USB、不启动真实 GDB Server）
   - J-Link 官方驱动 vs WinUSB 说明（只做检测与提示，绝不自动切换驱动）
   - 安全策略默认值（L2 --confirm、L3 默认拒绝 + --confirm-flash、L4 禁用）
 
 参数约束：
-  无命令专属参数；使用全局 --backend/--probe/--target/--session/--pipe/--timeout/--json。--timeout 0 返回超时（exit 3）。
-  --backend fake：执行 FakeBackend 打开/连接/能力查询（不占租约），checks 全通过。
-  --backend auto（或默认）：仅做主机环境自检，不要求探针或 SEGGER/OpenOCD 已安装，始终 exit 0。
+  命令专属参数：
+    --probe-open   默认关闭。仅对 --backend jlink-gdb-server（或 --backend auto）生效：以有硬超时（受 --timeout 限制）
+                   的独立子进程启动一次 JLinkGDBServerCL.exe 做启动探测，结束时强制清理子进程（绝不泄漏进程），
+                   不创建会话/租约、不执行烧录或复位（透传 -noreset）；失败返回结构化 JSON 与退出码
+                   （例如 PROBE_CONNECT_TIMEOUT / TARGET_CONNECT_TIMEOUT exit 3、PROBE_NOT_FOUND exit 2）。
+                   默认 doctor 不打开 USB、不启动真实 GDB Server。
+  全局参数：--backend/--probe/--target/--session/--pipe/--timeout/--json。--timeout 0 返回超时（exit 3）。
+  --backend fake：执行 FakeBackend 打开/连接/能力查询（不占租约），checks 全通过；--probe-open 仅给出 Warn 提示。
+  --backend auto（或默认）：默认仅做主机环境自检，不要求探针或 SEGGER/OpenOCD 已安装，始终 exit 0。
   --backend probe-rs：报告 probe-rs 编译与枚举结果，无探针时以 Warn 检查项报告 0 个探针，仍 exit 0。
   --backend jlink-gdb-server / --backend openocd：对应可执行文件缺失时返回结构化 TOOL_NOT_FOUND（exit 2）与安装指引。
 
 安全级别 / 目标状态：
-  L0（只读），不修改目标或 Fake 内存；doctor 不占用探针租约。
+  L0（只读），默认不打开 USB、不修改目标或 Fake 内存、不启动真实 GDB Server/OpenOCD，doctor 不占用探针租约；
+  仅在显式 --probe-open 时启动受硬超时约束的独立 GDB Server 探测子进程并在返回前强制清理。
 
 JSON 返回与退出码：
   成功 exit 0；--json 返回 { session_id, stop_id, backend, capabilities, target, checks, environment, evidence }。
-  工具缺失（显式指定 jlink-gdb-server/openocd 时）返回 TOOL_NOT_FOUND，exit 2；用法错 1；超时 3。
+  工具缺失（显式指定 jlink-gdb-server/openocd 时）返回 TOOL_NOT_FOUND，exit 2；用法错 1；
+  超时 3（含 --probe-open 的 PROBE_CONNECT_TIMEOUT / TARGET_CONNECT_TIMEOUT）；--probe-open 快速失败 PROBE_NOT_FOUND exit 2。
 
 示例：
   embedpilot doctor --json
   embedpilot doctor --backend fake --json
   embedpilot doctor --backend jlink-gdb-server --json
+  embedpilot doctor --backend jlink-gdb-server --probe-open --timeout 10 --json
 "#;
 
 const CONNECT_LONG: &str = r#"用途：
@@ -847,9 +857,9 @@ impl From<BackendArg> for BackendKind {
 /// EmbedPilot P0 command surface (M0 skeleton).
 #[derive(Subcommand, Debug)]
 pub enum Commands {
-    /// 一键只读自检：后端信息、能力位图、目标参数与 Evidence（L0）
-    #[command(about = "一键只读自检：后端信息、能力位图、目标参数与 Evidence（L0）", long_about = DOCTOR_LONG)]
-    Doctor,
+    /// 一键只读自检：后端信息、能力位图、目标参数与 Evidence（L0；--probe-open 可选启动探测）
+    #[command(about = "一键只读自检：后端信息、能力位图、目标参数与 Evidence（L0；--probe-open 可选启动探测）", long_about = DOCTOR_LONG)]
+    Doctor(DoctorArgs),
 
     /// 建立会话、获取探针租约并将目标停机在复位向量（L1）
     #[command(about = "建立会话、获取探针租约并将目标停机在复位向量（L1）", long_about = CONNECT_LONG)]
@@ -930,6 +940,13 @@ pub enum Commands {
     /// 管理常驻本地 daemon：start / status / stop / run
     #[command(about = "管理常驻本地 daemon：start / status / stop / run", long_about = DAEMON_LONG)]
     Daemon(DaemonArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct DoctorArgs {
+    /// 以有硬超时的独立子进程执行一次 JLinkGDBServerCL.exe 启动探测（默认关闭；仅 jlink-gdb-server/auto）
+    #[arg(long)]
+    pub probe_open: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1357,11 +1374,30 @@ mod tests {
 
     #[test]
     fn cli_parses_global_args_before_and_after_subcommand() {
+        let cli = Cli::try_parse_from([
+            "embedpilot",
+            "doctor",
+            "--backend",
+            "jlink-gdb-server",
+            "--probe-open",
+            "--json",
+        ])
+        .unwrap();
+        assert!(cli.global.json);
+        assert_eq!(cli.global.backend, BackendArg::JLinkGdbServer);
+        match cli.command {
+            Commands::Doctor(args) => assert!(args.probe_open),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
         let cli =
             Cli::try_parse_from(["embedpilot", "doctor", "--backend", "fake", "--json"]).unwrap();
         assert!(cli.global.json);
         assert_eq!(cli.global.backend, BackendArg::Fake);
-        assert!(matches!(cli.command, Commands::Doctor));
+        match cli.command {
+            Commands::Doctor(args) => assert!(!args.probe_open),
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let cli = Cli::try_parse_from([
             "embedpilot",

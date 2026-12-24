@@ -26,6 +26,8 @@ pub mod codes {
     pub const BACKEND_UNIMPLEMENTED: &str = "BACKEND_UNIMPLEMENTED";
     pub const INVALID_ARGUMENT: &str = "INVALID_ARGUMENT";
     pub const TIMEOUT: &str = "TIMEOUT";
+    pub const PROBE_CONNECT_TIMEOUT: &str = "PROBE_CONNECT_TIMEOUT";
+    pub const TARGET_CONNECT_TIMEOUT: &str = "TARGET_CONNECT_TIMEOUT";
     pub const SAFETY_DENIED: &str = "SAFETY_DENIED";
     pub const CONFIRMATION_REQUIRED: &str = "CONFIRMATION_REQUIRED";
     pub const NOT_CONNECTED: &str = "NOT_CONNECTED";
@@ -225,6 +227,36 @@ impl ErrorInfo {
         Self::new(codes::TIMEOUT, ErrorCategory::Timeout, message)
             .retryable(true)
             .next_action("可适当增大 --timeout（秒）；超时后最多做一次状态查询与一次 disconnect/connect（M4 强制）")
+    }
+
+    /// Structured timeout while opening/selecting a USB debug probe (e.g.
+    /// `JLinkGDBServerCL.exe` stuck before `J-Link is connected`).
+    pub fn probe_connect_timeout(
+        message: impl Into<String>,
+        next_action: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            codes::PROBE_CONNECT_TIMEOUT,
+            ErrorCategory::Timeout,
+            message,
+        )
+        .retryable(true)
+        .next_action(next_action)
+    }
+
+    /// Structured timeout after the probe is connected but while connecting to
+    /// the target board (SWD/power/wiring stage).
+    pub fn target_connect_timeout(
+        message: impl Into<String>,
+        next_action: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            codes::TARGET_CONNECT_TIMEOUT,
+            ErrorCategory::Timeout,
+            message,
+        )
+        .retryable(true)
+        .next_action(next_action)
     }
 
     pub fn unsupported_capability(capability: &str) -> Self {
@@ -480,6 +512,22 @@ mod tests {
         assert_eq!(timeout.category, ErrorCategory::Timeout);
         assert_eq!(timeout.exit_code().as_i32(), 3);
         assert!(timeout.retryable);
+
+        let probe_timeout =
+            ErrorInfo::probe_connect_timeout("[阶段 = 连接 J-Link USB 探针] timeout", "check USB");
+        assert_eq!(probe_timeout.code, codes::PROBE_CONNECT_TIMEOUT);
+        assert_eq!(probe_timeout.category, ErrorCategory::Timeout);
+        assert_eq!(probe_timeout.exit_code().as_i32(), 3);
+        assert!(probe_timeout.retryable);
+
+        let target_timeout = ErrorInfo::target_connect_timeout(
+            "[阶段 = 连接目标板（SWD/供电/接线）] timeout",
+            "check SWD",
+        );
+        assert_eq!(target_timeout.code, codes::TARGET_CONNECT_TIMEOUT);
+        assert_eq!(target_timeout.category, ErrorCategory::Timeout);
+        assert_eq!(target_timeout.exit_code().as_i32(), 3);
+        assert!(target_timeout.retryable);
 
         let confirm = ErrorInfo::confirmation_required("write-memory", SafetyLevel::L2);
         assert_eq!(confirm.category, ErrorCategory::Safety);

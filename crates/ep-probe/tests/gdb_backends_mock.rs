@@ -53,12 +53,12 @@ fn jlink_backend_connect_control_memory_breakpoints_and_attach_only() {
     let factory = JLinkGdbServerFactory::with_config(config.clone());
     let mut backend = factory
         .open(&ProbeSelector {
-            serial: Some("jlink:JL-TEST".to_owned()),
+            serial: Some("jlink:000069745445".to_owned()),
             target_part: None,
         })
         .unwrap();
     assert_eq!(backend.backend_name(), "JLinkGdbServerBackend");
-    assert_eq!(backend.probe_serial(), Some("JL-TEST"));
+    assert_eq!(backend.probe_serial(), Some("000069745445"));
     assert!(backend.capabilities().flash_program);
     assert!(!backend.capabilities().trace.swo_itm);
 
@@ -81,12 +81,16 @@ fn jlink_backend_connect_control_memory_breakpoints_and_attach_only() {
     assert!(joined.contains("-nogui"), "{joined}");
     assert!(joined.contains("-silent"), "{joined}");
     assert!(joined.contains("-localhostonly"), "{joined}");
-    assert!(joined.contains("-SelectEmuBySN JL-TEST"), "{joined}");
+    assert!(joined.contains("-USB 69745445"), "{joined}");
+    assert!(!joined.contains("-SelectEmuBySN"), "{joined}");
+    assert!(joined.contains("-timeout 3000"), "{joined}");
     assert!(!joined.contains("-noreset"), "{joined}");
     assert!(!joined.contains("0.0.0.0"), "{joined}");
     assert_eq!(recs[0].log_stem, "jlink-gdbserver");
+    assert_eq!(recs[0].flavor, ep_probe::ServerFlavor::JLinkGdbServer);
     assert!(recs[0].port > 0);
     assert!(recs[0].ready_timeout <= Duration::from_secs(3));
+    assert!(recs[0].rsp_timeout <= Duration::from_secs(3));
 
     // Step: PC +2, stop generation increments.
     let step = backend.step().unwrap();
@@ -179,13 +183,16 @@ fn jlink_flash_coordinates_server_pause_official_script_and_restart() {
     let config = jlink_config(&dir, launcher.clone(), executor.clone());
     let mut backend = JLinkGdbServerFactory::with_config(config)
         .open(&ProbeSelector {
-            serial: Some("jlink:JL-1".to_owned()),
+            serial: Some("jlink:000069745445".to_owned()),
             target_part: None,
         })
         .unwrap();
     let connected = backend.connect().unwrap();
     assert_eq!(connected.stop.stop_id.get(), 1);
     assert_eq!(launcher.launch_count(), 1);
+    let launch = &launcher.records()[0];
+    assert!(launch.args.join(" ").contains("-USB 69745445"));
+    assert!(!launch.args.iter().any(|arg| arg == "-SelectEmuBySN"));
 
     let request = flash_request(&firmware_path);
     let result = backend.flash_program(&request).unwrap();
@@ -208,7 +215,9 @@ fn jlink_flash_coordinates_server_pause_official_script_and_restart() {
     assert!(script.contains("device GD32F303VE"), "{script}");
     assert!(script.contains("si SWD"), "{script}");
     assert!(script.contains("speed 4000"), "{script}");
-    assert!(script.contains("SelectEmuBySN JL-1"), "{script}");
+    // Commander scripts (JLink.exe) keep `SelectEmuBySN`; only the GDB server
+    // launch uses `-USB <decimal>`.
+    assert!(script.contains("SelectEmuBySN 000069745445"), "{script}");
     assert!(
         script.contains(&format!("loadfile \"{escaped_path}\" 0x08000000")),
         "{script}"
@@ -357,6 +366,91 @@ fn jlink_backend_reports_abnormal_gdb_server_exit() {
     assert_eq!(err.exit_code().as_i32(), 2);
     assert!(err.retryable);
     drop(backend);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jlink_backend_propagates_timeout_budget_and_probe_open_cleans_up() {
+    let dir = temp_test_dir("jlink-budget");
+    let launcher = MockLauncher::new(MockServerConfig::default());
+    let executor = MockFlashExecutor::new(MockFlashMode::Success);
+    let config = jlink_config(&dir, launcher.clone(), executor);
+    let factory = JLinkGdbServerFactory::with_config(config);
+    let mut backend = factory
+        .open(&ProbeSelector {
+            serial: Some("jlink:000069745445".to_owned()),
+            target_part: None,
+        })
+        .unwrap();
+
+    let probe_budget = Duration::from_millis(1500);
+    let summary = backend.probe_open(probe_budget).unwrap();
+    assert!(summary.contains("硬超时=1500 ms"), "{summary}");
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 1);
+    assert_eq!(recs[0].flavor, ep_probe::ServerFlavor::JLinkGdbServer);
+    assert_eq!(recs[0].ready_timeout, probe_budget);
+    assert_eq!(recs[0].rsp_timeout, probe_budget);
+    let joined = recs[0].args.join(" ");
+    assert!(joined.contains("-USB 69745445"), "{joined}");
+    assert!(joined.contains("-timeout 1500"), "{joined}");
+    assert!(joined.contains("-noreset"), "{joined}");
+    assert!(!joined.contains("-SelectEmuBySN"), "{joined}");
+    // probe_open must unconditionally stop the child process before returning.
+    assert!(recs[0].server_stopped.load(Ordering::SeqCst));
+    assert!(!recs[0].server_alive.load(Ordering::SeqCst));
+
+    let connect_budget = Duration::from_millis(2200);
+    backend.set_timeout(connect_budget);
+    backend.connect().unwrap();
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 2);
+    assert_eq!(recs[1].flavor, ep_probe::ServerFlavor::JLinkGdbServer);
+    assert_eq!(recs[1].ready_timeout, connect_budget);
+    assert!(recs[1].rsp_timeout <= connect_budget);
+    let joined = recs[1].args.join(" ");
+    assert!(joined.contains("-USB 69745445"), "{joined}");
+    assert!(joined.contains("-timeout 2200"), "{joined}");
+    assert!(!joined.contains("-SelectEmuBySN"), "{joined}");
+    assert!(!joined.contains("-noreset"), "{joined}");
+    backend.disconnect().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jlink_backend_without_selector_omits_usb_and_commander_script_select_emubysn() {
+    let dir = temp_test_dir("jlink-no-serial");
+    let firmware_path = dir.join("app.bin");
+    fs::write(&firmware_path, [0xDE, 0xAD, 0xBE, 0xEF]).unwrap();
+    let launcher = MockLauncher::new(MockServerConfig::default());
+    let executor = MockFlashExecutor::new(MockFlashMode::Success);
+    let config = jlink_config(&dir, launcher.clone(), executor.clone());
+    let mut backend = JLinkGdbServerFactory::with_config(config)
+        .open(&ProbeSelector::default())
+        .unwrap();
+    backend.connect().unwrap();
+    let recs = launcher.records();
+    let joined = recs[0].args.join(" ");
+    assert!(!joined.contains("-USB"), "{joined}");
+    assert!(!joined.contains("-SelectEmuBySN"), "{joined}");
+
+    backend
+        .flash_program(&flash_request(&firmware_path))
+        .unwrap();
+    let calls = executor.calls();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        !calls[0].script.contains("SelectEmuBySN"),
+        "no fabricated serial should be injected into Commander scripts:\n{}",
+        calls[0].script
+    );
+    // Post-flash server restart must also succeed without a fabricated -USB arg.
+    let recs = launcher.records();
+    assert_eq!(recs.len(), 2);
+    let restarted = recs[1].args.join(" ");
+    assert!(!restarted.contains("-USB"), "{restarted}");
+    assert!(!restarted.contains("-SelectEmuBySN"), "{restarted}");
+    backend.disconnect().unwrap();
     let _ = fs::remove_dir_all(&dir);
 }
 
