@@ -195,16 +195,49 @@ struct PeriphReadParams {
     opts: RpcOptions,
 }
 
+/// Normalize a daemon pipe name by trimming whitespace and stripping all leading
+/// Windows named-pipe prefixes (`\\.\pipe\` or `//./pipe/`, case-insensitive).
+///
+/// Unix domain socket absolute paths (starting with `/` but not `//./pipe/`) are
+/// preserved unchanged.
+pub fn normalize_pipe_name(input: &str) -> String {
+    // Besides canonical `\\.\pipe\` and `//./pipe/`, concatenating a prefix onto
+    // an already-prefixed name can leave boundary fragments such as `\.` + `pipe\`
+    // (in `\\.\pipe\\.\pipe\foo`) or `\\.\pipe/` (in `//./pipe/\\.\pipe/foo`).
+    const PREFIXES: [&str; 8] = [
+        r"\\.\pipe\",
+        r"\\.\pipe/",
+        "//./pipe/",
+        "//./pipe\\",
+        r"\.\pipe\",
+        r"\.\pipe/",
+        "/./pipe/",
+        "/./pipe\\",
+    ];
+    let mut rest = input.trim();
+    while let Some(prefix) = PREFIXES
+        .iter()
+        .find(|prefix| {
+            rest.get(..prefix.len())
+                .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+        })
+        .copied()
+    {
+        rest = &rest[prefix.len()..];
+    }
+    rest.to_owned()
+}
+
 /// Resolve the daemon pipe/socket name: explicit flag > `EMBEDPILOT_DAEMON_PIPE`
 /// > default per-user `embedpilot-<user>-<hash>`.
 pub fn resolve_pipe_name(explicit: Option<&str>) -> String {
     if let Some(name) = explicit.map(str::trim).filter(|name| !name.is_empty()) {
-        return name.to_owned();
+        return normalize_pipe_name(name);
     }
     if let Ok(name) = std::env::var("EMBEDPILOT_DAEMON_PIPE") {
         let trimmed = name.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_owned();
+            return normalize_pipe_name(trimmed);
         }
     }
     let user = std::env::var("USERNAME")
@@ -241,8 +274,7 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
 pub fn endpoint_display(pipe_name: &str) -> String {
     #[cfg(windows)]
     {
-        let cleaned = pipe_name.strip_prefix(r"\\.\pipe\").unwrap_or(pipe_name);
-        format!(r"\\.\pipe\{cleaned}")
+        format!(r"\\.\pipe\{}", normalize_pipe_name(pipe_name))
     }
     #[cfg(not(windows))]
     {
@@ -264,9 +296,7 @@ fn socket_name(pipe_name: &str) -> Result<interprocess::local_socket::Name<'stat
     #[cfg(windows)]
     {
         use interprocess::local_socket::{GenericNamespaced, ToNsName as _};
-        let cleaned = pipe_name.strip_prefix(r"\\.\pipe\").unwrap_or(pipe_name);
-        cleaned
-            .to_owned()
+        normalize_pipe_name(pipe_name)
             .to_ns_name::<GenericNamespaced>()
             .map_err(|err| {
                 ErrorInfo::new(
@@ -1191,6 +1221,8 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::time::Instant;
 
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
     fn unique_pipe(tag: &str) -> String {
         static SEQ: AtomicU64 = AtomicU64::new(1);
         format!(
@@ -1349,10 +1381,78 @@ mod tests {
 
     #[test]
     fn resolve_pipe_name_prefers_explicit_then_default() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_env = std::env::var("EMBEDPILOT_DAEMON_PIPE").ok();
+        std::env::remove_var("EMBEDPILOT_DAEMON_PIPE");
+
         assert_eq!(resolve_pipe_name(Some("explicit-pipe")), "explicit-pipe");
         let default = resolve_pipe_name(None);
         assert!(default.starts_with("embedpilot-"));
         assert!(default.contains('-'));
         assert!(endpoint_display("explicit-pipe").contains("explicit-pipe"));
+
+        if let Some(value) = prev_env {
+            std::env::set_var("EMBEDPILOT_DAEMON_PIPE", value);
+        }
+    }
+
+    #[test]
+    fn normalize_pipe_name_strips_repeated_and_mixed_prefixes() {
+        for (input, expected) in [
+            (r"\\.\pipe\foo", "foo"),
+            (r"\\.\pipe\\.\pipe\foo", "foo"),
+            ("//./pipe/foo", "foo"),
+            (r"\\.\PIPE\foo", "foo"),
+            ("//./pipe/\\\\.\\pipe/foo", "foo"),
+            (r"\\.\pipe//./pipe/foo", "foo"),
+            (r"//./PIPE/\\.\PiPe/foo", "foo"),
+            (
+                r"  \\.\pipe\\.\PIPE\embedpilot-test-1  ",
+                "embedpilot-test-1",
+            ),
+            ("embedpilot-test-1", "embedpilot-test-1"),
+            ("/tmp/embedpilot-test.sock", "/tmp/embedpilot-test.sock"),
+            ("//server/share/foo", "//server/share/foo"),
+        ] {
+            assert_eq!(normalize_pipe_name(input), expected, "input: {input:?}");
+        }
+
+        #[cfg(windows)]
+        for input in [
+            r"\\.\pipe\foo",
+            r"\\.\pipe\\.\pipe\foo",
+            "//./pipe/foo",
+            r"\\.\PIPE\foo",
+        ] {
+            assert_eq!(endpoint_display(input), r"\\.\pipe\foo");
+        }
+        #[cfg(windows)]
+        assert_eq!(
+            endpoint_display(r"\\.\pipe\\.\pipe\embedpilot-test-1"),
+            r"\\.\pipe\embedpilot-test-1"
+        );
+    }
+
+    #[test]
+    fn resolve_pipe_name_normalizes_explicit_and_env_consistently() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let prev_env = std::env::var("EMBEDPILOT_DAEMON_PIPE").ok();
+
+        std::env::remove_var("EMBEDPILOT_DAEMON_PIPE");
+        let from_explicit = resolve_pipe_name(Some(r"\\.\pipe\foo"));
+        assert_eq!(from_explicit, "foo");
+
+        std::env::set_var("EMBEDPILOT_DAEMON_PIPE", r"\\.\pipe\foo");
+        let from_env = resolve_pipe_name(None);
+        assert_eq!(from_env, from_explicit);
+        assert_eq!(from_env, "foo");
+
+        std::env::set_var("EMBEDPILOT_DAEMON_PIPE", "unused");
+        assert_eq!(resolve_pipe_name(Some(r"//./pipe/foo")), "foo");
+
+        match prev_env {
+            Some(value) => std::env::set_var("EMBEDPILOT_DAEMON_PIPE", value),
+            None => std::env::remove_var("EMBEDPILOT_DAEMON_PIPE"),
+        }
     }
 }
