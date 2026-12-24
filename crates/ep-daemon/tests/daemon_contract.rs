@@ -608,8 +608,18 @@ fn write_memory_is_gated_by_safety_and_flash_writes_are_l3() {
     let err = daemon
         .write_memory(BackendKind::Fake, 0x0800_0000, &[1], &opts)
         .unwrap_err();
-    assert_eq!(err.code, "SAFETY_DENIED");
-    assert_eq!(err.exit_code().as_i32(), 4);
+    assert_eq!(err.code, "MEMORY_OUT_OF_RANGE");
+    assert_eq!(err.exit_code().as_i32(), 2);
+    let err_oob = daemon
+        .write_memory(
+            BackendKind::Fake,
+            0x0800_0000,
+            &[1],
+            &opts.clone().confirm_flash(true),
+        )
+        .unwrap_err();
+    assert_eq!(err_oob.code, "MEMORY_OUT_OF_RANGE");
+    assert_eq!(err_oob.exit_code().as_i32(), 2);
 
     let err = daemon
         .flash_program(
@@ -662,12 +672,17 @@ fn write_memory_allowed_policy_writes_and_verifies_readback() {
     assert_eq!(read.data_hex.as_deref(), Some("deadbeef"));
     assert!(read.artifact.is_none());
 
-    // Flash addresses remain L3 even with runtime-write policy.
+    // Flash addresses are rejected by write-mem hard range gate even with confirm_flash (use flash command).
     let err = daemon
-        .write_memory(BackendKind::Fake, 0x0800_0800, &[0xAA], &opts)
+        .write_memory(
+            BackendKind::Fake,
+            0x0800_0800,
+            &[0xAA],
+            &opts.clone().confirm_flash(true),
+        )
         .unwrap_err();
-    assert_eq!(err.code, "SAFETY_DENIED");
-    assert_eq!(err.exit_code().as_i32(), 4);
+    assert_eq!(err.code, "MEMORY_OUT_OF_RANGE");
+    assert_eq!(err.exit_code().as_i32(), 2);
 }
 
 #[test]
@@ -893,27 +908,17 @@ fn m1_confirm_flags_gate_l2_and_l3_flash_paths() {
         .unwrap();
     assert_eq!(readback.data_hex.as_deref(), Some("01020304"));
 
-    // L3 Flash write remains denied with only --confirm.
+    // write-mem to Flash is rejected by hard RAM/periph window gate even with --confirm-flash.
+    let confirm_flash = base.clone().confirm_flash(true);
     let err = daemon
         .write_memory(BackendKind::Fake, 0x0800_0100, &[0xAA], &confirm_only)
         .unwrap_err();
-    assert_eq!(err.code, "SAFETY_DENIED");
-    assert_eq!(err.exit_code().as_i32(), 4);
-
-    // --confirm-flash allows L3 write-memory, flash, erase and chip-erase.
-    let confirm_flash = base.clone().confirm_flash(true);
-    let flash_write = daemon
+    assert_eq!(err.code, "MEMORY_OUT_OF_RANGE");
+    let err2 = daemon
         .write_memory(BackendKind::Fake, 0x0800_0100, &[0xAA], &confirm_flash)
-        .unwrap();
-    assert!(flash_write.verified);
-    assert_eq!(
-        daemon
-            .read_memory(BackendKind::Fake, 0x0800_0100, 1, &base)
-            .unwrap()
-            .data_hex
-            .as_deref(),
-        Some("aa")
-    );
+        .unwrap_err();
+    assert_eq!(err2.code, "MEMORY_OUT_OF_RANGE");
+    assert_eq!(err2.exit_code().as_i32(), 2);
 
     // Missing firmware file is a usage error (exit 1) after safety gate passes.
     let missing_path = dir.join("missing.bin").display().to_string();
@@ -982,9 +987,13 @@ fn m1_confirm_flags_gate_l2_and_l3_flash_paths() {
         .unwrap_err();
     assert_eq!(erase_denied.code, "SAFETY_DENIED");
 
-    let chip = daemon
+    let chip_only_flash = daemon
         .chip_erase(BackendKind::Fake, &confirm_flash)
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(chip_only_flash.exit_code().as_i32(), 4);
+    assert!(chip_only_flash.requires_confirmation);
+    let confirm_both = confirm_flash.clone().confirm_chip_erase(true);
+    let chip = daemon.chip_erase(BackendKind::Fake, &confirm_both).unwrap();
     assert!(chip.verified);
     assert!(chip.chip_erase);
     assert_eq!(

@@ -1,17 +1,21 @@
 //! EmbedPilot resident daemon layer (M1).
 
 pub mod artifact;
+pub mod audit;
 pub mod daemon;
 pub mod environment;
 pub mod ipc;
 pub mod lease;
 pub mod m3_ops;
+pub mod range;
+pub mod recovery;
 pub mod reports;
 pub mod rtt;
 pub mod serial;
 
 pub use artifact::ArtifactStore;
-pub use daemon::{CallOptions, Daemon, FakeHookParams, INLINE_READ_MAX_BYTES};
+pub use audit::{AuditEntry, AuditListReport, AuditLogger, AUDIT_ENV_DIR};
+pub use daemon::{CallOptions, Daemon, FakeHookParams, SharedBackend, INLINE_READ_MAX_BYTES};
 pub use ep_safety::{
     Action, SafetyAssessment, SafetyClassifier, SafetyDecision, SafetyLevel, SafetyPolicy,
 };
@@ -24,15 +28,18 @@ pub use m3_ops::{
     parse_hex_data, wait_task_status, BgTaskHandle, RttParams, SampleParams, SerialCaptureParams,
     SerialLeaseInfo, SerialWriteParams,
 };
+pub use range::{MAX_WRITE_MEM_BYTES, PERIPH_WRITE_BASE, PERIPH_WRITE_SIZE};
+pub use recovery::{is_transport_failure, RecoverySessionState, RecoveryTracker};
 pub use reports::{
-    BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport, DaemonStartReport,
-    DaemonStatusReport, DaemonStopReport, DiagnoseReport, DisconnectReport, DoctorCheck,
-    DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FaultSummary, FlashReport,
-    PeriphReadReport, PeriphRegisterValue, PlanReport, ProbeEnumerationSummary, ProbeInfo,
-    ReadMemoryReport, RttReadReport, RttStreamSummary, SafetyPolicySummary, SampleColumnStats,
-    SampleSummaryReport, SampleSymbolInfo, SerialCaptureReport, SerialListReport,
-    SerialWriteReport, SetBreakpointReport, StateReport, SvdGetReport, SvdListReport, SymbolReport,
-    TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo, WriteMemoryReport,
+    BreakPrecheck, BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport,
+    DaemonStartReport, DaemonStatusReport, DaemonStopReport, DiagnoseReport, DisconnectReport,
+    DoctorCheck, DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FaultSummary,
+    FlashReport, PeriphReadReport, PeriphRegisterValue, PlanReport, ProbeEnumerationSummary,
+    ProbeInfo, ReadMemoryReport, RttReadReport, RttStreamSummary, SafetyPolicySummary,
+    SampleColumnStats, SampleSummaryReport, SampleSymbolInfo, SerialCaptureReport,
+    SerialListReport, SerialWriteReport, SetBreakpointReport, StateReport, SvdGetReport,
+    SvdListReport, SymbolReport, TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo,
+    WriteMemoryReport,
 };
 pub use rtt::{RttCursorState, RttMode, RttReadOutcome, UpDescriptor};
 pub use serial::{

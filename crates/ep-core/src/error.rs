@@ -66,6 +66,8 @@ pub mod codes {
     pub const SERIAL_PORT_BUSY: &str = "SERIAL_PORT_BUSY";
     pub const SERIAL_PORT_ERROR: &str = "SERIAL_PORT_ERROR";
     pub const TASK_NOT_FOUND: &str = "TASK_NOT_FOUND";
+    pub const RECOVERY_EXHAUSTED: &str = "RECOVERY_EXHAUSTED";
+    pub const FLASH_RANGE_INVALID: &str = "FLASH_RANGE_INVALID";
 }
 
 /// Default guidance for unimplemented skeleton/placeholder paths.
@@ -238,7 +240,7 @@ impl ErrorInfo {
     pub fn timeout(message: impl Into<String>) -> Self {
         Self::new(codes::TIMEOUT, ErrorCategory::Timeout, message)
             .retryable(true)
-            .next_action("可适当增大 --timeout（秒）；超时后最多做一次状态查询与一次 disconnect/connect（M4 强制）")
+            .next_action("daemon 已执行有界自动恢复（最多 1 次探测 + 1 次重连）；若持续失败请检查探针供电/USB 接线，不要写外层重试循环")
     }
 
     /// Structured timeout while opening/selecting a USB debug probe (e.g.
@@ -376,11 +378,11 @@ impl ErrorInfo {
         Self::new(
             codes::CONFIRMATION_REQUIRED,
             ErrorCategory::Safety,
-            format!("动作 `{action}` 属 {level}，需要确认后执行"),
+            format!("动作 `{action}` 属 {level}，需要防呆显式确认后执行"),
         )
         .requires_confirmation(true)
         .next_action(
-            "先用 --dry-run 查看计划动作与安全分类；M1 中 L2 需显式加 --confirm 后重试，M4 将升级为绑定操作参数哈希的确认令牌",
+            "先用 --dry-run 查看计划动作与安全分类；确认属于任务预期的操作后，L2 补加 --confirm（全片擦除另需 --confirm-chip-erase）重试",
         )
     }
 
@@ -394,7 +396,30 @@ impl ErrorInfo {
             ),
         )
         .next_action(
-            "先用 --dry-run 预览计划动作与安全分类；M1 中 L3 默认拒绝、仅显式 --confirm-flash 高风险标志放行测试/HIL，L4 始终禁用；M4 升级为限位文件 + 人工确认令牌",
+            "先用 --dry-run 预览计划动作与安全分类；L3 Flash 烧录/范围擦除需显式 --confirm-flash，全片擦除需同时加 --confirm-flash --confirm-chip-erase，L4 始终禁用",
+        )
+    }
+
+    pub fn flash_range_invalid(address: u32, length: u64, detail: impl Into<String>) -> Self {
+        Self::new(
+            codes::FLASH_RANGE_INVALID,
+            ErrorCategory::Target,
+            format!("Flash 擦写范围越界：address=0x{address:08X}, length={length}（{}）", detail.into()),
+        )
+        .next_action(
+            "检查固件烧录起始地址与文件大小（或 erase --address/--length）是否完整落在目标 Flash 区间内（参考 doctor 输出的 target.flash_base / flash_size）",
+        )
+    }
+
+    pub fn recovery_exhausted() -> Self {
+        Self::new(
+            codes::RECOVERY_EXHAUSTED,
+            ErrorCategory::Probe,
+            "探针/GDB 会话自动恢复已达上限，已冻结后续目标访问以防重试风暴",
+        )
+        .retryable(false)
+        .next_action(
+            "自动恢复已达上限，请检查目标供电与 SWD 接线，必要时物理拔插 J-Link USB 后执行 disconnect 再重新 connect",
         )
     }
 

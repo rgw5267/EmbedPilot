@@ -201,7 +201,7 @@ fn rtt_stream_runs_in_background_and_daemon_stays_responsive_and_cancels() {
     );
     let server = RunningDaemonServer::start(DaemonServerConfig {
         pipe_name: pipe.clone(),
-        daemon: Daemon::with_artifact_dir(dir.join("ipc")),
+        daemon: Daemon::with_artifact_dir(dir.join("ipc")).with_audit_dir(dir.join("audit")),
     })
     .unwrap();
     let client = DaemonClient::new(&pipe);

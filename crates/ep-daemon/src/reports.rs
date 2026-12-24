@@ -90,6 +90,9 @@ pub struct SafetyPolicySummary {
     pub l3: String,
     pub l4: String,
     pub m1_flags: String,
+    /// M4 confirmation flags summary (anti-mistake switches, not auth tokens).
+    #[serde(default)]
+    pub confirm_flags: String,
 }
 
 /// Host environment diagnostics included in every `doctor` report.
@@ -352,6 +355,17 @@ pub struct EraseReport {
     pub evidence: Evidence,
 }
 
+/// Pre-flight diagnostics attached to `break set` (M4).
+/// Warnings/hints never block valid hardware breakpoints except explicit
+/// hardware-breakpoint limit overflow when software breakpoints are unsupported.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BreakPrecheck {
+    pub warnings: Vec<String>,
+    pub hints: Vec<String>,
+    pub elf_matches_target: Option<bool>,
+    pub in_code_section: Option<bool>,
+}
+
 /// Result of `embedpilot break set`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SetBreakpointReport {
@@ -359,6 +373,8 @@ pub struct SetBreakpointReport {
     pub stop_id: StopId,
     pub breakpoint: BreakpointInfo,
     pub breakpoints: Vec<u32>,
+    #[serde(default)]
+    pub precheck: BreakPrecheck,
     pub evidence: Evidence,
 }
 

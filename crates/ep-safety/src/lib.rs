@@ -11,9 +11,10 @@
 //! | L3 | Persistent destructive | deny |
 //! | L4 | Host escape | deny |
 //!
-//! The full limit-file parser/validator, confirmation token issuance/verification
-//! and audit log are implemented in M4. Until then, L2+ operations are never
-//! executed without an explicit allow policy constructed by tests or future config.
+//! The P0 (M4 simplified) safety model is anti-mistake protection (range checks,
+//! explicit `--confirm` / `--confirm-flash` / `--confirm-chip-erase` switches,
+//! bounded recovery and JSONL audit), not token-based authorization against a
+//! local shell-capable agent.
 
 use std::fmt;
 
@@ -150,7 +151,7 @@ impl Action {
 pub enum SafetyDecision {
     /// Allowed to proceed immediately.
     Allow,
-    /// Must carry a confirmation token bound to the action parameters (M4).
+    /// Must carry explicit confirmation (`--confirm` for L2).
     #[serde(rename = "requires_confirmation")]
     RequireConfirmation,
     /// Rejected by policy.
@@ -175,8 +176,8 @@ impl fmt::Display for SafetyDecision {
 
 /// Basic M0 policy table: how each safety level is treated.
 ///
-/// M4 will extend this with limit-file driven ranges, allowed device list and
-/// confirmation token validation. M0 defaults follow the documented table.
+/// M4 policy: L2 uses explicit `--confirm` anti-mistake confirmation, L3 uses
+/// `--confirm-flash` (chip erase also requires `--confirm-chip-erase`), L4 is denied.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SafetyPolicy {
     /// Whether L1 (halt/resume/step/reset/breakpoints/connect/disconnect) is allowed.
@@ -267,7 +268,10 @@ impl SafetyClassifier {
                 format!("{level}（{}）在默认策略下放行", level.label())
             }
             SafetyDecision::RequireConfirmation => {
-                format!("{level}（{}）需要绑定操作参数的确认令牌", level.label())
+                format!(
+                    "{level}（{}）需要显式防呆确认标志（--confirm）",
+                    level.label()
+                )
             }
             SafetyDecision::Deny => {
                 format!("{level}（{}）被安全策略拒绝", level.label())
