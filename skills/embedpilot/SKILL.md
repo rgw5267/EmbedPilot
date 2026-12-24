@@ -113,7 +113,17 @@ embedpilot diagnose --session bench1 --elf build/app.elf --svd GD32F30x_HD.svd -
 embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 ```
 - 必须先 `halt`（`diagnose` 在目标 running 时返回 `TARGET_RUNNING` exit 2）。
-- 读 `diagnosis.fault_location`（stacked PC→函数与源码行）、`diagnosis.hypotheses`（按证据排序，最多 3 条假设，每条含 `summary`、`confidence` 与建议的下一步命令）与 `fault_registers`（CFSR/HFSR/BFAR/MMFAR）。
+- 读 `diagnosis.fault_location`（stacked PC→函数与源码行）、`diagnosis.hypotheses`（按证据排序，CFSR 寄存器位假设在前，每条含 `summary`、`confidence` 与建议的下一步命令）与 `fault_registers`（CFSR/HFSR/BFAR/MMFAR）。
+- **FreeRTOS 故障任务关联**：若 ELF 检测到 FreeRTOS 且 `active_fault=true`，`diagnose` 会自动在 `diagnosis.rtos` 输出 `fault_task`（匹配方法 `psp_in_task_stack` / `exception_frame_sp_in_task_stack` / `current_tcb_fallback` 与置信度）；低栈余量时追加 `RTOS_STACK_LOW` 假设（排在 CFSR 位假设之后），普通 HardFault 定位与 `hypotheses` 字段保持向后兼容。
+- **任务水位与 ELF core 导出**（HardFault 定位与栈溢出排查利器）：
+  ```bash
+  embedpilot rtos tasks --session bench1 --elf build/app.elf --json
+  embedpilot rtos tasks --session bench1 --elf build/app.elf --halt --json
+  embedpilot core dump --session bench1 --elf build/app.elf --out crash.core --json
+  embedpilot core dump --session bench1 --elf build/app.elf --halt --out crash.core --json
+  ```
+  - `rtos tasks`：按 DWARF 动态偏移遍历就绪/延时/挂起链表，返回 `tasks[]`（`name/state/priority/stack_base/stack_size/stack_free_bytes`）。目标 running 未加 `--halt` 返回 `TARGET_RUNNING` exit 2（`--halt` 为短暂停机 L1，避免跨上下文撕裂）。`stack_free_bytes` 来自栈底 `0xA5` 填充扫描，代表历史峰值栈余量。
+  - `core dump`：导出 GDB ELF32 ARM `ET_CORE`（含 `PT_NOTE` 的 `NT_PRSTATUS` 寄存器与 SRAM `PT_LOAD`）并写同名 `.json` manifest（寄存器快照 + RTOS 任务摘要）。默认采整个目标 SRAM（如 64KiB）；单次自定义 `--address --length` 上限 16MiB，`--include-flash` 可加 Flash 段。同样遵循 running 无 `--halt` 拒绝与单 `stop_id` 纪律。
 - 所有证据以同一 `stop_id` 为准；若返回 `MIXED_STOP_STATE`（抓取期间目标状态变化），重新 `halt` 后再读。
 - 结合源码仓库阅读对应函数，做**最小范围**修复，不要顺手大改无关代码。
 
@@ -139,7 +149,9 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `step` | 单步；`--count <N>`（1..=100000） | L1 | `pc`, `stop_id` |
 | `reset` | 复位停机在复位向量 | L1 | `pc`, `stop_id` |
 | `state` | 同一 `stop_id` 现场摘要；配 `--elf`/`--svd`/`--depth` | L0（只读） | `registers`, `stack_trace`, `locals`, `elf_check`, `warnings` |
-| `diagnose` | HardFault 定位与排序假设；配 `--elf`/`--svd` | L0（需 halted） | `diagnosis.hypotheses`, `exception_frame`, `fault_registers` |
+| `diagnose` | HardFault 定位与排序假设；FreeRTOS 下附 `diagnosis.rtos` 故障任务；配 `--elf`/`--svd` | L0（需 halted） | `diagnosis.hypotheses`, `diagnosis.rtos`, `exception_frame` |
+| `rtos tasks` | 列 FreeRTOS 任务与栈水位；`--elf`（或会话 ELF）、`--halt` | L0（`--halt` 为 L1） | `tasks`, `task_count`, `detected`, `stop_id` |
+| `core dump` | 导出 ELF32 ARM core 与 `.json` manifest；`--out`、`--address`/`--length`、`--include-flash`、`--halt` | L0（`--halt` 为 L1） | `file`, `manifest_file`, `size_bytes`, `segments` |
 | `symbol` | 符号/地址反查源码行；`--elf` + `--name` 或 `--address`（二选一） | L0 | `symbol`, `location`, `function`, `elf_check` |
 | `svd list` / `svd get` | 离线查 SVD 外设/寄存器/位域；`--file`、`--peripheral`、`--register` | L0（离线） | `peripherals`, `registers`, `decoded` |
 | `periph` | 在线按 SVD 解码读外设；`--peripheral`、`--register`（或 `--raw-value` 离线解码） | L0（需 halted） | `registers[].raw_hex`, `registers[].decoded` |

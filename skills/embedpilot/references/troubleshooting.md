@@ -70,3 +70,20 @@
 - **OpenOCD 烧录报 `FLASH_TARGET_CFG_REQUIRED`**：显式加 `--openocd-target-cfg <name.cfg>`（或设 `EMBEDPILOT_OPENOCD_TARGET_CFG`）。注意 `GD32F30x` 不等于 `GD32F3x0`，也不要默认与 `stm32f1x.cfg` 混用（Flash 控制器参数有风险），EmbedPilot 不会替你盲猜。
 - **CH340 打开瞬间杂波**：`serial capture` 和 `serial write` 支持 `--ignore-first-ms <MS>`（默认 0），例如 `--ignore-first-ms 20` 丢弃前 20ms 字节，丢弃数量见 `ignored_prefix_bytes`，不计入 `bytes_read` 也不触发 `--until` 正则。
 - **SWD 速度偏高连不上目标**：`connect` 支持 `--speed <khz>`；`jlink-gdb-server` 初始连接遇到目标侧连接失败/超时会按严格递减序列（如 4000 -> 1000 -> 400）降速重试，USB 假死不会盲目降速。
+
+
+## 10. FreeRTOS 任务状态异常、栈水位低与 core dump 离线分析
+
+- **运行中读 RTOS 链表被拒绝（`TARGET_RUNNING` exit 2）**：
+  - `rtos tasks` 与 `core dump` 默认要求目标 halted 才能保证链表/栈不被调度器切换撕裂。运行中会返回 `TARGET_RUNNING`。
+  - 排查思路：显式先执行 `embedpilot halt --session <ID> --json` 再读（此时为纯 L0），或加 `--halt` 由 daemon 一次性先 halt 获取新 `stop_id` 再读取（审计记为 L1）。
+- **`rtos tasks` 返回 `detected=false` 或 `stack_size=null` / 水位异常**：
+  - 确认 `--elf` 指向当前运行固件且未 strip（带 `.debug_info` 的 `-g` 固件），并在 connect 时传过 `--elf` 或命令上显式带 `--elf`。若 Flash 与 ELF 不一致，看 `elf_matches_target` 是否为 `false`，先用 `flash --confirm-flash` 重烧匹配固件。
+  - `stack_size` 依赖 FreeRTOS `configRECORD_STACK_HIGH_ADDRESS=1` 生成的 TCB 字段 `pxEndOfStack`；若内核配置未开启该宏，解析器不会硬编码假设栈大小，`stack_size` 为 `null` 并仅用 `0xA5` 填充估算 `stack_free_bytes`。
+  - `stack_high_watermark_method="a5_fill_scan_bottom_written"` 或 `stack_free_bytes=0` 说明栈底历史上被写过（不代表此刻 SP 贴着栈底，而是历史峰值曾把 `0xA5` 覆盖到栈底附近），需要结合 `core dump` 中栈区间字节或增大任务栈深度进一步确认。
+- **HardFault 定位到任务但匹配方式不是 high confidence**：
+  - 查看 `diagnosis.rtos.match_method`：`psp_in_task_stack`（EXC_RETURN bit2=1 且异常帧基址落在任务栈区间，high）最可靠；`exception_frame_sp_in_task_stack`（MSP 异常栈帧/PSP 线索命中任务栈，medium）常见于 ISR 内故障；`current_tcb_fallback`（low）仅表示当前调度器 `pxCurrentTCB`，不保证异常发生时就在该任务。
+- **`core dump` 导出后怎么用**：
+  - 生成 `<out>`（标准 ELF32 ARM `ET_CORE`）与 `<out>.json`（寄存器、`stop_id`、段列表与 FreeRTOS 任务栈摘要）。
+  - 本机装有 `arm-none-eabi-gdb` 或 `gdb-multiarch` 时可离线打开：`<gdb> build/app.axf <out>`，再用 `info registers`、`x/64xw <stack_base>` 查看各任务栈。没有 GDB 时也可直接用 JSON manifest 中的 RTOS 栈地址 + `read-mem` 或 Python/ELF 工具检查 `.core` 内 `PT_LOAD` 字节。
+  - 若 `core dump` 中途遇到目标被外部复位/运行导致 `MIXED_STOP_STATE`，本次不会写出损坏的混合 core，重新 `halt` 后再导出即可。
