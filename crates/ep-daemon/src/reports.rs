@@ -6,6 +6,10 @@ use ep_core::{
 };
 use ep_probe::BreakpointInfo;
 use ep_safety::{Action, SafetyAssessment};
+use ep_target::{
+    AddressResolution, DecodedRegister, ElfMatchReport, FaultDiagnosis, InlineFrame,
+    PeripheralSummary, SourceLocation, StackTrace, SvdPeripheral, SvdRegister, Symbol, VarValue,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::lease::ProbeLease;
@@ -148,17 +152,46 @@ pub struct TargetControlReport {
     pub evidence: Evidence,
 }
 
+/// Compact fault summary embedded in `state` snapshots.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FaultSummary {
+    pub stop_id: StopId,
+    pub active_fault: bool,
+    pub exception_name: String,
+    pub exception_number: u16,
+    pub top_hypothesis_code: Option<String>,
+    pub top_hypothesis_summary: Option<String>,
+    pub hypotheses_count: usize,
+}
+
 /// Result of `embedpilot state`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateReport {
     pub session_id: SessionId,
     pub stop_id: StopId,
     pub state: TargetRunState,
+    pub run_state: TargetRunState,
     pub stop_reason: Option<StopReason>,
     pub registers: Option<CoreRegisters>,
     pub fault_registers: Option<FaultRegisters>,
     pub exception_frame: Option<ExceptionFrame>,
     pub breakpoints: Vec<u32>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(default)]
+    pub elf_path: Option<String>,
+    #[serde(default)]
+    pub svd_path: Option<String>,
+    #[serde(default)]
+    pub pc_resolution: Option<AddressResolution>,
+    #[serde(default)]
+    pub stack_trace: Option<StackTrace>,
+    #[serde(default)]
+    pub locals: Vec<VarValue>,
+    #[serde(default)]
+    pub fault_summary: Option<FaultSummary>,
+    #[serde(default)]
+    pub elf_check: Option<ElfMatchReport>,
     pub evidence: Evidence,
 }
 
@@ -168,13 +201,104 @@ pub struct DiagnoseReport {
     pub session_id: SessionId,
     pub stop_id: StopId,
     pub state: TargetRunState,
+    pub run_state: TargetRunState,
     pub stop_reason: Option<StopReason>,
     pub fault_detected: bool,
+    #[serde(default)]
+    pub active_fault: bool,
     pub fault_registers: FaultRegisters,
     pub exception_frame: Option<ExceptionFrame>,
     pub pc: Option<u32>,
     pub note: String,
+    #[serde(default)]
+    pub diagnosis: Option<FaultDiagnosis>,
+    #[serde(default)]
+    pub elf_path: Option<String>,
+    #[serde(default)]
+    pub svd_path: Option<String>,
+    #[serde(default)]
+    pub elf_check: Option<ElfMatchReport>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
     pub evidence: Evidence,
+}
+
+/// Result of offline `svd list`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvdListReport {
+    pub svd_file: String,
+    pub device_name: String,
+    pub filter: Option<String>,
+    pub peripheral_count: usize,
+    pub peripherals: Vec<PeripheralSummary>,
+}
+
+/// Result of offline `svd get`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SvdGetReport {
+    pub svd_file: String,
+    pub device_name: String,
+    pub peripheral: SvdPeripheral,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub register: Option<SvdRegister>,
+}
+
+/// Result of `symbol` lookup (offline or with session).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SymbolReport {
+    pub elf_path: String,
+    pub query: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol: Option<Symbol>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symbol_offset: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub function: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<SourceLocation>,
+    pub line_info_available: bool,
+    #[serde(default)]
+    pub inline_frames: Vec<InlineFrame>,
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<StopId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elf_check: Option<ElfMatchReport>,
+}
+
+/// One decoded peripheral register value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeriphRegisterValue {
+    pub name: String,
+    pub address: u32,
+    pub address_offset: u32,
+    pub raw_value: Option<u32>,
+    pub raw_hex: Option<String>,
+    pub decoded: Option<DecodedRegister>,
+    pub read_error: Option<String>,
+}
+
+/// Result of online `periph` read (or offline raw decode shape).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeriphReadReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<SessionId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_id: Option<StopId>,
+    pub svd_file: String,
+    pub peripheral: String,
+    pub base_address: u32,
+    pub registers: Vec<PeriphRegisterValue>,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
 }
 
 /// Result of `embedpilot read-mem`.

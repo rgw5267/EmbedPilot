@@ -67,6 +67,15 @@ pub struct RpcOptions {
     /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
     #[serde(default)]
     pub probe_open: bool,
+    /// Optional ELF/AXF/OUT firmware path for symbols/DWARF/flash comparison.
+    #[serde(default)]
+    pub elf: Option<String>,
+    /// Optional CMSIS-SVD path.
+    #[serde(default)]
+    pub svd: Option<String>,
+    /// Variable expansion depth (default 3, max 5).
+    #[serde(default)]
+    pub depth: Option<u8>,
 }
 
 impl RpcOptions {
@@ -85,6 +94,9 @@ impl RpcOptions {
             .confirm(self.confirm)
             .confirm_flash(self.confirm_flash)
             .probe_open(self.probe_open)
+            .elf(self.elf.clone())
+            .svd(self.svd.clone())
+            .depth(self.depth)
     }
 }
 
@@ -157,6 +169,24 @@ struct PlanParams {
     command: String,
     action: Action,
     session: Option<SessionId>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct SymbolParams {
+    backend: BackendKind,
+    name: Option<String>,
+    address: Option<u32>,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct PeriphReadParams {
+    backend: BackendKind,
+    peripheral: String,
+    register: Option<String>,
+    #[serde(default)]
+    opts: RpcOptions,
 }
 
 /// Resolve the daemon pipe/socket name: explicit flag > `EMBEDPILOT_DAEMON_PIPE`
@@ -751,6 +781,23 @@ fn dispatch(state: &Arc<ServerState>, method: &str, params: Value) -> Result<Val
             let opts = p.opts.to_call_options();
             to_value(daemon.diagnose(p.backend, &opts)?, method)
         }
+        "symbol" => {
+            let p: SymbolParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(daemon.symbol(p.backend, p.name, p.address, &opts)?, method)
+        }
+        "periph_read" => {
+            let p: PeriphReadParams = parse_params(params, method)?;
+            let opts = p.opts.to_call_options();
+            to_value(
+                daemon.periph_read(p.backend, &p.peripheral, p.register.as_deref(), &opts)?,
+                method,
+            )
+        }
+        "debug_fake_hook" => {
+            let p: crate::daemon::FakeHookParams = parse_params(params, method)?;
+            daemon.debug_fake_hook(p)
+        }
         "read_mem" => {
             let p: ReadMemParams = parse_params(params, method)?;
             let opts = p.opts.to_call_options();
@@ -956,6 +1003,9 @@ mod tests {
             confirm: true,
             confirm_flash: true,
             probe_open: true,
+            elf: Some("build/app.axf".to_owned()),
+            svd: Some("GD32F30x_HD.svd".to_owned()),
+            depth: Some(4),
         };
         let mapped = opts.to_call_options();
         assert_eq!(mapped.timeout, Duration::ZERO);
@@ -966,6 +1016,9 @@ mod tests {
         assert!(mapped.confirm);
         assert!(mapped.confirm_flash);
         assert!(mapped.probe_open);
+        assert_eq!(mapped.elf.as_deref(), Some("build/app.axf"));
+        assert_eq!(mapped.svd.as_deref(), Some("GD32F30x_HD.svd"));
+        assert_eq!(mapped.depth, Some(4));
         assert!(!RpcOptions::default().to_call_options().probe_open);
         assert_eq!(
             RpcOptions::default().to_call_options().timeout,

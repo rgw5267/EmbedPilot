@@ -770,11 +770,16 @@ fn diagnose_reports_raw_fault_state_and_requires_halted_target() {
 
     let report = daemon.diagnose(BackendKind::Fake, &opts).unwrap();
     assert!(!report.fault_detected);
+    assert!(!report.active_fault);
+    assert_eq!(report.run_state, TargetRunState::Halted);
     assert_eq!(report.fault_registers.cfsr, 0);
     assert!(report.exception_frame.is_none());
     assert_eq!(report.pc, Some(0x0800_0400));
     assert_eq!(report.stop_id.get(), 1);
-    assert!(report.note.contains("M2"));
+    assert!(report.note.contains("未检测到活动故障"));
+    let diagnosis = report.diagnosis.as_ref().unwrap();
+    assert!(!diagnosis.active_fault);
+    assert!(diagnosis.hypotheses.is_empty());
     let evidence_json = serde_json::to_value(&report.evidence).unwrap();
     assert_eq!(evidence_json["data"]["fault_detected"], false);
     assert_eq!(evidence_json["data"]["exception_frame_present"], false);
