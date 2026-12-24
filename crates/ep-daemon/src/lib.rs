@@ -23,8 +23,8 @@ pub use ep_safety::{
 };
 pub use event_bus::{EventBus, Subscription, EVENT_CHANNEL_CAPACITY};
 pub use ipc::{
-    endpoint_display, resolve_pipe_name, DaemonClient, DaemonServerConfig, RpcOptions,
-    RunningDaemonServer, PROTOCOL_VERSION,
+    endpoint_display, normalize_pipe_name, resolve_pipe_name, DaemonClient, DaemonServerConfig,
+    RpcOptions, RunningDaemonServer, PROTOCOL_VERSION,
 };
 pub use lease::{LeaseTable, ProbeLease, DEFAULT_LEASE_TTL_SECS};
 pub use m3_ops::{
