@@ -1,0 +1,19 @@
+GD32F30x_DFP v2.2.1 official CMSIS-Pack fixtures
+================================================
+
+Files in this directory:
+- GD32F30x_HD.svd
+  Source: GigaDevice official GD32F30x_DFP v2.2.1 CMSIS-Pack
+  URL: https://gd32mcu.com/data/documents/pack/GigaDevice.GD32F30x_DFP.2.2.1.pack
+  Note: original file starts with two leading spaces before `<?xml ...>`; kept verbatim
+        to regression-test BOM/leading-whitespace stripping.
+- GigaDevice.GD32F30x_DFP.pdsc
+  Source: same pack (v2.2.1); maps GD32F303VE -> SVD/GD32F30x_HD.svd and flash
+  0x08000000 / 0x80000.
+- gd32f303ve_led120_ac5_nodwarf.axf
+  Real Keil AC5 (-O2) application AXF built for GD32F303VE; contains `.symtab`
+  and `.debug_frame` but no `.debug_info` / `.debug_line` (release without debug
+  line info regression fixture).
+- m2_dwarf_fixture.axf / m2_dwarf_fixture.bin
+  Self-built minimal Cortex-M4 firmware with full DWARF (`-g -O0`, ARM Compiler 6.16),
+  reproducible via `scripts/m2-fixture/build.ps1`.
