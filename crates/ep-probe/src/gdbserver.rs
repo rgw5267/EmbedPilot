@@ -598,18 +598,14 @@ fn jlink_startup_exit_error(
             ],
         )
         .unwrap_or("Target connection failed");
-        return ErrorInfo::new(
-            codes::GDB_SERVER_EXITED,
-            ErrorCategory::Probe,
+        return ErrorInfo::target_connect_timeout(
             format!(
-                "[阶段 = 连接目标板（SWD/供电/接线）] GDB Server `{}` 已连上 J-Link 但目标连接失败并退出（status={status}）：{reason}（log={}）{}",
+                "[阶段 = 连接目标板（SWD/供电/接线）] GDB Server `{}` 已连上 J-Link 但目标连接失败并退出（status={status}）：{reason}（log={}）{tail}",
                 program.display(),
                 log_path.display(),
-                tail
             ),
-        )
-        .retryable(true)
-        .next_action("检查目标板供电（VTref）、SWDIO/SWCLK/GND 接线、复位/启动引脚与目标器件型号；必要时增大 --timeout 后重试");
+            "检查目标板供电（VTref）、SWDIO/SWCLK/GND 接线、复位/启动引脚与目标器件型号；降低 SWD 速度（--speed）或增大 --timeout 后重试",
+        );
     }
     ErrorInfo::gdb_server_exited(format!(
         "GDB Server `{}` 启动后异常退出（status={status}，log={}）{}",

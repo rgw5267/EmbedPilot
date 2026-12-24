@@ -525,10 +525,10 @@ fn openocd_backend_writes_temp_cfg_binds_loopback_and_reuses_rsp_foundation() {
     // Flash requires an explicit flash bank; generic cfg must not fake success.
     let request = flash_request(&dir.join("app.bin"));
     let err = backend.flash_program(&request).unwrap_err();
-    assert_eq!(err.code, codes::UNSUPPORTED_CAPABILITY);
+    assert_eq!(err.code, codes::FLASH_TARGET_CFG_REQUIRED);
     assert_eq!(err.exit_code().as_i32(), 2);
     let err = backend.flash_erase(0x0800_0000, 0x1000).unwrap_err();
-    assert_eq!(err.code, codes::UNSUPPORTED_CAPABILITY);
+    assert_eq!(err.code, codes::FLASH_TARGET_CFG_REQUIRED);
 
     backend.disconnect().unwrap();
     assert!(!cfg_path.exists(), "temp cfg must be removed on disconnect");

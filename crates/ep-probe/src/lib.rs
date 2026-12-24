@@ -19,6 +19,7 @@ pub mod openocd;
 pub mod probers;
 pub mod registry;
 pub mod routing;
+pub mod target_pack;
 pub mod tools;
 
 pub use backend::{
@@ -40,18 +41,24 @@ pub use gdbserver::{
     SupervisedServer, LOOPBACK_BIND_HOST,
 };
 pub use jlink::{
-    jlink_gdb_capabilities, JLinkConfig, JLinkExecOutcome, JLinkFlashExecutor,
-    JLinkGdbServerBackend, JLinkGdbServerFactory, ProcessJLinkFlashExecutor,
+    is_swd_target_connect_failure, jlink_gdb_capabilities, swd_speed_candidates, JLinkConfig,
+    JLinkExecOutcome, JLinkFlashExecutor, JLinkGdbServerBackend, JLinkGdbServerFactory,
+    ProcessJLinkFlashExecutor, SwdSpeedAttempt,
 };
 pub use openocd::{openocd_capabilities, OpenOcdBackend, OpenOcdConfig, OpenOcdFactory};
 pub use probers::{
-    default_probers_capabilities, probers_capabilities_for_target, EnumerationResult,
-    ProbeEnumerator, ProbeRsBackend, ProbeRsBackendFactory, ProbeRsConfig, RealProbeEnumerator,
-    PROBE_RS_VERSION,
+    default_probers_capabilities, probers_capabilities_for_target, resolve_probe_rs_target,
+    EnumerationResult, ProbeEnumerator, ProbeRsBackend, ProbeRsBackendFactory, ProbeRsConfig,
+    RealProbeEnumerator, PROBE_RS_VERSION,
 };
 pub use registry::BackendRegistry;
 pub use routing::{
     probers_jlink_driver_error, resolve_effective_backend, select_cmsisdap_probe, EnumeratedProbe,
     ParsedProbeSelector, ProbeFamily, ProbeTransport,
+};
+pub use target_pack::{
+    find_cached_target_yaml, flash_algorithm_from_flm, import_pack, list_imported_targets,
+    resolve_target_cache_root, CachedTargetHit, CachedTargetSummary, PackImportReport,
+    PackImportedFamily, PackListReport,
 };
 pub use tools::{find_jlink_exe, find_jlink_gdb_server, find_openocd, ToolLookup};

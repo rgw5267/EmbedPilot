@@ -468,6 +468,80 @@ pub fn validate_jlink_outcome(outcome: &JLinkExecOutcome, label: &str) -> Result
     )))
 }
 
+/// 单次 SWD 降速尝试记录。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SwdSpeedAttempt {
+    pub speed_khz: u32,
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+}
+
+/// 生成严格递减的 SWD 候选速度序列：`[requested_khz, 1000, 400]` 去重且只保留严格低于上一项的速度。
+pub fn swd_speed_candidates(requested_khz: u32) -> Vec<u32> {
+    if requested_khz == 0 {
+        return Vec::new();
+    }
+    // 显式请求低于 1000 kHz（如 800）时不再往下试探其他档，只尝试请求速度本身。
+    if requested_khz < 1000 {
+        return vec![requested_khz];
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for candidate in [requested_khz, 1000, 400] {
+        if candidate == 0 {
+            continue;
+        }
+        let prev_ok = out.last().map(|prev| candidate < *prev).unwrap_or(true);
+        if prev_ok {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+/// 判断连接错误是否属于目标侧（SWD/供电/时序相关）连接失败或超时；
+/// USB 假死、探针未找到、驱动不匹配、参数与安全错误一律返回 false（不做盲目降速重试）。
+pub fn is_swd_target_connect_failure(err: &ErrorInfo) -> bool {
+    if matches!(
+        err.code.as_str(),
+        codes::PROBE_CONNECT_TIMEOUT
+            | codes::PROBE_NOT_FOUND
+            | codes::DRIVER_MISMATCH
+            | codes::INVALID_ARGUMENT
+            | codes::SAFETY_DENIED
+            | codes::CONFIRMATION_REQUIRED
+            | codes::TOOL_NOT_FOUND
+            | codes::PROBE_BUSY
+    ) {
+        return false;
+    }
+    if err.code == codes::TARGET_CONNECT_TIMEOUT {
+        return true;
+    }
+    if err.details.get("connect_stage").and_then(|v| v.as_str()) == Some("target") {
+        return true;
+    }
+    let lower = err.message.to_ascii_lowercase();
+    lower.contains("阶段 = 连接目标板")
+        || lower.contains("target connection failed")
+        || lower.contains("connecting to target failed")
+        || lower.contains("could not connect to target")
+        || (lower.contains("swd")
+            && (lower.contains("no target")
+                || lower.contains("cannot connect")
+                || lower.contains("failed to connect")))
+}
+
+fn attach_swd_negotiation_details(
+    err: ErrorInfo,
+    requested: u32,
+    attempts: &[SwdSpeedAttempt],
+) -> ErrorInfo {
+    err.with_detail("swd_speed_khz_requested", requested)
+        .with_detail("swd_speed_khz_actual", serde_json::Value::Null)
+        .with_detail("swd_speed_attempts", attempts)
+}
+
 /// J-Link GDB Server session backend.
 pub struct JLinkGdbServerBackend {
     config: JLinkConfig,
@@ -477,6 +551,10 @@ pub struct JLinkGdbServerBackend {
     selector_serial: Option<String>,
     probe_serial: Option<String>,
     connected: bool,
+    extra_warnings: Vec<String>,
+    swd_requested_khz: Option<u32>,
+    swd_actual_khz: Option<u32>,
+    swd_attempts: Vec<SwdSpeedAttempt>,
 }
 
 impl JLinkGdbServerBackend {
@@ -493,6 +571,10 @@ impl JLinkGdbServerBackend {
             selector_serial: None,
             probe_serial: None,
             connected: false,
+            extra_warnings: Vec::new(),
+            swd_requested_khz: None,
+            swd_actual_khz: None,
+            swd_attempts: Vec::new(),
         }
     }
 
@@ -553,6 +635,16 @@ impl JLinkGdbServerBackend {
         mode: ConnectMode,
         attach_only_flag: bool,
     ) -> Result<ConnectInfo, ErrorInfo> {
+        let speed = self.config.swd_khz;
+        self.launch_server_at_speed(mode, attach_only_flag, speed)
+    }
+
+    fn launch_server_at_speed(
+        &mut self,
+        mode: ConnectMode,
+        attach_only_flag: bool,
+        swd_khz: u32,
+    ) -> Result<ConnectInfo, ErrorInfo> {
         let total_budget = self.config.rsp_timeout;
         if total_budget.is_zero() {
             return Err(ErrorInfo::timeout(
@@ -569,7 +661,7 @@ impl JLinkGdbServerBackend {
         let port = allocate_loopback_port()?;
         let args = build_gdb_server_args(
             &self.config.target.part,
-            self.config.swd_khz,
+            swd_khz,
             port,
             self.selector_serial.as_deref(),
             attach_only_flag,
@@ -605,9 +697,13 @@ impl JLinkGdbServerBackend {
                     .get_or_insert_with(|| format!("JLINK-{}", self.config.target.part));
                 Ok(info)
             }
-            Err(err) => {
+            Err(mut err) => {
                 self.session.disconnect_all();
                 self.connected = false;
+                err.details.insert(
+                    "connect_stage".to_owned(),
+                    serde_json::Value::String("target".to_owned()),
+                );
                 Err(err)
             }
         }
@@ -702,7 +798,89 @@ impl ProbeBackend for JLinkGdbServerBackend {
         } else {
             ConnectMode::ResetAndHalt
         };
-        self.launch_server(mode, self.config.attach_only)
+        let requested = self.config.swd_khz.max(1);
+        let candidates = swd_speed_candidates(requested);
+        let budget_total = self.config.rsp_timeout;
+        if budget_total.is_zero() {
+            let err = ErrorInfo::timeout("J-Link GDB Server 连接超时为 0 ms（剩余时间预算耗尽）");
+            return Err(attach_swd_negotiation_details(err, requested, &[]));
+        }
+        let start = Instant::now();
+        let base_ready = self.config.ready_timeout.max(Duration::from_millis(1));
+        let mut attempts: Vec<SwdSpeedAttempt> = Vec::new();
+        let mut last_err: Option<ErrorInfo> = None;
+
+        self.extra_warnings.clear();
+        self.swd_requested_khz = Some(requested);
+        self.swd_actual_khz = None;
+        self.swd_attempts.clear();
+
+        for (idx, speed) in candidates.iter().enumerate() {
+            // 首次尝试完全沿用原始超时配置（与未启用降速时一致）；
+            // 只有发生目标侧失败进入重试后，才按剩余总预算均分给剩余候选档位。
+            let (attempt_rsp, attempt_ready) = if idx == 0 {
+                (budget_total, base_ready)
+            } else {
+                let Some(remaining) = budget_total.checked_sub(start.elapsed()) else {
+                    break;
+                };
+                if remaining.is_zero() {
+                    break;
+                }
+                let remaining_slots = (candidates.len() - idx).max(1) as u32;
+                let rsp = (remaining / remaining_slots)
+                    .min(remaining)
+                    .max(Duration::from_millis(1));
+                (rsp, base_ready.min(rsp))
+            };
+            let prev_rsp = self.config.rsp_timeout;
+            let prev_ready = self.config.ready_timeout;
+            self.config.rsp_timeout = attempt_rsp;
+            self.config.ready_timeout = attempt_ready;
+
+            let res = self.launch_server_at_speed(mode, self.config.attach_only, *speed);
+            self.config.rsp_timeout = prev_rsp;
+            self.config.ready_timeout = prev_ready;
+
+            match res {
+                Ok(info) => {
+                    self.config.swd_khz = *speed;
+                    self.swd_actual_khz = Some(*speed);
+                    attempts.push(SwdSpeedAttempt {
+                        speed_khz: *speed,
+                        ok: true,
+                        error_code: None,
+                    });
+                    self.swd_attempts = attempts.clone();
+                    if *speed < requested {
+                        self.extra_warnings.push(format!(
+                            "SWD 初始连接已自动从 {requested} kHz 降速至 {speed} kHz（目标线长/信号质量自适应）"
+                        ));
+                    }
+                    return Ok(info);
+                }
+                Err(err) => {
+                    self.session.disconnect_all();
+                    self.connected = false;
+                    let should_retry = is_swd_target_connect_failure(&err);
+                    let code = err.code.clone();
+                    attempts.push(SwdSpeedAttempt {
+                        speed_khz: *speed,
+                        ok: false,
+                        error_code: Some(code),
+                    });
+                    last_err = Some(err);
+                    if !should_retry {
+                        break;
+                    }
+                }
+            }
+        }
+
+        let err =
+            last_err.unwrap_or_else(|| ErrorInfo::timeout("J-Link GDB Server 降速连接总预算耗尽"));
+        self.swd_attempts = attempts.clone();
+        Err(attach_swd_negotiation_details(err, requested, &attempts))
     }
 
     fn disconnect(&mut self) -> Result<(), ErrorInfo> {
@@ -771,6 +949,27 @@ impl ProbeBackend for JLinkGdbServerBackend {
 
     fn set_attach_only(&mut self, attach_only: bool) {
         self.config.attach_only = attach_only;
+    }
+
+    fn set_swd_khz(&mut self, swd_khz: u32) {
+        if swd_khz > 0 {
+            self.config.swd_khz = swd_khz;
+        }
+    }
+
+    fn backend_warnings(&self) -> Vec<String> {
+        self.extra_warnings.clone()
+    }
+
+    fn swd_negotiation_info(&self) -> Option<(u32, u32, Vec<serde_json::Value>)> {
+        self.swd_requested_khz.map(|req| {
+            let actual = self.swd_actual_khz.unwrap_or(req);
+            let attempts = serde_json::to_value(&self.swd_attempts)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            (req, actual, attempts)
+        })
     }
 
     fn set_timeout(&mut self, timeout: Duration) {

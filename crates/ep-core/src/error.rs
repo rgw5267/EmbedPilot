@@ -34,6 +34,7 @@ pub mod codes {
     pub const TARGET_RUNNING: &str = "TARGET_RUNNING";
     pub const MEMORY_OUT_OF_RANGE: &str = "MEMORY_OUT_OF_RANGE";
     pub const UNSUPPORTED_CAPABILITY: &str = "UNSUPPORTED_CAPABILITY";
+    pub const FLASH_TARGET_CFG_REQUIRED: &str = "FLASH_TARGET_CFG_REQUIRED";
     pub const BREAKPOINT_LIMIT: &str = "BREAKPOINT_LIMIT";
     pub const BREAKPOINT_NOT_FOUND: &str = "BREAKPOINT_NOT_FOUND";
     pub const PROBE_BUSY: &str = "PROBE_BUSY";
@@ -159,6 +160,14 @@ pub struct ErrorInfo {
     pub retryable: bool,
     pub next_action: String,
     pub requires_confirmation: bool,
+    /// Optional extra diagnostic fields flattened at top-level JSON (empty for standard errors,
+    /// so the default serialized field set stays unchanged).
+    #[serde(
+        default,
+        flatten,
+        skip_serializing_if = "std::collections::BTreeMap::is_empty"
+    )]
+    pub details: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 impl ErrorInfo {
@@ -174,7 +183,17 @@ impl ErrorInfo {
             retryable: false,
             next_action: String::new(),
             requires_confirmation: false,
+            details: std::collections::BTreeMap::new(),
         }
+    }
+
+    /// Attach an extra top-level JSON diagnostic field (e.g. `swd_speed_attempts`).
+    #[must_use]
+    pub fn with_detail(mut self, key: impl Into<String>, value: impl Serialize) -> Self {
+        if let Ok(v) = serde_json::to_value(value) {
+            self.details.insert(key.into(), v);
+        }
+        self
     }
 
     #[must_use]

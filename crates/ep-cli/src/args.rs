@@ -141,6 +141,9 @@ const CONNECT_LONG: &str = r#"用途：
   --probe <SELECTOR> 可指定序列号或规范化 selector（如 cmsisdap:<SN>、jlink:<SN>、stlink:<SN>）。
   --target <PART> 覆盖目标器件型号（默认 GD32F303VE）。
   --attach-only 透传 attach-only 语义（不擦 Flash、不自动复位；J-Link 传 -noreset）。
+  `--speed <KHZ>` 指定初始连接请求的 SWD 时钟速度（jlink-gdb-server 在目标侧连接失败/超时时自动按 `[requested, 1000, 400]` 严格降速序列尝试，
+  USB 假死/探针未找到/驱动不匹配绝不降速重试；返回 JSON 附 `swd_speed_khz_requested`、`swd_speed_khz_actual`、`swd_speed_attempts`）。
+  `--openocd-target-cfg <CFG>` 指定 OpenOCD target cfg 脚本名或路径（也可设 EMBEDPILOT_OPENOCD_TARGET_CFG；缺省仅对已确认映射表/同名 .cfg 自动选，不盲猜芯片 cfg）。
   --session <ID> 可指定会话 ID（省略则生成并在返回中给出 session_id）。同一 daemon 内同一探针被其他会话持有时
   返回 PROBE_BUSY（exit 2, retryable=true）；不同探针序列号可并行会话。--dry-run 只返回计划动作（L1）与安全分类。
 
@@ -199,6 +202,12 @@ JSON 返回与退出码：
 示例：
   embedpilot flash --backend fake --file build/app.bin --dry-run --json
   embedpilot flash --backend fake --file build/app.bin --confirm-flash --session s1 --json
+OpenOCD 烧录路径说明：
+  `--backend openocd` 通过现有 GDB Server 会话执行 `monitor program <file> [addr] verify`（无需停服重启、不占第二个端口），必须收到 Verified OK 才报成功；
+  GD32F30x 默认不自动猜测 `stm32f1x.cfg`（STM32F10x 与 GD32F30x Flash 控制器存在差异风险，且 GD32F30x 不等于 GD32F3x0），需显式 `--openocd-target-cfg`。
+
+示例：
+  embedpilot flash --backend openocd --openocd-target-cfg stm32f4x.cfg --file build/app.bin --confirm-flash --session s1 --json
   embedpilot flash --backend jlink-gdb-server --file build/app.bin --confirm-flash --session s1 --json
 "#;
 
@@ -754,7 +763,7 @@ const SERIAL_CAPTURE_LONG: &str = r#"用途：
 参数约束：
   --port <PORT> 必填（如 CH340 目标串口 COM6；勿误用 J-Link VCOM COM3）；--baud <BAUD> 默认 115200（8N1）；
   --duration <SECONDS> 默认 5，范围 1..=300 秒；--until <REGEX> 可选停止正则（Rust `regex` 语法，非 PCRE，非法正则 exit 1）；
-  --max-bytes <BYTES> 默认 8388608（8MiB 安全上限）。
+  --max-bytes <BYTES> 默认 8388608（8MiB 安全上限）；`--ignore-first-ms <MS>`（默认 0）丢弃串口打开/采集起点前 N ms 内的字节毛刺（如 CH340 首字节杂波），返回新增 `ignore_first_ms`、`ignored_prefix_bytes`。
   同端口单拥有者：若端口已被其他会话/任务的 capture 或 write 占用（比较时去空格忽略大小写），立即返回 SERIAL_PORT_BUSY（exit 2, retryable=true）。
   可用 `embedpilot serial stop --session <ID>` 或 `disconnect` 提前停止。
 
@@ -1120,6 +1129,14 @@ pub struct GlobalArgs {
     #[arg(long, global = true)]
     pub attach_only: bool,
 
+    /// 初始连接请求的 SWD 时钟速度（kHz，如 `--speed <khz>`；省略为后端默认 4000）
+    #[arg(long, global = true, value_name = "KHZ", value_parser = clap::value_parser!(u32).range(1..=100_000))]
+    pub speed: Option<u32>,
+
+    /// OpenOCD 目标配置脚本名或路径（如 `stm32f4x.cfg` 或完整路径），也可用 EMBEDPILOT_OPENOCD_TARGET_CFG
+    #[arg(long, global = true, value_name = "CFG")]
+    pub openocd_target_cfg: Option<String>,
+
     /// 防呆显式确认 L2 运行时写入（写 RAM/受控外设窗口、串口注入）；非安全授权令牌
     #[arg(long, global = true)]
     pub confirm: bool,
@@ -1269,6 +1286,10 @@ pub enum Commands {
     /// EmbedPilot Skill 安装（编译期内嵌，纯本地文件操作）
     #[command(about = "EmbedPilot Skill 安装（编译期内嵌，纯本地文件操作）", long_about = SKILL_LONG)]
     Skill(SkillArgs),
+
+    /// CMSIS-Pack（.pack/解压目录）Flash 算法导入与本地缓存管理（纯本地文件操作，不走 daemon）
+    #[command(about = "CMSIS-Pack Flash 算法导入与缓存查询（纯本地文件操作，不走 daemon）", long_about = PACK_LONG)]
+    Pack(PackArgs),
 
     /// 查询 daemon 本地 JSONL 操作审计日志（L0 只读）
     #[command(about = "查询 daemon 本地 JSONL 操作审计日志（L0 只读）", long_about = AUDIT_LONG)]
@@ -1613,6 +1634,10 @@ pub struct SerialCaptureArgs {
     /// 字节数安全上限（默认 8MiB）
     #[arg(long, value_name = "BYTES", default_value_t = 8_388_608)]
     pub max_bytes: u64,
+
+    /// 忽略采集开始后的前 N 毫秒毛刺字节（默认 0；丢弃字节不计入 bytes_read、不参与 --until 正则匹配）
+    #[arg(long, value_name = "MS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=60_000))]
+    pub ignore_first_ms: u64,
 }
 
 #[derive(Args, Debug)]
@@ -1636,6 +1661,10 @@ pub struct SerialWriteArgs {
     /// 写完后继续监听回包的毫秒数（可选）
     #[arg(long, value_name = "MS")]
     pub capture_ms: Option<u64>,
+
+    /// 忽略 --capture-ms 回包采集窗口起点的毛刺毫秒数（默认 0；丢弃字节不计入回包预览/文件）
+    #[arg(long, value_name = "MS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=60_000))]
+    pub ignore_first_ms: u64,
 }
 
 #[derive(Args, Debug)]
@@ -1684,6 +1713,103 @@ pub enum SkillCommand {
     /// 安装 EmbedPilot Skill 到指定/检测到的客户端 skills 目录（M4 实现）
     #[command(about = "安装 EmbedPilot Skill 到指定/检测到的客户端 skills 目录（M4 实现）", long_about = SKILL_INSTALL_LONG)]
     Install(SkillInstallArgs),
+}
+
+const PACK_LONG: &str = r#"用途：
+  管理本地 CMSIS-Pack Flash 算法缓存：把厂商 DFP（如 GD32F30x_DFP-2.2.1.pack 或已解压目录）中的
+  PDSC 与 .FLM 转换为 probe-rs 原生 target YAML 并缓存（同时解压匹配 SVD 并记录路径到 manifest.json）。
+
+参数约束：
+  子命令 `pack import <PACK> [--target <型号>] [--dir <目录>]` 与 `pack list [--dir <目录>]`。
+
+安全级别 / 目标状态：
+  安全级别：纯本地文件读写（L0，不连接 daemon、不打开探针 USB、不触碰串口或目标板，不建立会话）。
+  默认缓存目录优先级：--dir > 环境变量 EMBEDPILOT_TARGET_CACHE_DIR > %LOCALAPPDATA%\EmbedPilot\targets
+  （非 Windows 使用 XDG/HOME data 目录）。重复导入幂等覆盖同包同版本 family 目录，采用临时目录原子替换，失败不留半成品。
+  导入后 `--backend probe-rs` 在对应芯片无内置 Flash 算法时会自动查找缓存 YAML（内置已有非空算法则优先内置）。
+
+JSON 返回与退出码：
+  `pack import --json` 返回 { imported: [{ family, chip_names, yaml_path, svd_path?, flash_algorithms_count }], cache_dir }；
+  `pack list --json` 返回 { cache_dir, families: [...] }。
+  成功退出码 0；参数错退出码 1（INVALID_ARGUMENT）；找不到目标 TARGET_NOT_SUPPORTED / PDSC/FLM 解析失败 INVALID_FIRMWARE 退出码 2。
+
+示例：
+  embedpilot pack import GD32F30x_DFP-2.2.1.pack --target GD32F303VE --json
+  embedpilot pack import D:\packs\GD32F30x_DFP-2.2.1 --dir D:\cache\targets --json
+  embedpilot pack list --json
+"#;
+
+const PACK_IMPORT_LONG: &str = r#"用途：
+  从 `.pack`（ZIP 压缩包）或已解压 CMSIS-Pack 目录导入 Flash 算法到本地缓存。
+
+参数约束：
+  `<PACK>` 位置参数为 `.pack`/`.zip` 路径或包含 `.pdsc` + `Flash/*.FLM` 的目录。
+  `--target <PART>` 可选精确芯片型号（如 `GD32F303VE`，区分 HD/CL/XD 密度）；不填导入 Pack 内所有支持的型号。
+  `--dir <DIR>` 可选覆盖缓存根目录。转换结果强制经过 `Registry::add_target_family_from_yaml` 校验后原子写入缓存。
+
+安全级别 / 目标状态：
+  安全级别 L0（纯本地文件写入，不连接 daemon 或硬件，不影响目标运行状态）。
+
+JSON 返回与退出码：
+  成功退出码 0，返回 { imported, cache_dir }；参数错退出码 1；型号未匹配或 FLM/PDSC 解析失败退出码 2（不写半成品目录）。
+
+示例：
+  embedpilot pack import GD32F30x_DFP-2.2.1.pack --target GD32F303VE --json
+"#;
+
+const PACK_LIST_LONG: &str = r#"用途：
+  列出本地缓存中已导入的 probe-rs target family、芯片型号列表、YAML 路径、SVD 缓存路径与来源 Pack 版本。
+
+参数约束：
+  `--dir <DIR>` 可选覆盖默认缓存根目录（优先级同 `pack import`）。
+
+安全级别 / 目标状态：
+  安全级别 L0（纯本地只读目录扫描，不连接 daemon 或硬件）。
+
+JSON 返回与退出码：
+  成功退出码 0，返回 { cache_dir, families }（无缓存时 families 为空数组）；参数错退出码 1。
+
+示例：
+  embedpilot pack list --json
+"#;
+
+#[derive(Args, Debug)]
+pub struct PackArgs {
+    #[command(subcommand)]
+    pub command: PackCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum PackCommand {
+    /// 从 `.pack` 文件或已解压目录导入 Flash 算法到本地缓存
+    #[command(about = "导入 CMSIS-Pack Flash 算法到本地缓存", long_about = PACK_IMPORT_LONG)]
+    Import(PackImportArgs),
+
+    /// 列出本地缓存中已导入的 family、芯片名与 YAML/SVD 路径
+    #[command(about = "列出已导入的目标缓存", long_about = PACK_LIST_LONG)]
+    List(PackListArgs),
+}
+
+#[derive(Args, Debug)]
+pub struct PackImportArgs {
+    /// `.pack` 文件路径或已解压 CMSIS-Pack 目录
+    #[arg(value_name = "PACK")]
+    pub pack: String,
+
+    /// 只导入指定完整芯片型号（如 GD32F303VE；省略则导入 Pack 中全部支持的型号）
+    #[arg(long, value_name = "PART")]
+    pub target: Option<String>,
+
+    /// 覆盖默认缓存根目录（默认优先级：--dir > EMBEDPILOT_TARGET_CACHE_DIR > OS 本地数据目录）
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct PackListArgs {
+    /// 覆盖默认缓存根目录（默认优先级：--dir > EMBEDPILOT_TARGET_CACHE_DIR > OS 本地数据目录）
+    #[arg(long, value_name = "DIR")]
+    pub dir: Option<String>,
 }
 
 #[derive(Args, Debug)]
