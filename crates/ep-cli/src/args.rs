@@ -1247,6 +1247,14 @@ pub enum Commands {
     #[command(about = "抓取 HardFault 现场证据：逐位解码 + 异常栈帧 + 源码行 + 排序假设（L0）", long_about = DIAGNOSE_LONG)]
     Diagnose,
 
+    /// RTOS 任务感知：列出 FreeRTOS 任务状态、优先级与栈水位（L0）
+    #[command(about = "RTOS 任务感知：列出 FreeRTOS 任务状态、优先级与栈水位（L0）", long_about = RTOS_LONG)]
+    Rtos(RtosArgs),
+
+    /// 导出 GDB ELF core 转储与寄存器/RTOS 清单（L0；--halt 为 L1 短暂停机）
+    #[command(about = "导出 GDB ELF core 转储与寄存器/RTOS 清单（L0；--halt 为 L1 短暂停机）", long_about = CORE_LONG)]
+    Core(CoreArgs),
+
     /// ELF/AXF 符号与地址→源码行查询（L0；离线或带 --session 比对 Flash）
     #[command(about = "ELF/AXF 符号与地址→源码行查询（L0；离线或带 --session 比对 Flash）", long_about = SYMBOL_LONG)]
     Symbol(SymbolArgs),
@@ -1303,6 +1311,158 @@ pub enum Commands {
     #[command(about = "管理常驻本地 daemon：start / status / stop / run", long_about = DAEMON_LONG)]
     Daemon(DaemonArgs),
 }
+
+#[derive(Args, Debug)]
+pub struct RtosArgs {
+    #[command(subcommand)]
+    pub command: RtosCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum RtosCommand {
+    /// 列出当前 FreeRTOS 任务名称、状态、优先级、栈基址/大小与 0xA5 栈余量
+    #[command(about = "列出当前 FreeRTOS 任务名称、状态、优先级、栈基址/大小与 0xA5 栈余量", long_about = RTOS_TASKS_LONG)]
+    Tasks(RtosTasksArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct RtosTasksArgs {
+    /// ELF/AXF 固件路径（缺省回落到 connect 时记录的会话 ELF；两者都无报错提示传 --elf）
+    #[arg(long, value_name = "FILE")]
+    pub elf: Option<String>,
+
+    /// 目标正在运行时先短暂 halt 停机再读取（L1 状态变化），避免链表跨切换撕裂；不加时运行中返回 TARGET_RUNNING(exit 2)
+    #[arg(long)]
+    pub halt: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct CoreArgs {
+    #[command(subcommand)]
+    pub command: CoreCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum CoreCommand {
+    /// 导出 GDB 兼容 ELF32 ARM core 文件与同名 .json 摘要清单
+    #[command(about = "导出 GDB 兼容 ELF32 ARM core 文件与同名 .json 摘要清单", long_about = CORE_DUMP_LONG)]
+    Dump(CoreDumpArgs),
+}
+
+#[derive(Args, Debug, Default)]
+pub struct CoreDumpArgs {
+    /// ELF/AXF 固件路径（用于 e_flags、可选 Flash PT_LOAD 及 manifest 中的 RTOS 摘要；缺省回落会话 ELF）
+    #[arg(long, value_name = "FILE")]
+    pub elf: Option<String>,
+
+    /// core 文件输出路径（默认当前目录 `core_<session>_<stop_id>.core`；同时写出 `<core>.json` manifest）
+    #[arg(long, value_name = "FILE")]
+    pub out: Option<String>,
+
+    /// 自定义采集起始物理地址（需与 --length 同时使用；仅允许合法 SRAM/RAM 区域）
+    #[arg(long, value_name = "ADDR", value_parser = parse_u32_auto)]
+    pub address: Option<u32>,
+
+    /// 自定义采集字节长度（单次不超过 16MiB；内部按 4 字节对齐读取保证数据完整）
+    #[arg(long, value_name = "BYTES", value_parser = parse_u32_auto)]
+    pub length: Option<u32>,
+
+    /// 显式请求采集整个目标 SRAM（默认行为即采集目标完整 SRAM，如 GD32F303VE 64KB 0x20000000..0x20010000）
+    #[arg(long)]
+    pub all_sram: bool,
+
+    /// 额外包含 ELF 中的 Flash PT_LOAD 段为只读可执行 PT_LOAD（默认不包含以控制 core 文件大小）
+    #[arg(long)]
+    pub include_flash: bool,
+
+    /// 目标运行时先执行 halt 获取新 stop_id 再采集；不加时目标运行中返回 TARGET_RUNNING(exit 2)
+    #[arg(long)]
+    pub halt: bool,
+}
+
+const RTOS_LONG: &str = r#"用途：
+  RTOS 任务感知入口，目前支持 `rtos tasks` 子命令读取目标 FreeRTOS 内核任务列表、优先级与栈水位。
+  所有字段偏移均从 --elf（或会话记录的 ELF）的 DWARF 结构体定义动态解析，不硬编码 TCB 偏移。
+
+安全级别与退出码：
+  默认 L0 只读：目标处于 halted 停机态时只读取 SRAM 链表与 TCB，不写目标内存、不复位、不运行。
+  目标运行中未加 `--halt` 返回 TARGET_RUNNING（exit 2）；加 `--halt` 会先执行 halt 短暂停机（安全级别 L1），审计记录为 L1。
+  其他退出码：参数/缺 --elf 错误 exit 1（INVALID_ARGUMENT 为用法错误时 exit 1，若目标侧固件缺失错误 exit 2），成功 exit 0，超时 exit 3。
+
+示例：
+  embedpilot rtos tasks --session sess-1 --elf build/rtos_fixture.axf --json
+  embedpilot rtos tasks --session sess-1 --halt --json
+"#;
+
+const RTOS_TASKS_LONG: &str = r#"用途：
+  读取目标 FreeRTOS 任务快照：遍历 pxReadyTasksLists（按 ELF 符号大小确定桶数）、pxDelayedTaskList /
+  pxOverflowDelayedTaskList 指向的延时链表以及 xSuspendedTaskList，按 TCB 地址全局去重，从 `TCB_t` /
+  `tskTaskControlBlock`、`List_t`、`ListItem_t` 的 DWARF 类型定义动态计算成员偏移。
+
+参数说明：
+  --session <ID>   目标会话 ID（必填，或通过环境变量 EMBEDPILOT_SESSION 指定）。
+  --elf <FILE>     带 DWARF 的固件 ELF/AXF；缺省回落 connect 时记录的会话 ELF，两者都无返回 INVALID_ARGUMENT。
+  --halt           当目标处于 running 时先 halt 获取新 stop_id 再读；未加 --halt 且目标 running 返回
+                   TARGET_RUNNING（exit 2, category=target）。同一响应所有字段基于同一个 stop_id。
+
+返回与水位说明：
+  state 为 running（TCB == *pxCurrentTCB）/ ready / blocked / suspended，list_state 记录所在链表归属；
+  stack_base=pxStack（最低地址），stack_top=pxEndOfStack+4（或推算上界），stack_size=stack_top-stack_base；
+  stack_free_bytes 通过扫描栈底连续 0xA5A5A5A5 填充字计算（stack_high_watermark_method="a5_fill_scan"）。
+  若栈底已被写过（历史峰值使用触达底部），stack_free_bytes 为 0（method="a5_fill_scan_bottom_written"），
+  低水位属性使历史最深栈消耗即使函数返回后依然可见。kernel_version 在 FreeRTOS 无运行时版本符号时返回 null（不编造）。
+
+退出码与安全级别：
+  未加 --halt 时安全级别 L0 只读；加 --halt 时安全级别 L1 停机状态变更。非 FreeRTOS 固件正常返回 detected=false, task_count=0。
+  成功 exit 0；缺少 --elf/会话 ELF 等用法参数错误 exit 1；目标 running 未加 --halt（TARGET_RUNNING）、固件加载失败 exit 2；超时 exit 3；安全拒绝 exit 4。
+
+示例：
+  embedpilot rtos tasks --session sess-1 --elf crates/ep-target/tests/fixtures/rtos_fixture.axf --json
+  embedpilot rtos tasks --session sess-1 --elf build/rtos_fixture.axf --halt --json
+"#;
+
+const CORE_LONG: &str = r#"用途：
+  GDB ELF core 导出工具集，目前支持 `core dump` 将目标停机现场导出为标准 32 位 ARM ELF ET_CORE 文件。
+
+安全级别与退出码：
+  默认安全级别 L0 只读（在已停机目标上只读 RAM 并写主机磁盘文件）；加 `--halt` 时先短暂停机（安全级别 L1）。
+  成功 exit 0；用法参数错误 exit 1；目标 running 无 --halt（TARGET_RUNNING）或目标/内存范围错误 exit 2；超时 exit 3。
+  单次导出限制最大 16MiB（累计不超过 32MiB），禁止导出非 RAM 的无意义超大地址空洞。
+
+示例：
+  embedpilot core dump --session sess-1 --elf build/rtos_fixture.axf --out crash.core --json
+  embedpilot core dump --session sess-1 --address 0x20000000 --length 0x10000 --halt --json
+"#;
+
+const CORE_DUMP_LONG: &str = r#"用途：
+  导出 GDB ELF core 文件（ELF32 小端、e_type=ET_CORE(4)、e_machine=EM_ARM(40)、PT_NOTE 携带 NT_PRSTATUS
+  18 个通用寄存器 r0..r12/sp/lr/pc/cpsr(xpsr)，以及若干 PT_LOAD 内存段），同时写出 `<out>.json` manifest
+  （含 session_id、stop_id、寄存器快照、segments、elf_path、FreeRTOS 任务摘要与 warnings），方便离线分析或 GDB 加载。
+
+默认采集范围：
+  不传 `--address` 时默认采集整个目标 SRAM（如 GD32F303VE 的 `[0x20000000, 0x20010000)` 64KiB），使所有 FreeRTOS
+  任务栈与 heap_4 堆完整落在一个连续 PT_LOAD 内；若 ELF 有额外 RAM PT_LOAD 也会合并去重。`--all-sram` 与默认一致。
+  传 `--address` + `--length` 时只采指定 SRAM/RAM 区间（按 4 字节对齐读取，单次上限 16MiB，拒绝空洞/越界区间）。
+  传 `--include-flash` 时额外加入 ELF Flash PT_LOAD 段（只读可执行 flags）。
+
+安全级别与退出码：
+  安全级别：目标 running 且未传 `--halt` 时返回 TARGET_RUNNING（exit 2, category=target，next_action 提示先 halt 或加 --halt）。
+  传 `--halt` 时先 halt（安全级别 L1）获取新 stop_id 再读，其余情况安全级别为 L0。所有段都校验同一 stop_id（若读取期间 stop_id 变化返回 MIXED_STOP_STATE exit 2，
+  绝不拼出混合状态 core）。e_flags 从 --elf ELF header 继承（无 ELF 时为 0x05000000 硬浮点 ABI）。
+  成功 exit 0；参数错误 exit 1；TARGET_RUNNING/MIXED_STOP_STATE/MEMORY_OUT_OF_RANGE exit 2；超时 exit 3；安全拒绝 exit 4。
+
+参数：
+  --session <ID>    会话 ID（也可用环境变量 EMBEDPILOT_SESSION）。
+  --elf <FILE>      可选 ELF/AXF（缺省用会话 ELF；无 ELF 也可导出 SRAM core）。
+  --out <FILE>      输出 core 路径；默认当前目录 `core_<session>_<stop_id>.core`（JSON 返回绝对路径 file 与 manifest_file）。
+
+注意：本机未安装 arm-none-eabi-gdb 时，core 文件可通过离线 ELF 结构解析、`object` 库或安装 GDB 后执行
+`arm-none-eabi-gdb <axf> <core>`（或 gdb-multiarch）验证。本命令本身绝不会自动启动 GDB 或连接真实硬件。
+
+示例：
+  embedpilot core dump --session sess-1 --elf crates/ep-target/tests/fixtures/rtos_fixture.axf --out D:\tmp\fault.core --json
+  embedpilot core dump --session sess-1 --address 0x20000000 --length 65536 --halt --json
+"#;
 
 #[derive(Args, Debug, Default)]
 pub struct WebArgs {

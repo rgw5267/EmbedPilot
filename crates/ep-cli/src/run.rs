@@ -397,6 +397,61 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 client_timeout,
             ),
         ),
+        Commands::Rtos(sub) => match &sub.command {
+            crate::args::RtosCommand::Tasks(targs) => {
+                let mut opts_with_elf = rpc_opts.clone();
+                if targs.elf.is_some() {
+                    opts_with_elf.elf = normalize_optional(targs.elf.clone());
+                }
+                (
+                    "rtos tasks",
+                    client.request(
+                        "rtos_tasks",
+                        json!({
+                            "backend": backend,
+                            "halt": targs.halt,
+                            "opts": opts_with_elf,
+                        }),
+                        client_timeout,
+                    ),
+                )
+            }
+        },
+        Commands::Core(sub) => match &sub.command {
+            crate::args::CoreCommand::Dump(cargs) => {
+                if cargs.address.is_some() ^ cargs.length.is_some() {
+                    return emit_error(
+                        &ErrorInfo::invalid_argument(
+                            "core dump 指定 --address 时必须同时指定 --length",
+                        ),
+                        json,
+                        stdout,
+                        stderr,
+                    );
+                }
+                let mut opts_with_elf = rpc_opts.clone();
+                if cargs.elf.is_some() {
+                    opts_with_elf.elf = normalize_optional(cargs.elf.clone());
+                }
+                (
+                    "core dump",
+                    client.request(
+                        "core_dump",
+                        json!({
+                            "backend": backend,
+                            "address": cargs.address,
+                            "length": cargs.length,
+                            "all_sram": cargs.all_sram,
+                            "include_flash": cargs.include_flash,
+                            "halt": cargs.halt,
+                            "out": normalize_optional(cargs.out.clone()),
+                            "opts": opts_with_elf,
+                        }),
+                        client_timeout,
+                    ),
+                )
+            }
+        },
         Commands::Symbol(args) => (
             "symbol",
             client.request(
@@ -1963,6 +2018,69 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
                     }
                 }
             }
+            if let Some(rtos) = value["diagnosis"].get("rtos").filter(|r| r.is_object()) {
+                if rtos["detected"].as_bool().unwrap_or(false) {
+                    let ft_name = rtos["fault_task"]["name"].as_str().unwrap_or("<未匹配>");
+                    let _ = writeln!(
+                        out,
+                        "  rtos: kernel={} fault_task={} match={} confidence={}",
+                        str_field(rtos, "kernel"),
+                        ft_name,
+                        str_field(rtos, "match_method"),
+                        str_field(rtos, "confidence")
+                    );
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
+        }
+        "rtos tasks" => {
+            let _ = writeln!(
+                out,
+                "rtos tasks：session_id={} stop_id={} kernel={} detected={} task_count={}",
+                str_field(value, "session_id"),
+                u64_field(value, "stop_id").unwrap_or(0),
+                str_field(value, "kernel"),
+                value["detected"].as_bool().unwrap_or(false),
+                u64_field(value, "task_count").unwrap_or(0)
+            );
+            if let Some(tasks) = value["tasks"].as_array() {
+                for t in tasks {
+                    let _ = writeln!(
+                        out,
+                        "  task {} state={} prio={} stack=[0x{:08X},0x{:08X}) sp=0x{:08X} free={} bytes",
+                        str_field(t, "name"),
+                        str_field(t, "state"),
+                        u64_field(t, "priority").unwrap_or(0),
+                        u64_field(t, "stack_base").unwrap_or(0),
+                        u64_field(t, "stack_top").unwrap_or(0),
+                        u64_field(t, "stack_pointer").unwrap_or(0),
+                        t["stack_free_bytes"]
+                            .as_u64()
+                            .map(|v| v.to_string())
+                            .unwrap_or_else(|| "null".to_owned())
+                    );
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
+        }
+        "core dump" => {
+            let _ = writeln!(
+                out,
+                "core dump：file={} manifest={} size_bytes={} stop_id={} segments={}",
+                str_field(value, "file"),
+                str_field(value, "manifest_file"),
+                u64_field(value, "size_bytes").unwrap_or(0),
+                u64_field(value, "stop_id").unwrap_or(0),
+                u64_field(value, "segments_count").unwrap_or(0)
+            );
             if let Some(warnings) = value["warnings"].as_array() {
                 for w in warnings.iter().filter_map(Value::as_str) {
                     let _ = writeln!(out, "  warning: {w}");
