@@ -62,6 +62,10 @@ pub mod codes {
     pub const PERIPHERAL_NOT_FOUND: &str = "PERIPHERAL_NOT_FOUND";
     pub const REGISTER_NOT_FOUND: &str = "REGISTER_NOT_FOUND";
     pub const SYMBOL_NOT_FOUND: &str = "SYMBOL_NOT_FOUND";
+    pub const RTT_CONTROL_BLOCK_NOT_FOUND: &str = "RTT_CONTROL_BLOCK_NOT_FOUND";
+    pub const SERIAL_PORT_BUSY: &str = "SERIAL_PORT_BUSY";
+    pub const SERIAL_PORT_ERROR: &str = "SERIAL_PORT_ERROR";
+    pub const TASK_NOT_FOUND: &str = "TASK_NOT_FOUND";
 }
 
 /// Default guidance for unimplemented skeleton/placeholder paths.
@@ -518,6 +522,48 @@ impl ErrorInfo {
             format!("ELF 符号表中找不到符号 `{symbol}`"),
         )
         .next_action("确认 --elf 与当前烧录固件一致，或运行 `embedpilot symbol --elf <FILE> --address <ADDR> --json` 反查最近符号")
+    }
+
+    pub fn rtt_control_block_not_found(detail: impl Into<String>) -> Self {
+        Self::new(
+            codes::RTT_CONTROL_BLOCK_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("未能在目标 RAM 中找到有效的 SEGGER RTT 控制块：{}", detail.into()),
+        )
+        .next_action(
+            "确认目标固件已链接 SEGGER RTT（或兼容控制块）且符号未被 --gc-sections 回收、固件已完成初始化、RAM 地址可读；若控制块不在扫描区可用 --cb-address <ADDR> 显式指定",
+        )
+    }
+
+    pub fn serial_port_busy(port: &str, holder: &str) -> Self {
+        Self::new(
+            codes::SERIAL_PORT_BUSY,
+            ErrorCategory::Probe,
+            format!("串口 `{port}` 已被占用（单端口拥有者限制），当前持有方：{holder}"),
+        )
+        .retryable(true)
+        .next_action(
+            "等待持有该串口的 serial capture/write 任务结束、执行对应 stop/disconnect 释放租约，或更换正确的目标串口（注意 COM3 常为 J-Link VCOM，目标串口如 CH340 COM6）",
+        )
+    }
+
+    pub fn serial_port_error(message: impl Into<String>) -> Self {
+        Self::new(codes::SERIAL_PORT_ERROR, ErrorCategory::Probe, message)
+            .retryable(true)
+            .next_action(
+                "用 `embedpilot serial list --json` 确认目标串口名（区分 USB 转串口与调试器 VCOM）、波特率与驱动连接状态",
+            )
+    }
+
+    pub fn swo_unsupported() -> Self {
+        Self::new(
+            codes::UNSUPPORTED_CAPABILITY,
+            ErrorCategory::Probe,
+            "当前探针或目标无可用 SWO/ITM 通道（swo_itm=false），请改用 RTT 或 UART",
+        )
+        .next_action(
+            "使用 `embedpilot rtt read` / `rtt stream`（主机侧读 SRAM RTT）或 `embedpilot serial capture --port <COM>`（如 CH340 COM6）替代 SWO",
+        )
     }
 }
 

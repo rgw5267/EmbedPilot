@@ -14,3 +14,6 @@ Thumbs.db
 scripts/m2-fixture/build/
 /m2-rsp-fixes/
 /m3-rtt-uart-sample/
+scripts/m3-fixture/build/
+scripts/m3-fixture/m3_fixture.axf
+scripts/m3-fixture/m3_fixture.bin

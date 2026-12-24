@@ -54,6 +54,11 @@ pub enum Action {
         address: u32,
         length: u32,
     },
+    /// Inject stimulus bytes into an external target UART (L2).
+    SerialWrite {
+        port: String,
+        length: u32,
+    },
     // L3 - persistent destructive
     FlashProgram {
         file: String,
@@ -91,6 +96,8 @@ impl Action {
             Self::SetBreakpoint { .. } => "set-breakpoint",
             Self::ClearBreakpoint { .. } => "clear-breakpoint",
             Self::WriteMemory { .. } => "write-memory",
+            Self::SerialWrite { .. } => "serial-write",
+
             Self::FlashProgram { .. } => "flash-program",
             Self::FlashErase { .. } => "flash-erase",
             Self::ChipErase => "chip-erase",
@@ -125,6 +132,7 @@ impl Action {
                 Some(info) if info.overlaps_flash(*address, *length as usize) => SafetyLevel::L3,
                 _ => SafetyLevel::L2,
             },
+            Self::SerialWrite { .. } => SafetyLevel::L2,
 
             Self::FlashProgram { .. }
             | Self::FlashErase { .. }

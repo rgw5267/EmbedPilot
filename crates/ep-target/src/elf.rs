@@ -10,7 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use ep_core::{CoreRegisters, ErrorInfo};
+use ep_core::{codes, CoreRegisters, ErrorInfo};
 use gimli::{Reader as _, RunTimeEndian, UnwindSection};
 use object::{Object, ObjectSection, ObjectSegment, ObjectSymbol};
 use serde::{Deserialize, Serialize};
@@ -1458,6 +1458,387 @@ impl LoadedElf {
         };
         Ok(read_unknown_value(name, sym.address, size, ctx.read_memory))
     }
+
+    /// Resolve the fixed RAM address, byte size and scalar kind of a global
+    /// variable or dot-separated struct field path (e.g. `g_boot_config.timeout_ms`)
+    /// for live memory sampling without reading target memory.
+    pub fn resolve_sample_target(&self, query: &str) -> Result<SampleTargetSpec, ErrorInfo> {
+        let trimmed = query.trim();
+        if trimmed.is_empty() {
+            return Err(ErrorInfo::invalid_argument("采样变量名不能为空"));
+        }
+        let mut parts = trimmed.split('.');
+        let root_name = parts.next().unwrap_or_default();
+        let field_segments: Vec<&str> = parts.collect();
+
+        if let Some(dw) = &self.dwarf {
+            if dw.has_debug_info {
+                if let Some(found) = find_global_variable_die(&dw.dwarf, root_name) {
+                    let mut units = dw.dwarf.units();
+                    let mut idx = 0usize;
+                    let mut unit_opt = None;
+                    while let Ok(Some(h)) = units.next() {
+                        if idx == found.unit_idx {
+                            unit_opt = dw.dwarf.unit(h).ok();
+                            break;
+                        }
+                        idx += 1;
+                    }
+                    if let Some(unit) = unit_opt {
+                        if let Ok(die) = unit.entry(found.die_offset) {
+                            let mut addr_opt: Option<u32> = None;
+                            if let Ok(Some(gimli::AttributeValue::Exprloc(expr))) =
+                                die.attr_value(gimli::DW_AT_location)
+                            {
+                                let mut noop_read =
+                                    |_a: u32, _l: usize| -> Result<Vec<u8>, ErrorInfo> {
+                                        Err(ErrorInfo::internal("layout-only"))
+                                    };
+                                addr_opt = eval_expr_single_u64(
+                                    expr.0,
+                                    unit.encoding(),
+                                    &[None; 16],
+                                    None,
+                                    None,
+                                    &mut noop_read,
+                                )
+                                .and_then(|v| u32::try_from(v).ok());
+                            }
+                            if addr_opt.is_none() {
+                                if let Some(sym) = self.find_symbol(root_name) {
+                                    addr_opt = Some(sym.address);
+                                }
+                            }
+                            if let Some(base_addr) = addr_opt {
+                                if let Some(type_ref) = resolve_attr_type(&dw.dwarf, &unit, &die)? {
+                                    return resolve_sample_type_path(
+                                        &dw.dwarf,
+                                        &unit,
+                                        &type_ref.offset_ref,
+                                        base_addr,
+                                        root_name,
+                                        &field_segments,
+                                        query,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !field_segments.is_empty() {
+            return Err(ErrorInfo::new(
+                codes::SYMBOL_NOT_FOUND,
+                ep_core::ErrorCategory::Target,
+                format!("无法解析结构体字段路径 `{query}`：DWARF 类型信息缺失或字段不存在"),
+            )
+            .next_action("确认 --elf 为带 `-g` 编译且未 strip 的固件，并核对字段名"));
+        }
+        let Some(sym) = self.find_symbol(root_name) else {
+            return Err(ErrorInfo::symbol_not_found(root_name));
+        };
+        let size = if sym.size > 0 { sym.size as usize } else { 4 };
+        Ok(SampleTargetSpec {
+            query: query.to_owned(),
+            field_path: None,
+            name: root_name.to_owned(),
+            address: sym.address,
+            byte_size: size,
+            type_kind: SampleTypeKind::Other,
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SampleTargetSpec {
+    pub query: String,
+    pub field_path: Option<String>,
+    pub name: String,
+    pub address: u32,
+    pub byte_size: usize,
+    pub type_kind: SampleTypeKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SampleTypeKind {
+    IntSigned,
+    IntUnsigned,
+    Float,
+    Bool,
+    Other,
+}
+
+impl SampleTypeKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::IntSigned => "int_signed",
+            Self::IntUnsigned => "int_unsigned",
+            Self::Float => "float",
+            Self::Bool => "bool",
+            Self::Other => "other",
+        }
+    }
+}
+
+/// Decode a scalar sample's raw little-endian bytes into integer/float text.
+pub fn decode_sample_scalar(kind: SampleTypeKind, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > 8 {
+        return None;
+    }
+    let mut raw = [0u8; 8];
+    for (i, b) in bytes.iter().enumerate() {
+        raw[i] = *b;
+    }
+    let unsigned = u64::from_le_bytes(raw);
+    match kind {
+        SampleTypeKind::IntSigned => {
+            Some(sign_extend(unsigned, (bytes.len() * 8) as u32).to_string())
+        }
+        SampleTypeKind::IntUnsigned => Some(unsigned.to_string()),
+        SampleTypeKind::Bool => Some(if unsigned != 0 { "1" } else { "0" }.to_owned()),
+        SampleTypeKind::Float => match bytes.len() {
+            4 => Some(f32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]).to_string()),
+            8 => Some(f64::from_le_bytes(raw).to_string()),
+            _ => None,
+        },
+        SampleTypeKind::Other => None,
+    }
+}
+
+fn find_global_variable_die(dwarf: &gimli::Dwarf<Reader>, name: &str) -> Option<FoundVariable> {
+    let mut units = dwarf.units();
+    let mut unit_idx = 0usize;
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            unit_idx += 1;
+            continue;
+        };
+        let mut entries = unit.entries();
+        let mut depth: i32 = 0;
+        while let Ok(Some((delta, entry))) = entries.next_dfs() {
+            depth = (depth + delta as i32).max(0);
+            if depth == 1
+                && entry.tag() == gimli::DW_TAG_variable
+                && die_name(dwarf, &unit, entry).as_deref() == Some(name)
+            {
+                return Some(FoundVariable {
+                    unit_idx,
+                    die_offset: entry.offset(),
+                    subprogram_offset: None,
+                });
+            }
+        }
+        unit_idx += 1;
+    }
+    None
+}
+
+fn resolve_sample_type_path(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    type_ref: &TypeRefRaw,
+    base_addr: u32,
+    root_name: &str,
+    segments: &[&str],
+    query: &str,
+) -> Result<SampleTargetSpec, ErrorInfo> {
+    let mut cur_ref = type_ref.clone();
+    let mut offset_acc: u32 = 0;
+
+    for seg in segments {
+        // Unwrap typedef/const/volatile to reach aggregate DIE.
+        let mut hops = 0;
+        loop {
+            hops += 1;
+            if hops > 32 {
+                return Err(ErrorInfo::dwarf_parse_error(
+                    format!("类型限定符嵌套过深（解析 `{query}` 时）"),
+                    "检查 DWARF",
+                ));
+            }
+            let (tu, toff) = get_type_die(dwarf, unit, &cur_ref).ok_or_else(|| {
+                ErrorInfo::dwarf_parse_error(format!("找不到 `{query}` 的类型 DIE"), "检查 DWARF")
+            })?;
+            let td = tu.entry(toff).map_err(|err| {
+                ErrorInfo::dwarf_parse_error(format!("读取类型 DIE 失败：{err}"), "检查 DWARF")
+            })?;
+            if matches!(
+                td.tag(),
+                gimli::DW_TAG_typedef
+                    | gimli::DW_TAG_const_type
+                    | gimli::DW_TAG_volatile_type
+                    | gimli::DW_TAG_restrict_type
+                    | gimli::DW_TAG_atomic_type
+            ) {
+                let attr = td
+                    .attr_value(gimli::DW_AT_type)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| attr_to_type_ref(a, &tu));
+                match attr {
+                    Some(next) => {
+                        cur_ref = next;
+                        continue;
+                    }
+                    None => {
+                        return Err(ErrorInfo::invalid_firmware(
+                            format!("typedef `{query}` 缺少底层类型"),
+                            "检查 DWARF",
+                        ));
+                    }
+                }
+            }
+
+            if td.tag() != gimli::DW_TAG_structure_type && td.tag() != gimli::DW_TAG_union_type {
+                return Err(ErrorInfo::new(
+                    codes::INVALID_ARGUMENT,
+                    ep_core::ErrorCategory::Usage,
+                    format!(
+                        "变量 `{root_name}` 不是结构体，无法访问字段 `{seg}`（查询 `{query}`）"
+                    ),
+                )
+                .next_action("去掉点号字段后缀，只采样标量变量或结构体的标量字段"));
+            }
+
+            let mut member_ref: Option<TypeRefRaw> = None;
+            let mut member_off: u32 = 0;
+            // DFS sibling scan for direct members of this struct/union DIE:
+            let mut entries = tu.entries();
+            let mut depth: i32 = 0;
+            let mut inside_target = false;
+            let mut target_depth: i32 = 0;
+            while let Ok(Some((delta, e))) = entries.next_dfs() {
+                depth = (depth + delta as i32).max(0);
+                if e.offset() == toff {
+                    inside_target = true;
+                    target_depth = depth;
+                    continue;
+                }
+                if inside_target {
+                    if depth <= target_depth {
+                        break;
+                    }
+                    if depth == target_depth + 1
+                        && e.tag() == gimli::DW_TAG_member
+                        && die_name(dwarf, &tu, e).as_deref() == Some(*seg)
+                    {
+                        if let Some(attr) = e.attr_value(gimli::DW_AT_type).ok().flatten() {
+                            member_ref = attr_to_type_ref(attr, &tu);
+                        }
+                        member_off = match e
+                            .attr_value(gimli::DW_AT_data_member_location)
+                            .ok()
+                            .flatten()
+                        {
+                            Some(gimli::AttributeValue::Exprloc(expr)) => {
+                                let mut noop_read =
+                                    |_a: u32, _l: usize| -> Result<Vec<u8>, ErrorInfo> {
+                                        Err(ErrorInfo::internal("layout-only"))
+                                    };
+                                eval_expr_single_u64(
+                                    expr.0,
+                                    tu.encoding(),
+                                    &[None; 16],
+                                    None,
+                                    None,
+                                    &mut noop_read,
+                                )
+                                .unwrap_or(0) as u32
+                            }
+                            Some(other) => attr_value_u64(other).unwrap_or(0) as u32,
+                            None => 0,
+                        };
+                        break;
+                    }
+                }
+            }
+            let Some(next_type) = member_ref else {
+                return Err(ErrorInfo::new(
+                    codes::SYMBOL_NOT_FOUND,
+                    ep_core::ErrorCategory::Target,
+                    format!("结构体中找不到字段 `{seg}`（完整路径 `{query}`）"),
+                )
+                .next_action("核对结构体字段名；不要猜测字段偏移"));
+            };
+            offset_acc = offset_acc.wrapping_add(member_off);
+            cur_ref = next_type;
+            break;
+        }
+    }
+
+    // Final type: unwrap typedef/qualifiers and classify scalar kind.
+    let byte_size = resolve_type_byte_size(dwarf, unit, &cur_ref)
+        .unwrap_or(4)
+        .max(1);
+    let mut hops = 0;
+    let kind = loop {
+        hops += 1;
+        if hops > 32 {
+            break SampleTypeKind::Other;
+        }
+        let Some((tu, toff)) = get_type_die(dwarf, unit, &cur_ref) else {
+            break SampleTypeKind::Other;
+        };
+        let Ok(td) = tu.entry(toff) else {
+            break SampleTypeKind::Other;
+        };
+        match td.tag() {
+            gimli::DW_TAG_typedef
+            | gimli::DW_TAG_const_type
+            | gimli::DW_TAG_volatile_type
+            | gimli::DW_TAG_restrict_type
+            | gimli::DW_TAG_atomic_type => {
+                let next = td
+                    .attr_value(gimli::DW_AT_type)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| attr_to_type_ref(a, &tu));
+                match next {
+                    Some(n) => cur_ref = n,
+                    None => break SampleTypeKind::Other,
+                }
+            }
+            gimli::DW_TAG_enumeration_type => break SampleTypeKind::IntSigned,
+            gimli::DW_TAG_base_type => {
+                let enc = td
+                    .attr_value(gimli::DW_AT_encoding)
+                    .ok()
+                    .flatten()
+                    .and_then(|a| match a {
+                        gimli::AttributeValue::Encoding(e) => Some(e),
+                        _ => None,
+                    })
+                    .unwrap_or(gimli::DW_ATE_unsigned);
+                if enc == gimli::DW_ATE_boolean {
+                    break SampleTypeKind::Bool;
+                } else if enc == gimli::DW_ATE_float {
+                    break SampleTypeKind::Float;
+                } else if matches!(enc, gimli::DW_ATE_signed | gimli::DW_ATE_signed_char) {
+                    break SampleTypeKind::IntSigned;
+                } else {
+                    break SampleTypeKind::IntUnsigned;
+                }
+            }
+            _ => break SampleTypeKind::Other,
+        }
+    };
+
+    let field_path = if segments.is_empty() {
+        None
+    } else {
+        Some(format!("{}.{}", root_name, segments.join(".")))
+    };
+    Ok(SampleTargetSpec {
+        query: query.to_owned(),
+        field_path,
+        name: query.to_owned(),
+        address: base_addr.wrapping_add(offset_acc),
+        byte_size,
+        type_kind: kind,
+    })
 }
 
 fn read_unknown_value(

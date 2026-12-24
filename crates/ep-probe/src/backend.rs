@@ -216,13 +216,29 @@ pub trait ProbeBackend: Send {
 }
 
 /// Optional SWO/ITM source sub-interface (M3).
+///
+/// Default implementation fails closed with `UNSUPPORTED_CAPABILITY` so a
+/// backend with `trace.swo_itm == false` can never accidentally return empty
+/// success or masquerade another channel as SWO.
 pub trait SwoSource {
-    fn read_swo(&mut self) -> Result<Vec<u8>, ErrorInfo>;
+    fn read_swo(&mut self) -> Result<Vec<u8>, ErrorInfo> {
+        Err(ErrorInfo::swo_unsupported())
+    }
 }
 
 /// Optional host-side RTT source sub-interface (M3).
+///
+/// Host-side RTT normally uses RAM scanning + `ProbeBackend::read_memory` /
+/// `write_memory` (see `ep-daemon` RTT engine), which works uniformly across
+/// GDB RSP backends. Native firmware RTT adapters may override `read_rtt`.
 pub trait RttSource {
-    fn read_rtt(&mut self, channel: usize) -> Result<Vec<u8>, ErrorInfo>;
+    fn read_rtt(&mut self, _channel: usize) -> Result<Vec<u8>, ErrorInfo> {
+        Err(
+            ErrorInfo::unsupported_capability("native_rtt_source").next_action(
+                "使用主机侧 RTT（`embedpilot rtt read --session <ID>`，直接扫描目标 RAM 控制块）",
+            ),
+        )
+    }
     fn rtt_dropped_bytes(&self) -> u64 {
         0
     }
