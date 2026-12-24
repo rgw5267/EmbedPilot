@@ -485,7 +485,11 @@ impl JLinkGdbServerBackend {
         let timeout = config.rsp_timeout;
         Self {
             config,
-            session: GdbServerSession::new(target, timeout),
+            session: GdbServerSession::new(
+                target,
+                timeout,
+                crate::gdb_backend::GdbServerFlavor::JLink,
+            ),
             selector_serial: None,
             probe_serial: None,
             connected: false,

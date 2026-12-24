@@ -48,6 +48,19 @@ pub struct MockServerConfig {
     pub memory_error: bool,
     /// Preloaded memory bytes.
     pub memory: HashMap<u32, u8>,
+    /// Emulate SEGGER J-Link GDB Server monitor semantics:
+    /// - `vCont?` -> empty packet
+    /// - `monitor reset halt` -> bare hex text `"Expected an decimal digit (0-9)\r\n"` (no trailing `OK`)
+    /// - `monitor reset` -> bare hex text `"Resetting target\r\n"` (no trailing `OK`)
+    /// - `monitor halt` -> literal `OK`
+    /// - `?` -> `S05`
+    pub segger_monitor: bool,
+    /// If set, `monitor reset` returns this text (bare hex under `segger_monitor`) and does not reset PC.
+    pub fail_reset_text: Option<String>,
+    /// If true, `monitor reset` reports success text but leaves PC unchanged.
+    pub reset_keeps_pc: bool,
+    /// Emit multiple `O<hex>` console packets before final `OK` (OpenOCD style).
+    pub multi_chunk_monitor: bool,
 }
 
 impl Default for MockServerConfig {
@@ -66,6 +79,10 @@ impl Default for MockServerConfig {
             step_bytes: 2,
             memory_error: false,
             memory: HashMap::new(),
+            segger_monitor: false,
+            fail_reset_text: None,
+            reset_keeps_pc: false,
+            multi_chunk_monitor: false,
         }
     }
 }
@@ -96,6 +113,8 @@ pub struct MockLog {
     /// Payloads sent back for each processed request (for test debugging).
     pub replies: Vec<Vec<String>>,
     pub written_replies: Vec<String>,
+    /// Decoded `qRcmd` monitor command strings in order.
+    pub monitor_commands: Vec<String>,
 }
 
 struct CoreState {
@@ -142,11 +161,18 @@ impl MockGdbServer {
         regs[14] = 0xFFFF_FFFF; // lr
         regs[15] = config.initial_pc;
         regs[16] = 0x0100_0000; // xpsr
+        let mut memory = config.memory.clone();
+        if config.segger_monitor {
+            let word = (config.reset_pc | 1).to_le_bytes();
+            for (idx, byte) in word.iter().enumerate() {
+                memory.entry(0x0800_0004 + idx as u32).or_insert(*byte);
+            }
+        }
         let shared = Arc::new(ServerShared {
             log: Mutex::new(MockLog::default()),
             core: Mutex::new(CoreState {
                 regs,
-                memory: config.memory.clone(),
+                memory,
                 running: false,
             }),
             config: Mutex::new(config),
@@ -443,13 +469,16 @@ fn build_replies(
         )];
     }
     if payload == "vCont?" {
-        return vec![if config.vcont {
+        return vec![if config.vcont && !config.segger_monitor {
             "vCont;c;C;s;S".to_owned()
         } else {
             String::new()
         }];
     }
     if payload == "?" {
+        if config.segger_monitor {
+            return vec!["S05".to_owned()];
+        }
         let pc = shared.core.lock().unwrap().regs[15];
         return vec![stop_reply_05(pc)];
     }
@@ -548,12 +577,51 @@ fn build_replies(
     if let Some(rest) = payload.strip_prefix("qRcmd,") {
         if let Some(command_bytes) = decode_hex(rest) {
             let command = String::from_utf8_lossy(&command_bytes).into_owned();
-            if command.trim() == "reset halt" {
+            shared
+                .log
+                .lock()
+                .unwrap()
+                .monitor_commands
+                .push(command.clone());
+            if config.segger_monitor {
+                return match command.trim() {
+                    "reset halt" => {
+                        vec![encode_hex(b"Expected an decimal digit (0-9)\r\n")]
+                    }
+                    "reset" => {
+                        if let Some(text) = &config.fail_reset_text {
+                            return vec![encode_hex(text.as_bytes())];
+                        }
+                        let mut core = shared.core.lock().unwrap();
+                        if !config.reset_keeps_pc {
+                            core.regs[15] = config.reset_pc;
+                        }
+                        core.running = false;
+                        vec![encode_hex(b"Resetting target\r\n")]
+                    }
+                    "halt" => {
+                        shared.core.lock().unwrap().running = false;
+                        vec!["OK".to_owned()]
+                    }
+                    "IsHalted" => vec![encode_hex(b"Halted\r\n")],
+                    other => vec![encode_hex(
+                        format!("Unknown command {other}\r\n").as_bytes(),
+                    )],
+                };
+            }
+            if matches!(command.trim(), "reset halt" | "reset") {
                 let mut core = shared.core.lock().unwrap();
                 core.regs[15] = config.reset_pc;
                 core.running = false;
             }
             let text = format!("Executed: {command}\n");
+            if config.multi_chunk_monitor {
+                return vec![
+                    format!("O{}", encode_hex(b"Resetting target...\n")),
+                    format!("O{}", encode_hex(b"Target halted.\n")),
+                    "OK".to_owned(),
+                ];
+            }
             return vec![format!("O{}", encode_hex(text.as_bytes())), "OK".to_owned()];
         }
         return vec!["E01".to_owned()];

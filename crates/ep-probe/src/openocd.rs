@@ -166,7 +166,11 @@ impl OpenOcdBackend {
         let timeout = config.rsp_timeout;
         Self {
             config,
-            session: GdbServerSession::new(target, timeout),
+            session: GdbServerSession::new(
+                target,
+                timeout,
+                crate::gdb_backend::GdbServerFlavor::OpenOcd,
+            ),
             connected: false,
             cfg_path: None,
         }
@@ -295,8 +299,7 @@ impl OpenOcdBackend {
         };
         let combined = format!("{}\n{}", result.output, result.raw_reply);
         let lower = combined.to_ascii_lowercase();
-        if lower.contains("error") || lower.contains("failed") || lower.contains("invalid command")
-        {
+        if result.has_error_text() || lower.contains("invalid command") {
             return Err(ErrorInfo::gdb_rsp(format!(
                 "OpenOCD `{label}` 执行失败：{}",
                 result.output.trim()

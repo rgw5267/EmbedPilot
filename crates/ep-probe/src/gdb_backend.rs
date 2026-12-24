@@ -8,13 +8,21 @@
 use std::time::Duration;
 
 use ep_core::{
-    codes, CoreRegisters, ErrorInfo, ExceptionFrame, FaultRegisters, StopId, StopInfo, StopReason,
-    TargetInfo, TargetRunState,
+    codes, CoreRegisters, ErrorCategory, ErrorInfo, ExceptionFrame, FaultRegisters, StopId,
+    StopInfo, StopReason, TargetInfo, TargetRunState,
 };
 
 use crate::backend::{BreakpointInfo, ConnectInfo};
 use crate::gdbrsp::{GdbBreakKind, GdbRspClient, GdbStopReply};
 use crate::gdbserver::ManagedServer;
+
+/// GDB Server implementation flavor, determining monitor/reset dialect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GdbServerFlavor {
+    JLink,
+    OpenOcd,
+    Generic,
+}
 
 /// Shared GDB RSP session plus optional supervised GDB server process.
 ///
@@ -36,9 +44,9 @@ impl std::fmt::Debug for GdbServerSession {
 }
 
 impl GdbServerSession {
-    pub fn new(target: TargetInfo, timeout: Duration) -> Self {
+    pub fn new(target: TargetInfo, timeout: Duration, flavor: GdbServerFlavor) -> Self {
         Self {
-            session: GdbBackendSession::new(target, timeout),
+            session: GdbBackendSession::new(target, timeout, flavor),
             server: None,
         }
     }
@@ -68,6 +76,7 @@ const SCS_DFSR: u32 = 0xE000_ED30;
 const SCS_MMFAR: u32 = 0xE000_ED34;
 const SCS_BFAR: u32 = 0xE000_ED38;
 const SCS_AFSR: u32 = 0xE000_ED3C;
+const SCS_VTOR: u32 = 0xE000_ED08;
 
 /// How a GDB server should be brought into a halted state on connect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,25 +92,29 @@ pub enum ConnectMode {
 pub struct GdbBackendSession {
     client: Option<GdbRspClient>,
     target: TargetInfo,
+    flavor: GdbServerFlavor,
     stop_id: StopId,
     run_state: TargetRunState,
     last_stop_reason: Option<StopReason>,
     last_pc: u32,
     breakpoints: Vec<(u32, GdbBreakKind)>,
     timeout: Duration,
+    warnings: Vec<String>,
 }
 
 impl GdbBackendSession {
-    pub fn new(target: TargetInfo, timeout: Duration) -> Self {
+    pub fn new(target: TargetInfo, timeout: Duration, flavor: GdbServerFlavor) -> Self {
         Self {
             client: None,
             target,
+            flavor,
             stop_id: StopId::ZERO,
             run_state: TargetRunState::Halted,
             last_stop_reason: None,
             last_pc: 0,
             breakpoints: Vec::new(),
             timeout,
+            warnings: Vec::new(),
         }
     }
 
@@ -152,15 +165,12 @@ impl GdbBackendSession {
 
         match mode {
             ConnectMode::ResetAndHalt => {
-                // Both JLinkGDBServerCL and OpenOCD understand `monitor reset halt`.
-                if let Err(monitor_err) = client.monitor("reset halt") {
-                    if monitor_err.code == codes::TIMEOUT {
-                        return Err(monitor_err);
-                    }
-                    // Some servers reset on connect; fall back to interrupting
-                    // and querying the stop state.
-                    client.interrupt_and_wait()?;
-                }
+                Self::run_reset_and_verify(
+                    &self.target,
+                    self.flavor,
+                    &mut client,
+                    &mut self.warnings,
+                )?;
             }
             ConnectMode::AttachOnly => match client.query_stop_reply() {
                 Ok(stop) if matches!(stop.kind, 'T' | 'S') => {}
@@ -270,8 +280,15 @@ impl GdbBackendSession {
         if !self.is_connected() {
             return Err(ErrorInfo::not_connected());
         }
-        let client = self.client_mut()?;
-        client.monitor("reset halt")?;
+        self.warnings.clear();
+        self.run_state = TargetRunState::Halted;
+        {
+            let flavor = self.flavor;
+            let target = self.target.clone();
+            let warnings = &mut self.warnings;
+            let client = self.client.as_mut().ok_or_else(ErrorInfo::not_connected)?;
+            Self::run_reset_and_verify(&target, flavor, client, warnings)?;
+        }
         let regs = self.read_core_registers()?;
         self.stop_id = self.stop_id.next();
         self.run_state = TargetRunState::Halted;
@@ -282,6 +299,105 @@ impl GdbBackendSession {
             reason: StopReason::Reset,
             pc: regs.pc,
         })
+    }
+
+    /// Warnings recorded during the most recent reset (e.g. bootloader PC offset).
+    pub fn reset_warnings(&self) -> &[String] {
+        &self.warnings
+    }
+
+    fn run_reset_and_verify(
+        target: &TargetInfo,
+        flavor: GdbServerFlavor,
+        client: &mut GdbRspClient,
+        warnings: &mut Vec<String>,
+    ) -> Result<(), ErrorInfo> {
+        warnings.clear();
+        let pre_pc = read_core_regs_optional(client).map(|regs| regs.pc & !1);
+
+        match flavor {
+            GdbServerFlavor::JLink => {
+                // SEGGER J-Link GDB Server rejects `reset halt` (`Expected an
+                // decimal digit (0-9)`) and returns bare hex-encoded text for
+                // `reset` without a trailing `OK`.
+                client.monitor_checked("reset", true)?;
+                client.monitor_checked("halt", true)?;
+            }
+            GdbServerFlavor::OpenOcd | GdbServerFlavor::Generic => {
+                let handled = match client.monitor("reset halt") {
+                    Ok(result) => {
+                        !(result.has_error_text()
+                            || (result.output.trim().is_empty() && result.raw_reply.is_empty()))
+                    }
+                    Err(err) if err.code == codes::TIMEOUT => return Err(err),
+                    Err(_) => false,
+                };
+                if !handled {
+                    client.monitor_checked("reset", true)?;
+                    client.monitor_checked("halt", true)?;
+                }
+            }
+        }
+
+        // Confirm the core is actually halted.
+        let stop = client.query_stop_reply()?;
+        if !matches!(stop.kind, 'T' | 'S') {
+            return Err(reset_failed_error(format!(
+                "复位后目标未处于 halted 状态（`?` 返回 `{}`）",
+                stop.raw
+            )));
+        }
+
+        let regs = read_core_regs_optional(client)
+            .ok_or_else(|| reset_failed_error("复位后无法读取核心寄存器确认 PC"))?;
+        let pc = regs.pc & !1;
+
+        // Read reset vector from VTOR+4 (fallback to target flash_base+4 / 0x08000004).
+        let vtor = read_mem_u32_optional(client, SCS_VTOR).filter(|value| *value != 0);
+        let vector_addr = vtor
+            .map(|base| base.wrapping_add(4))
+            .unwrap_or_else(|| target.flash_base.wrapping_add(4));
+        let reset_vector = read_mem_u32_optional(client, vector_addr)
+            .filter(|word| *word != 0)
+            .map(|word| word & !1);
+
+        if let Some(expected) = reset_vector {
+            if pc == expected {
+                return Ok(());
+            }
+            // Never report a stale pre-reset PC as a successful reset.
+            if pre_pc == Some(pc) || !target.contains_flash(pc, 2) {
+                return Err(ErrorInfo::new(
+                    codes::RESET_PC_INVALID,
+                    ErrorCategory::Target,
+                    format!(
+                        "复位后 PC=0x{pc:08X} 与复位向量 0x{expected:08X} 不一致，且目标未跳转到复位向量（复位前 PC={}）",
+                        pre_pc
+                            .map(|value| format!("0x{value:08X}"))
+                            .unwrap_or_else(|| "未知".to_owned())
+                    ),
+                )
+                .retryable(true)
+                .next_action(
+                    "检查目标供电、BOOT 引脚与复位线路；查看 GDB Server 日志确认 `monitor reset` 是否真正生效",
+                ));
+            }
+            warnings.push(format!(
+                "复位后 PC=0x{pc:08X} 与复位向量 0x{expected:08X} 不完全一致（可能处于 Bootloader 或 GDB Server 停机位置偏差）"
+            ));
+            return Ok(());
+        }
+
+        if !target.contains_flash(pc, 2) {
+            return Err(ErrorInfo::new(
+                codes::RESET_PC_INVALID,
+                ErrorCategory::Target,
+                format!("复位后 PC=0x{pc:08X} 不在目标 Flash 合法区间内，且复位向量不可读"),
+            )
+            .retryable(true)
+            .next_action("检查目标固件向量表与 BOOT 配置后重试 `reset`"));
+        }
+        Ok(())
     }
 
     pub fn read_memory(&mut self, address: u32, length: usize) -> Result<Vec<u8>, ErrorInfo> {
@@ -464,6 +580,27 @@ pub fn decode_cortex_m_registers(raw: &[u8]) -> CoreRegisters {
         faultmask: 0,
         control: 0,
     }
+}
+
+fn read_core_regs_optional(client: &mut GdbRspClient) -> Option<CoreRegisters> {
+    client
+        .read_registers_raw()
+        .ok()
+        .map(|raw| decode_cortex_m_registers(&raw))
+}
+
+fn read_mem_u32_optional(client: &mut GdbRspClient, address: u32) -> Option<u32> {
+    let bytes = client.read_memory(address, 4).ok()?;
+    if bytes.len() != 4 {
+        return None;
+    }
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn reset_failed_error(message: impl Into<String>) -> ErrorInfo {
+    ErrorInfo::new(codes::GDB_RSP_ERROR, ErrorCategory::Target, message.into())
+        .retryable(true)
+        .next_action("执行 `halt` 后重试 `reset`；若持续失败请检查目标供电与调试探针连接")
 }
 
 fn is_exc_return(lr: u32) -> bool {

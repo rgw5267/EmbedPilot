@@ -536,3 +536,152 @@ fn openocd_backend_writes_temp_cfg_binds_loopback_and_reuses_rsp_foundation() {
     drop(backend);
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn jlink_flavor_reset_uses_reset_plus_halt_and_verifies_pc() {
+    // (c) J-Link connect & reset never send `reset halt` and return PC at reset vector.
+    let dir = temp_test_dir("jlink-segger-reset");
+    let launcher = MockLauncher::new(MockServerConfig {
+        segger_monitor: true,
+        initial_pc: 0x0800_2222,
+        reset_pc: RESET_PC,
+        ..MockServerConfig::default()
+    });
+    let executor = MockFlashExecutor::new(MockFlashMode::Success);
+    let config = jlink_config(&dir, launcher.clone(), executor);
+    let mut backend = JLinkGdbServerFactory::with_config(config)
+        .open(&ProbeSelector::default())
+        .unwrap();
+
+    let connected = backend.connect().unwrap();
+    assert_eq!(connected.stop.pc, RESET_PC);
+
+    // Move PC away via step, then reset back to reset vector.
+    let stepped = backend.step().unwrap();
+    assert_ne!(stepped.pc, RESET_PC);
+    let reset = backend.reset().unwrap();
+    assert_eq!(reset.pc, RESET_PC);
+    assert_eq!(reset.reason, ep_core::StopReason::Reset);
+    assert_eq!(backend.run_state(), TargetRunState::Halted);
+
+    backend.disconnect().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn jlink_reset_rejects_monitor_error_text_and_stale_pc() {
+    // (d1) `monitor reset` returns `"Could not reset target\r\n"` hex -> Err exit 2, no stop_id bump.
+    let server = support::MockGdbServer::start(MockServerConfig {
+        segger_monitor: true,
+        initial_pc: 0x0800_2220,
+        reset_pc: RESET_PC,
+        fail_reset_text: Some("Could not reset target\r\n".to_owned()),
+        ..MockServerConfig::default()
+    })
+    .unwrap();
+    let client = server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut session = ep_probe::gdb_backend::GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        ep_probe::GdbServerFlavor::JLink,
+    );
+    // AttachOnly skips reset on connect so we exercise reset() failure directly.
+    session
+        .attach_client(client, ep_probe::gdb_backend::ConnectMode::AttachOnly)
+        .unwrap();
+    let before_stop_id = session.stop_id();
+    let err = session.reset().unwrap_err();
+    assert_eq!(err.code, codes::GDB_RSP_ERROR);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert!(err.message.contains("Could not reset target"), "{err}");
+    assert_eq!(session.stop_id(), before_stop_id);
+    let cmds = server.log().monitor_commands;
+    assert!(!cmds.iter().any(|c| c == "reset halt"), "cmds={cmds:?}");
+    assert!(cmds.iter().any(|c| c == "reset"));
+
+    // (d2) `monitor reset` claims success text but PC stays at stale non-vector address -> RESET_PC_INVALID.
+    let stale_server = support::MockGdbServer::start(MockServerConfig {
+        segger_monitor: true,
+        initial_pc: 0x0800_2220,
+        reset_pc: RESET_PC,
+        reset_keeps_pc: true,
+        ..MockServerConfig::default()
+    })
+    .unwrap();
+    let client = stale_server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut stale_session = ep_probe::gdb_backend::GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        ep_probe::GdbServerFlavor::JLink,
+    );
+    stale_session
+        .attach_client(client, ep_probe::gdb_backend::ConnectMode::AttachOnly)
+        .unwrap();
+    let before_stop_id = stale_session.stop_id();
+    let err = stale_session.reset().unwrap_err();
+    assert_eq!(err.code, codes::RESET_PC_INVALID);
+    assert_eq!(err.category, ErrorCategory::Target);
+    assert_eq!(err.exit_code().as_i32(), 2);
+    assert_eq!(stale_session.stop_id(), before_stop_id);
+
+    // (c-wire) Happy-path J-Link session sends `reset` + `halt` and never `reset halt`.
+    let ok_server = support::MockGdbServer::start(MockServerConfig {
+        segger_monitor: true,
+        initial_pc: 0x0800_2220,
+        reset_pc: RESET_PC,
+        ..MockServerConfig::default()
+    })
+    .unwrap();
+    let client = ok_server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut ok_session = ep_probe::gdb_backend::GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        ep_probe::GdbServerFlavor::JLink,
+    );
+    ok_session
+        .attach_client(client, ep_probe::gdb_backend::ConnectMode::ResetAndHalt)
+        .unwrap();
+    let stop = ok_session.reset().unwrap();
+    assert_eq!(stop.pc, RESET_PC);
+    assert_eq!(ok_session.run_state(), TargetRunState::Halted);
+    let log = ok_server.log();
+    assert!(!log.monitor_commands.iter().any(|c| c == "reset halt"));
+    assert_eq!(
+        log.monitor_commands,
+        vec![
+            "reset".to_owned(),
+            "halt".to_owned(),
+            "reset".to_owned(),
+            "halt".to_owned()
+        ]
+    );
+    assert!(log.requests.iter().any(|r| r == "?"));
+}
+
+#[test]
+fn openocd_flavor_multi_chunk_console_and_reset_halt() {
+    // (e) OpenOCD multi-packet `O<hex>` stream + trailing `OK`, and `reset halt`.
+    let server = support::MockGdbServer::start(MockServerConfig {
+        multi_chunk_monitor: true,
+        reset_pc: RESET_PC,
+        ..MockServerConfig::default()
+    })
+    .unwrap();
+    let client = server.connect_client(Duration::from_secs(2)).unwrap();
+    let mut session = ep_probe::gdb_backend::GdbBackendSession::new(
+        ep_core::TargetInfo::gd32f303ve(),
+        Duration::from_secs(2),
+        ep_probe::GdbServerFlavor::OpenOcd,
+    );
+    session
+        .attach_client(client, ep_probe::gdb_backend::ConnectMode::ResetAndHalt)
+        .unwrap();
+    let stop = session.reset().unwrap();
+    assert_eq!(stop.pc, RESET_PC);
+    let log = server.log();
+    assert!(log.monitor_commands.iter().all(|c| c == "reset halt"));
+    assert!(log
+        .replies
+        .iter()
+        .any(|r| r.last().map(String::as_str) == Some("OK") && r.len() >= 3));
+}
