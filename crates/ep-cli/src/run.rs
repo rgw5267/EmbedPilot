@@ -78,6 +78,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     let client = DaemonClient::new(&pipe_name);
     let no_auto = cli.global.no_auto_daemon || env_flag_enabled("EMBEDPILOT_NO_AUTO_DAEMON");
 
+    let probe_open = matches!(&cli.command, Commands::Doctor(args) if args.probe_open);
     let rpc_opts = RpcOptions {
         timeout_ms: Some(cli.global.timeout.saturating_mul(1000)),
         session: session_id.clone(),
@@ -86,6 +87,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         attach_only: cli.global.attach_only,
         confirm: cli.global.confirm,
         confirm_flash: cli.global.confirm_flash,
+        probe_open,
     };
     let client_timeout = Duration::from_secs(cli.global.timeout.saturating_add(30).max(10));
 
@@ -147,7 +149,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
     }
 
     let (display_command, result) = match &cli.command {
-        Commands::Doctor => (
+        Commands::Doctor(_) => (
             "doctor",
             client.request(
                 "doctor",
@@ -904,7 +906,7 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
                 let probe_rs = &env["probe_rs"];
                 let _ = writeln!(
                     out,
-                    "  environment: probe-rs={} probes={} jlink_gdb={} openocd={} winusb_auto_switch={}",
+                    "  environment: probe-rs={} probes={} jlink_gdb_bin={} openocd_bin={} winusb_auto_switch={}",
                     str_field(probe_rs, "probe_rs_version"),
                     u64_field(probe_rs, "count").unwrap_or(0),
                     env["jlink_gdb_server"]["found"].as_bool().unwrap_or(false),

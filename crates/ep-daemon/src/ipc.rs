@@ -64,6 +64,9 @@ pub struct RpcOptions {
     pub confirm: bool,
     #[serde(default)]
     pub confirm_flash: bool,
+    /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
+    #[serde(default)]
+    pub probe_open: bool,
 }
 
 impl RpcOptions {
@@ -81,6 +84,7 @@ impl RpcOptions {
             .attach_only(self.attach_only)
             .confirm(self.confirm)
             .confirm_flash(self.confirm_flash)
+            .probe_open(self.probe_open)
     }
 }
 
@@ -946,20 +950,23 @@ mod tests {
         let opts = RpcOptions {
             timeout_ms: Some(0),
             session: Some(SessionId::new("sess-rpc")),
-            probe: Some("jlink:JL-1".to_owned()),
+            probe: Some("jlink:000069745445".to_owned()),
             target: Some("GD32F303VE".to_owned()),
             attach_only: true,
             confirm: true,
             confirm_flash: true,
+            probe_open: true,
         };
         let mapped = opts.to_call_options();
         assert_eq!(mapped.timeout, Duration::ZERO);
         assert_eq!(mapped.session, Some(SessionId::new("sess-rpc")));
-        assert_eq!(mapped.probe.as_deref(), Some("jlink:JL-1"));
+        assert_eq!(mapped.probe.as_deref(), Some("jlink:000069745445"));
         assert_eq!(mapped.target.as_deref(), Some("GD32F303VE"));
         assert!(mapped.attach_only);
         assert!(mapped.confirm);
         assert!(mapped.confirm_flash);
+        assert!(mapped.probe_open);
+        assert!(!RpcOptions::default().to_call_options().probe_open);
         assert_eq!(
             RpcOptions::default().to_call_options().timeout,
             Duration::from_secs(30)

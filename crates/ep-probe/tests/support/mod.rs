@@ -19,7 +19,7 @@ use std::time::Duration;
 use ep_core::{codes, ErrorCategory, ErrorInfo};
 use ep_probe::{
     GdbRspClient, GdbServerLauncher, JLinkExecOutcome, JLinkFlashExecutor, LaunchedGdbServer,
-    ManagedServer, ServerSpec,
+    ManagedServer, ServerFlavor, ServerSpec,
 };
 
 #[derive(Debug, Clone)]
@@ -611,6 +611,8 @@ pub struct LaunchRecord {
     pub log_dir: PathBuf,
     pub log_stem: String,
     pub ready_timeout: Duration,
+    pub rsp_timeout: Duration,
+    pub flavor: ServerFlavor,
     pub server_alive: Arc<AtomicBool>,
     pub server_stopped: Arc<AtomicBool>,
 }
@@ -702,6 +704,8 @@ impl GdbServerLauncher for MockLauncher {
             log_dir: spec.log_dir.clone(),
             log_stem: spec.log_stem.clone(),
             ready_timeout: spec.ready_timeout,
+            rsp_timeout,
+            flavor: spec.flavor,
             server_alive: Arc::clone(&alive),
             server_stopped: Arc::clone(&stopped),
         };

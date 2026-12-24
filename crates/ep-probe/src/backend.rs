@@ -183,6 +183,14 @@ pub trait ProbeBackend: Send {
     /// Apply the caller's timeout budget to backend transport operations.
     fn set_timeout(&mut self, _timeout: std::time::Duration) {}
 
+    /// One-shot probe/tool startup check used by `doctor --probe-open`.
+    ///
+    /// Implementations must stay within `timeout`, must not create a session or
+    /// lease, and must force-clean any child process before returning.
+    fn probe_open(&mut self, _timeout: std::time::Duration) -> Result<String, ErrorInfo> {
+        Err(ErrorInfo::unsupported_capability("probe_open"))
+    }
+
     /// Program a firmware image into target flash (L3; policy enforced by daemon).
     fn flash_program(
         &mut self,

@@ -22,6 +22,16 @@ pub const DEFAULT_READY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default polling interval while waiting for server readiness.
 pub const DEFAULT_READY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
+/// Kind of served tool for stage-aware startup log diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ServerFlavor {
+    /// Generic GDB server (e.g. OpenOCD) or test script.
+    #[default]
+    Generic,
+    /// SEGGER `JLinkGDBServerCL.exe` with J-Link USB probe / target stages.
+    JLinkGdbServer,
+}
+
 static LOG_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Allocate an unused ephemeral TCP port on `127.0.0.1`.
@@ -60,6 +70,7 @@ pub struct ServerSpec {
     pub port: u16,
     pub ready_timeout: Duration,
     pub ready_poll_interval: Duration,
+    pub flavor: ServerFlavor,
 }
 
 impl ServerSpec {
@@ -74,6 +85,7 @@ impl ServerSpec {
             port,
             ready_timeout: DEFAULT_READY_TIMEOUT,
             ready_poll_interval: DEFAULT_READY_POLL_INTERVAL,
+            flavor: ServerFlavor::Generic,
         }
     }
 }
@@ -209,22 +221,14 @@ impl SupervisedServer {
         );
         let _ = log_file.flush();
 
-        let mut command = Command::new(&spec.program);
+        let mut command = build_server_command(&spec.program, &spec.args);
         command
-            .args(&spec.args)
             .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::null())
             .stdout(Stdio::from(log_clone))
             .stderr(Stdio::from(log_file));
         if let Some(dir) = &spec.work_dir {
             command.current_dir(dir);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW: avoid flashing a console window for background servers.
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
         }
 
         let child = command.spawn().map_err(|err| {
@@ -262,6 +266,15 @@ impl SupervisedServer {
                 match child.try_wait() {
                     Ok(Some(status)) => {
                         server.stopped = true;
+                        if spec.flavor == ServerFlavor::JLinkGdbServer {
+                            let raw_log = read_log_prefix(&server.log_path, 64 * 1024);
+                            return Err(jlink_startup_exit_error(
+                                &server.program,
+                                &server.log_path,
+                                status,
+                                &raw_log,
+                            ));
+                        }
                         let tail = log_tail(&server.log_path, 2048);
                         return Err(ErrorInfo::gdb_server_exited(format!(
                             "GDB Server `{}` 启动后异常退出（status={status}，log={}）{}",
@@ -296,17 +309,29 @@ impl SupervisedServer {
 
             let now = Instant::now();
             if now >= deadline {
-                let tail = log_tail(&server.log_path, 2048);
                 let log_path = server.log_path.clone();
+                let err = if spec.flavor == ServerFlavor::JLinkGdbServer {
+                    let raw_log = read_log_prefix(&log_path, 64 * 1024);
+                    jlink_startup_timeout_error(
+                        &spec.program,
+                        &log_path,
+                        spec.ready_timeout,
+                        spec.port,
+                        &raw_log,
+                    )
+                } else {
+                    let tail = log_tail(&log_path, 2048);
+                    ErrorInfo::timeout(format!(
+                        "GDB Server `{}` 未在 {} ms 内监听 127.0.0.1:{}（log={}）{}",
+                        spec.program.display(),
+                        spec.ready_timeout.as_millis(),
+                        spec.port,
+                        log_path.display(),
+                        tail
+                    ))
+                };
                 server.stop();
-                return Err(ErrorInfo::timeout(format!(
-                    "GDB Server `{}` 未在 {} ms 内监听 127.0.0.1:{}（log={}）{}",
-                    spec.program.display(),
-                    spec.ready_timeout.as_millis(),
-                    spec.port,
-                    log_path.display(),
-                    tail
-                )));
+                return Err(err);
             }
             let remaining = deadline.saturating_duration_since(now);
             std::thread::sleep(poll.min(remaining));
@@ -387,6 +412,213 @@ impl Drop for SupervisedServer {
     }
 }
 
+#[cfg(windows)]
+fn build_server_command(program: &Path, args: &[String]) -> Command {
+    use std::os::windows::process::CommandExt;
+    // CREATE_NO_WINDOW: avoid flashing a console window for background servers.
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let is_script = program
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"));
+    let mut command = if is_script {
+        // Allow wrapper/batch scripts (also used by deterministic mock HIL tests)
+        // to be launched without a real SEGGER/OpenOCD binary.
+        let mut cmd = Command::new("cmd");
+        cmd.arg("/C").arg(program);
+        cmd.args(args);
+        cmd
+    } else {
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    };
+    command.creation_flags(CREATE_NO_WINDOW);
+    command
+}
+
+#[cfg(not(windows))]
+fn build_server_command(program: &Path, args: &[String]) -> Command {
+    let mut command = Command::new(program);
+    command.args(args);
+    command
+}
+
+/// Startup log stage inferred for `JLinkGDBServerCL.exe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JLinkStartupStage {
+    /// Log has not reached `J-Link is connected` (still opening/selecting the
+    /// J-Link USB probe, or hung before `Connecting to J-Link...`).
+    ProbeUsb,
+    /// J-Link USB probe opened; log shows target board connection stage.
+    TargetBoard,
+}
+
+/// Classify the current stage of a `JLinkGDBServerCL.exe` startup log.
+///
+/// Note: the startup banner contains `Target connection timeout: ...` before
+/// the USB probe is opened; that phrase must not be treated as target stage.
+pub fn classify_jlink_startup_stage(log_text: &str) -> JLinkStartupStage {
+    let lower = log_text.to_ascii_lowercase();
+    let probe_connected_markers = [
+        "j-link is connected",
+        "connected to j-link",
+        "connecting to target",
+        "connected to target",
+        "checking target voltage",
+    ];
+    if probe_connected_markers
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        JLinkStartupStage::TargetBoard
+    } else {
+        JLinkStartupStage::ProbeUsb
+    }
+}
+
+fn first_log_line_containing<'a>(log_text: &'a str, needles: &[&str]) -> Option<&'a str> {
+    log_text.lines().map(str::trim).find(|line| {
+        if line.is_empty() {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        needles.iter().any(|needle| lower.contains(needle))
+    })
+}
+
+fn jlink_startup_timeout_error(
+    program: &Path,
+    log_path: &Path,
+    timeout: Duration,
+    port: u16,
+    raw_log: &str,
+) -> ErrorInfo {
+    let tail = log_tail(log_path, 2048);
+    match classify_jlink_startup_stage(raw_log) {
+        JLinkStartupStage::ProbeUsb => {
+            let hint = first_log_line_containing(
+                raw_log,
+                &["connecting to j-link", "could not select j-link"],
+            )
+            .map(|line| format!("；最后阶段日志：{line}"))
+            .unwrap_or_else(|| {
+                "；日志尚未出现 `J-Link is connected`（停在 `Connecting to J-Link...` 之前/之中）"
+                    .to_owned()
+            });
+            ErrorInfo::probe_connect_timeout(
+                format!(
+                    "[阶段 = 连接 J-Link USB 探针] GDB Server `{}` 未在 {} ms 内就绪（127.0.0.1:{port}，log={}{hint}）{}",
+                    program.display(),
+                    timeout.as_millis(),
+                    log_path.display(),
+                    tail
+                ),
+                "检查 J-Link 探针 USB 是否被其它工具（JLinkGDBServer/JLink/J-Flash/IDE）占用；尝试拔插 USB 或更换端口/线缆；确认使用 SEGGER 官方驱动且未切到 WinUSB；运行 `embedpilot doctor --backend jlink-gdb-server --probe-open --json` 或 `embedpilot doctor --json` 确认探针检测后再重试",
+            )
+        }
+        JLinkStartupStage::TargetBoard => {
+            let hint = first_log_line_containing(
+                raw_log,
+                &[
+                    "connecting to target",
+                    "checking target voltage",
+                    "target voltage",
+                    "target connection failed",
+                    "connected to j-link",
+                    "j-link is connected",
+                ],
+            )
+            .map(|line| format!("；最后阶段日志：{line}"))
+            .unwrap_or_default();
+            ErrorInfo::target_connect_timeout(
+                format!(
+                    "[阶段 = 连接目标板（SWD/供电/接线）] GDB Server `{}` 已连上 J-Link 但在 {} ms 内未就绪（127.0.0.1:{port}，log={}{hint}）{}",
+                    program.display(),
+                    timeout.as_millis(),
+                    log_path.display(),
+                    tail
+                ),
+                "检查目标板供电电压（VTref，建议 >=1500mV）、SWDIO/SWCLK/GND 接线、复位/启动引脚与目标器件型号；确认目标未处于异常复位/断连状态；必要时增大 --timeout 后重试",
+            )
+        }
+    }
+}
+
+fn jlink_startup_exit_error(
+    program: &Path,
+    log_path: &Path,
+    status: std::process::ExitStatus,
+    raw_log: &str,
+) -> ErrorInfo {
+    let lower = raw_log.to_ascii_lowercase();
+    let tail = log_tail(log_path, 2048);
+    if let Some(line) = first_log_line_containing(raw_log, &["could not select j-link"]) {
+        return ErrorInfo::probe_not_found(
+            format!(
+                "[阶段 = 连接 J-Link USB 探针] GDB Server `{}` 启动后快速退出（status={status}）：{line}（log={}）{}",
+                program.display(),
+                log_path.display(),
+                tail
+            ),
+            "检查 `--probe jlink:<十进制SN>` 是否与已连接 J-Link 探针一致（JLinkGDBServerCL.exe `-USB` 仅支持十进制数字 S/N）；确认探针已插好且未被其它工具占用；运行 `embedpilot doctor --backend jlink-gdb-server --probe-open --json` 复测",
+        );
+    }
+    if lower.contains("connecting to j-link failed")
+        || lower.contains("could not connect to j-link")
+    {
+        let reason = first_log_line_containing(
+            raw_log,
+            &["connecting to j-link failed", "could not connect to j-link"],
+        )
+        .unwrap_or("Connecting to J-Link failed");
+        return ErrorInfo::new(
+            codes::GDB_SERVER_EXITED,
+            ErrorCategory::Probe,
+            format!(
+                "[阶段 = 连接 J-Link USB 探针] GDB Server `{}` 启动失败并退出（status={status}）：{reason}（log={}）{}",
+                program.display(),
+                log_path.display(),
+                tail
+            ),
+        )
+        .retryable(true)
+        .next_action("检查 J-Link 探针 USB 连接与 SEGGER 官方驱动；尝试拔插 USB 或更换端口/线缆；确认未被其它工具占用；运行 `embedpilot doctor --backend jlink-gdb-server --probe-open --json` 复测");
+    }
+    if lower.contains("target connection failed")
+        || lower.contains("connecting to target failed")
+        || lower.contains("could not connect to target")
+    {
+        let reason = first_log_line_containing(
+            raw_log,
+            &[
+                "target connection failed",
+                "connecting to target failed",
+                "could not connect to target",
+            ],
+        )
+        .unwrap_or("Target connection failed");
+        return ErrorInfo::new(
+            codes::GDB_SERVER_EXITED,
+            ErrorCategory::Probe,
+            format!(
+                "[阶段 = 连接目标板（SWD/供电/接线）] GDB Server `{}` 已连上 J-Link 但目标连接失败并退出（status={status}）：{reason}（log={}）{}",
+                program.display(),
+                log_path.display(),
+                tail
+            ),
+        )
+        .retryable(true)
+        .next_action("检查目标板供电（VTref）、SWDIO/SWCLK/GND 接线、复位/启动引脚与目标器件型号；必要时增大 --timeout 后重试");
+    }
+    ErrorInfo::gdb_server_exited(format!(
+        "GDB Server `{}` 启动后异常退出（status={status}，log={}）{}",
+        program.display(),
+        log_path.display(),
+        tail
+    ))
+}
+
 fn kill_child_tree(child: &mut Child) {
     #[cfg(windows)]
     {
@@ -426,23 +658,39 @@ fn sanitize_stem(stem: &str) -> String {
 }
 
 fn log_tail(path: &Path, max_bytes: u64) -> String {
-    let Ok(mut file) = File::open(path) else {
-        return String::new();
-    };
-    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
-    let start = len.saturating_sub(max_bytes);
-    if file.seek(SeekFrom::Start(start)).is_err() {
-        return String::new();
-    }
-    let mut buf = Vec::new();
-    if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
-        return String::new();
-    }
-    let text = String::from_utf8_lossy(&buf).trim().to_owned();
+    let text = read_log_slice(path, max_bytes, true);
     if text.is_empty() {
         String::new()
     } else {
         format!("\n--- log tail ---\n{text}")
+    }
+}
+
+fn read_log_prefix(path: &Path, max_bytes: u64) -> String {
+    read_log_slice(path, max_bytes, false)
+}
+
+fn read_log_slice(path: &Path, max_bytes: u64, from_end: bool) -> String {
+    let Ok(mut file) = File::open(path) else {
+        return String::new();
+    };
+    let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+    if from_end {
+        let start = len.saturating_sub(max_bytes);
+        if file.seek(SeekFrom::Start(start)).is_err() {
+            return String::new();
+        }
+        let mut buf = Vec::new();
+        if file.read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    } else {
+        let mut buf = Vec::new();
+        if file.take(max_bytes).read_to_end(&mut buf).is_err() || buf.is_empty() {
+            return String::new();
+        }
+        String::from_utf8_lossy(&buf).into_owned()
     }
 }
 
@@ -669,6 +917,141 @@ mod tests {
         }
         // Subsequent stops are idempotent and fast.
         server.stop();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn classifies_jlink_startup_log_stages() {
+        assert_eq!(
+            classify_jlink_startup_stage(""),
+            JLinkStartupStage::ProbeUsb,
+            "empty log means probe USB has not opened yet"
+        );
+        assert_eq!(
+            classify_jlink_startup_stage(
+                "Target connection timeout: 0 ms\nConnecting to J-Link...\n"
+            ),
+            JLinkStartupStage::ProbeUsb
+        );
+        assert_eq!(
+            classify_jlink_startup_stage(
+                "Connecting to J-Link...\nJ-Link is connected.\nConnecting to target...\n"
+            ),
+            JLinkStartupStage::TargetBoard
+        );
+        assert_eq!(
+            classify_jlink_startup_stage("J-Link is connected.\nChecking target voltage...\n"),
+            JLinkStartupStage::TargetBoard
+        );
+    }
+
+    fn jlink_flavor_spec(dir: &Path, script_body_win: &str, script_body_unix: &str) -> ServerSpec {
+        let port = allocate_loopback_port().unwrap();
+        let script = dir.join(if cfg!(windows) {
+            "fake-jlink.cmd"
+        } else {
+            "fake-jlink.sh"
+        });
+        let body = if cfg!(windows) {
+            script_body_win
+        } else {
+            script_body_unix
+        };
+        fs::write(&script, body).unwrap();
+        let (program, args) = spawn_shell_script(&script, &[]);
+        let mut spec = ServerSpec::new(program, port, dir.join("logs"), "fake-jlink");
+        spec.args = args;
+        spec.flavor = ServerFlavor::JLinkGdbServer;
+        spec.ready_timeout = Duration::from_millis(350);
+        spec.ready_poll_interval = Duration::from_millis(25);
+        spec
+    }
+
+    #[test]
+    fn jlink_flavor_timeout_before_probe_connected_reports_probe_usb_stage() {
+        let dir = temp_log_dir("jlink-probe-timeout");
+        let spec = jlink_flavor_spec(
+            &dir,
+            "@echo Connecting to J-Link... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'Connecting to J-Link...' >&2\nsleep 30\n",
+        );
+        let err = SupervisedServer::spawn_and_wait_ready(&spec).unwrap_err();
+        assert_eq!(err.code, codes::PROBE_CONNECT_TIMEOUT, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Timeout);
+        assert_eq!(err.exit_code().as_i32(), 3);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("阶段 = 连接 J-Link USB 探针"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Connecting to J-Link"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("USB"), "{}", err.next_action);
+        assert!(err.next_action.contains("doctor"), "{}", err.next_action);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jlink_flavor_timeout_after_probe_connected_reports_target_board_stage() {
+        let dir = temp_log_dir("jlink-target-timeout");
+        let spec = jlink_flavor_spec(
+            &dir,
+            "@echo J-Link is connected. 1>&2\r\n@echo Connecting to target... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'J-Link is connected.' >&2\necho 'Connecting to target...' >&2\nsleep 30\n",
+        );
+        let err = SupervisedServer::spawn_and_wait_ready(&spec).unwrap_err();
+        assert_eq!(err.code, codes::TARGET_CONNECT_TIMEOUT, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Timeout);
+        assert_eq!(err.exit_code().as_i32(), 3);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("阶段 = 连接目标板（SWD/供电/接线）"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("J-Link is connected"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("SWD"), "{}", err.next_action);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jlink_flavor_fast_fails_on_could_not_select_jlink_with_reason() {
+        let dir = temp_log_dir("jlink-select-fail");
+        let spec = jlink_flavor_spec(
+            &dir,
+            "@echo Could not select J-Link with specified S/N (69745445). 1>&2\r\n@exit /b 1\r\n",
+            "#!/bin/sh\necho 'Could not select J-Link with specified S/N (69745445).' >&2\nexit 1\n",
+        );
+        let start = Instant::now();
+        let err = SupervisedServer::spawn_and_wait_ready(&spec).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "fast exit should not wait for ready timeout"
+        );
+        assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Probe);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.retryable);
+        assert!(
+            err.message
+                .contains("Could not select J-Link with specified S/N (69745445)."),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("阶段 = 连接 J-Link USB 探针"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("doctor"), "{}", err.next_action);
         let _ = fs::remove_dir_all(&dir);
     }
 }

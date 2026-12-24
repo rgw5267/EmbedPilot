@@ -61,6 +61,8 @@ pub struct CallOptions {
     pub confirm: bool,
     /// Explicit M1 high-risk confirmation for L3 flash erase/program (`--confirm-flash`).
     pub confirm_flash: bool,
+    /// `doctor --probe-open`: run a bounded one-shot GDB Server startup probe.
+    pub probe_open: bool,
 }
 
 impl Default for CallOptions {
@@ -73,6 +75,7 @@ impl Default for CallOptions {
             attach_only: false,
             confirm: false,
             confirm_flash: false,
+            probe_open: false,
         }
     }
 }
@@ -124,6 +127,12 @@ impl CallOptions {
     #[must_use]
     pub fn confirm_flash(mut self, confirm_flash: bool) -> Self {
         self.confirm_flash = confirm_flash;
+        self
+    }
+
+    #[must_use]
+    pub fn probe_open(mut self, probe_open: bool) -> Self {
+        self.probe_open = probe_open;
         self
     }
 }
@@ -292,13 +301,13 @@ impl Daemon {
         opts: &CallOptions,
     ) -> Result<DoctorReport, ErrorInfo> {
         timeout_guard(opts, "doctor")?;
+        let start = Instant::now();
         let environment = self.environment_report();
 
         if backend != BackendKind::Fake {
-            return self.doctor_environment_backend(backend, opts, environment);
+            return self.doctor_environment_backend(backend, opts, environment, start);
         }
 
-        let start = Instant::now();
         let descriptor = self
             .registry
             .describe(backend)
@@ -406,6 +415,14 @@ impl Daemon {
             });
         }
 
+        if opts.probe_open {
+            checks.push(DoctorCheck {
+                name: "probe_open".to_owned(),
+                status: CheckStatus::Warn,
+                detail: "--probe-open 当前仅支持 --backend jlink-gdb-server/auto；FakeBackend 不打开 USB、不启动真实 GDB Server".to_owned(),
+            });
+        }
+
         if let Err(err) = check_elapsed(start, opts, "doctor") {
             let _ = backend_impl.disconnect();
             return Err(err);
@@ -467,6 +484,7 @@ impl Daemon {
         backend: BackendKind,
         opts: &CallOptions,
         environment: EnvironmentReport,
+        start: Instant,
     ) -> Result<DoctorReport, ErrorInfo> {
         timeout_guard(opts, "doctor")?;
         let target = TargetInfo::gd32f303ve();
@@ -508,8 +526,8 @@ impl Daemon {
             },
         });
 
-        let jlink_check = |lookup: &crate::reports::ToolInfo, role: &str| DoctorCheck {
-            name: role.to_owned(),
+        let tool_binary_check = |lookup: &crate::reports::ToolInfo, check_name: &str| DoctorCheck {
+            name: check_name.to_owned(),
             status: if lookup.found {
                 CheckStatus::Pass
             } else {
@@ -517,21 +535,27 @@ impl Daemon {
             },
             detail: if lookup.found {
                 format!(
-                    "{} 已找到：{}（来源：{}）",
+                    "{} 可执行文件已找到：{}（来源：{}）；仅表示工具二进制可用性，不表示探针硬件或目标已连通（默认 doctor 不打开 USB）",
                     lookup.name,
                     lookup.path.as_deref().unwrap_or("-"),
                     lookup.source.as_deref().unwrap_or("-")
                 )
             } else {
-                format!("{} 未找到：{}", lookup.name, lookup.install_hint)
+                format!(
+                    "{} 可执行文件未找到：{}（仅工具二进制可用性检查，不涉及探针硬件连接）",
+                    lookup.name, lookup.install_hint
+                )
             },
         };
-        checks.push(jlink_check(
+        checks.push(tool_binary_check(
             &environment.jlink_gdb_server,
-            "jlink_gdb_server",
+            "jlink_gdb_server_binary",
         ));
-        checks.push(jlink_check(&environment.jlink_exe, "jlink_exe"));
-        checks.push(jlink_check(&environment.openocd, "openocd"));
+        checks.push(tool_binary_check(
+            &environment.jlink_exe,
+            "jlink_exe_binary",
+        ));
+        checks.push(tool_binary_check(&environment.openocd, "openocd_binary"));
         checks.push(DoctorCheck {
             name: "driver_policy".to_owned(),
             status: CheckStatus::Pass,
@@ -549,20 +573,56 @@ impl Daemon {
             ),
         });
 
+        let run_probe_open = |checks: &mut Vec<DoctorCheck>| -> Result<(), ErrorInfo> {
+            let selector = ProbeSelector {
+                serial: opts.probe.clone(),
+                target_part: opts.target.clone(),
+            };
+            let mut backend_impl = self.registry.open(BackendKind::JLinkGdbServer, &selector)?;
+            let remaining = opts.timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                let _ = backend_impl.disconnect();
+                return Err(ErrorInfo::timeout(
+                    "doctor --probe-open 超时：在启动 GDB Server 探测前时间预算已耗尽",
+                ));
+            }
+            let detail = backend_impl.probe_open(remaining)?;
+            let _ = backend_impl.disconnect();
+            check_elapsed(start, opts, "doctor")?;
+            checks.push(DoctorCheck {
+                name: "probe_open".to_owned(),
+                status: CheckStatus::Pass,
+                detail,
+            });
+            Ok(())
+        };
+
         let (backend_info, capabilities) = match backend {
-            BackendKind::Auto => (
-                BackendInfo {
-                    kind: BackendKind::Auto,
-                    name: "auto".to_owned(),
-                    implementation: "EmbedPilotAutoRouter".to_owned(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
-                    serial: None,
-                    transport: "selector-routing".to_owned(),
-                    description: "按 selector/枚举结果路由：CMSIS-DAP -> probe-rs，J-Link -> jlink-gdb-server，ST-Link/兜底 -> openocd；绝不会自动切换 USB 驱动".to_owned(),
-                },
-                ep_core::ProbeCapabilities::default(),
-            ),
+            BackendKind::Auto => {
+                if opts.probe_open {
+                    run_probe_open(&mut checks)?;
+                }
+                (
+                    BackendInfo {
+                        kind: BackendKind::Auto,
+                        name: "auto".to_owned(),
+                        implementation: "EmbedPilotAutoRouter".to_owned(),
+                        version: env!("CARGO_PKG_VERSION").to_owned(),
+                        serial: None,
+                        transport: "selector-routing".to_owned(),
+                        description: "按 selector/枚举结果路由：CMSIS-DAP -> probe-rs，J-Link -> jlink-gdb-server，ST-Link/兜底 -> openocd；绝不会自动切换 USB 驱动".to_owned(),
+                    },
+                    ep_core::ProbeCapabilities::default(),
+                )
+            }
             BackendKind::ProbeRs => {
+                if opts.probe_open {
+                    checks.push(DoctorCheck {
+                        name: "probe_open".to_owned(),
+                        status: CheckStatus::Warn,
+                        detail: "--probe-open 当前仅支持 --backend jlink-gdb-server/auto；probe-rs 后端未执行 GDB Server 启动探测".to_owned(),
+                    });
+                }
                 let descriptor = self
                     .registry
                     .describe(backend)
@@ -581,17 +641,21 @@ impl Daemon {
                 )
             }
             BackendKind::JLinkGdbServer => {
-                if !environment.jlink_gdb_server.found {
-                    return Err(ErrorInfo::tool_not_found(
-                        &environment.jlink_gdb_server.name,
-                        environment.jlink_gdb_server.install_hint.clone(),
-                    ));
+                if opts.probe_open {
+                    run_probe_open(&mut checks)?;
+                } else {
+                    if !environment.jlink_gdb_server.found {
+                        return Err(ErrorInfo::tool_not_found(
+                            &environment.jlink_gdb_server.name,
+                            environment.jlink_gdb_server.install_hint.clone(),
+                        ));
+                    }
+                    checks.push(DoctorCheck {
+                        name: "probe_open".to_owned(),
+                        status: CheckStatus::Warn,
+                        detail: "未执行探针/目标连通性探测（doctor 默认不打开 USB、不启动真实 GDB Server，仅检查工具二进制可用性）；如需启动探测请加 `--probe-open`（配合 --timeout）".to_owned(),
+                    });
                 }
-                checks.push(DoctorCheck {
-                    name: "connect".to_owned(),
-                    status: CheckStatus::Pass,
-                    detail: "JLinkGDBServerCL.exe 路径自检通过（doctor 不启动真实 GDB Server，不占用租约）".to_owned(),
-                });
                 let descriptor = self
                     .registry
                     .describe(backend)
@@ -617,9 +681,13 @@ impl Daemon {
                     ));
                 }
                 checks.push(DoctorCheck {
-                    name: "connect".to_owned(),
-                    status: CheckStatus::Pass,
-                    detail: "openocd 路径自检通过（doctor 不启动真实 OpenOCD 子进程，不占用租约）".to_owned(),
+                    name: "probe_open".to_owned(),
+                    status: CheckStatus::Warn,
+                    detail: if opts.probe_open {
+                        "--probe-open 当前仅支持 --backend jlink-gdb-server/auto；未启动真实 OpenOCD 子进程，不占用租约".to_owned()
+                    } else {
+                        "openocd 可执行文件路径自检通过（doctor 不启动真实 OpenOCD 子进程，不占用租约；探针/目标连通性未检测）".to_owned()
+                    },
                 });
                 let descriptor = self
                     .registry
@@ -666,6 +734,8 @@ impl Daemon {
                 "jlink_gdb_server_found": environment.jlink_gdb_server.found,
                 "openocd_found": environment.openocd.found,
                 "winusb_auto_switch": environment.driver_guidance.winusb_auto_switch,
+                "probe_open_executed": opts.probe_open
+                    && matches!(backend, BackendKind::Auto | BackendKind::JLinkGdbServer),
             })),
             Vec::new(),
         )?;
@@ -772,8 +842,16 @@ impl Daemon {
                 return Err(err);
             }
         };
+        let remaining = opts.timeout.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            let _ = backend_impl.disconnect();
+            self.leases.release(&probe_key, &session_id);
+            return Err(ErrorInfo::timeout(
+                "connect 超时：建立后端连接前时间预算已耗尽",
+            ));
+        }
         backend_impl.set_attach_only(opts.attach_only);
-        backend_impl.set_timeout(opts.timeout);
+        backend_impl.set_timeout(remaining);
 
         let connect_info = match backend_impl.connect() {
             Ok(info) => info,

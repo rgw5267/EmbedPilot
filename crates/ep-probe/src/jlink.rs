@@ -29,8 +29,8 @@ use crate::backend::{
 };
 use crate::gdb_backend::{ConnectMode, GdbServerSession};
 use crate::gdbserver::{
-    allocate_loopback_port, GdbServerLauncher, ServerSpec, SupervisedGdbServerLauncher,
-    DEFAULT_READY_TIMEOUT,
+    allocate_loopback_port, GdbServerLauncher, LaunchedGdbServer, ServerFlavor, ServerSpec,
+    SupervisedGdbServerLauncher, DEFAULT_READY_TIMEOUT,
 };
 use crate::tools::{find_jlink_exe, find_jlink_gdb_server};
 
@@ -289,17 +289,52 @@ pub fn jlink_gdb_capabilities(config: &JLinkConfig) -> ProbeCapabilities {
     }
 }
 
+/// Parse a J-Link USB serial string (`000069745445`) into the decimal integer
+/// expected by `JLinkGDBServerCL.exe -USB <decimal-sn>`.
+///
+/// SEGGER V8.46 `JLinkGDBServerCL.exe` rejects `-SelectEmuBySN` and expects
+/// `-USB <decimal integer>`. Leading zeros are stripped; non-numeric serial
+/// strings return a clear usage error instead of passing an invalid argument.
+pub fn parse_jlink_usb_serial(serial: &str) -> Result<u64, ErrorInfo> {
+    let trimmed = serial.trim();
+    if trimmed.is_empty() {
+        return Err(ErrorInfo::invalid_argument_with_next(
+            "J-Link GDB Server 序列号为空，无法转换为 `-USB` 参数",
+            "使用 `--probe jlink:<十进制SN>`（如 `jlink:000069745445`），或省略 --probe 让 J-Link 自动选择默认探针",
+        ));
+    }
+    if !trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return Err(ErrorInfo::invalid_argument_with_next(
+            format!("J-Link GDB Server `-USB` 仅接受十进制数字序列号，无法转换 `{trimmed}`"),
+            "使用 `--probe jlink:<十进制SN>`（去掉前导零，如 `000069745445` → `-USB 69745445`）；JLinkGDBServerCL.exe 不支持 `-SelectEmuBySN`，非数字序列号请省略 --probe",
+        ));
+    }
+    let stripped = trimmed.trim_start_matches('0');
+    let digits = if stripped.is_empty() { "0" } else { stripped };
+    digits.parse::<u64>().map_err(|_| {
+        ErrorInfo::invalid_argument_with_next(
+            format!("J-Link USB 序列号 `{trimmed}` 超出 u64 范围"),
+            "检查 `--probe` 中 J-Link 序列号是否为合法十进制数字",
+        )
+    })
+}
+
 /// Build `JLinkGDBServerCL.exe` command-line arguments.
 ///
 /// The server is always restricted to `127.0.0.1` via `-localhostonly` and a
-/// dynamically allocated loopback port.
+/// dynamically allocated loopback port. When a serial is given it is passed as
+/// `-USB <decimal-sn>` (verified against SEGGER V8.46 strings); the SEGGER
+/// GDB server does not recognize `-SelectEmuBySN` (that command is kept only
+/// for `JLink.exe` Commander scripts). `-timeout <ms>` sets the GDB server's
+/// target connection timeout (default in SEGGER is 0 ms = infinite).
 pub fn build_gdb_server_args(
     target_part: &str,
     swd_khz: u32,
     port: u16,
     serial: Option<&str>,
     attach_only: bool,
-) -> Vec<String> {
+    connect_timeout: Option<Duration>,
+) -> Result<Vec<String>, ErrorInfo> {
     let mut args = vec![
         "-device".to_owned(),
         target_part.to_owned(),
@@ -313,15 +348,21 @@ pub fn build_gdb_server_args(
         "-silent".to_owned(),
         "-localhostonly".to_owned(),
     ];
+    if let Some(timeout) = connect_timeout {
+        let ms = timeout.as_millis().max(1);
+        args.push("-timeout".to_owned());
+        args.push(ms.to_string());
+    }
     if let Some(sn) = serial.filter(|sn| !sn.trim().is_empty()) {
-        args.push("-SelectEmuBySN".to_owned());
-        args.push(sn.trim().to_owned());
+        let usb_sn = parse_jlink_usb_serial(sn)?;
+        args.push("-USB".to_owned());
+        args.push(usb_sn.to_string());
     }
     if attach_only {
         // Never reset or erase flash when connecting in attach-only mode.
         args.push("-noreset".to_owned());
     }
-    args
+    Ok(args)
 }
 
 /// Build the J-Link Commander batch script for flashing.
@@ -431,19 +472,22 @@ pub fn validate_jlink_outcome(outcome: &JLinkExecOutcome, label: &str) -> Result
 pub struct JLinkGdbServerBackend {
     config: JLinkConfig,
     session: GdbServerSession,
+    /// Serial explicitly selected by the caller (`--probe jlink:<SN>`), used
+    /// for `JLinkGDBServerCL.exe -USB` and Commander `SelectEmuBySN`.
+    selector_serial: Option<String>,
     probe_serial: Option<String>,
     connected: bool,
 }
 
 impl JLinkGdbServerBackend {
     pub fn new(config: JLinkConfig) -> Self {
-        let probe_serial = None;
         let target = config.target.clone();
         let timeout = config.rsp_timeout;
         Self {
             config,
             session: GdbServerSession::new(target, timeout),
-            probe_serial,
+            selector_serial: None,
+            probe_serial: None,
             connected: false,
         }
     }
@@ -505,37 +549,56 @@ impl JLinkGdbServerBackend {
         mode: ConnectMode,
         attach_only_flag: bool,
     ) -> Result<ConnectInfo, ErrorInfo> {
+        let total_budget = self.config.rsp_timeout;
+        if total_budget.is_zero() {
+            return Err(ErrorInfo::timeout(
+                "J-Link GDB Server 连接超时为 0 ms（剩余时间预算耗尽）",
+            ));
+        }
+        let ready_budget = if self.config.ready_timeout.is_zero() {
+            total_budget
+        } else {
+            self.config.ready_timeout.min(total_budget)
+        };
+        let launch_start = Instant::now();
         let program = self.resolve_gdb_server()?;
         let port = allocate_loopback_port()?;
         let args = build_gdb_server_args(
             &self.config.target.part,
             self.config.swd_khz,
             port,
-            self.probe_serial.as_deref(),
+            self.selector_serial.as_deref(),
             attach_only_flag,
-        );
+            Some(ready_budget),
+        )?;
         let mut spec = ServerSpec::new(
             program,
             port,
             self.config.log_dir.clone(),
             "jlink-gdbserver",
         );
+        spec.flavor = ServerFlavor::JLinkGdbServer;
         spec.args = args;
-        spec.ready_timeout = self.config.ready_timeout;
+        spec.ready_timeout = ready_budget;
         let launcher: Arc<dyn GdbServerLauncher> = self
             .config
             .launcher
             .clone()
             .unwrap_or_else(|| Arc::new(SupervisedGdbServerLauncher));
-        let launched = launcher.launch(&spec, self.config.rsp_timeout)?;
+        let launched = launcher.launch(&spec, total_budget)?;
+        let remaining_rsp = total_budget
+            .saturating_sub(launch_start.elapsed())
+            .max(Duration::from_millis(1));
+        self.session.session.set_timeout(remaining_rsp);
         self.session.server = Some(launched.server);
         match self.session.session.attach_client(launched.client, mode) {
             Ok(info) => {
+                // Restore the session default timeout after the bounded connect
+                // handshake; subsequent commands use this session timeout.
+                self.session.session.set_timeout(self.config.rsp_timeout);
                 self.connected = true;
-                let stop = info.stop;
                 self.probe_serial
                     .get_or_insert_with(|| format!("JLINK-{}", self.config.target.part));
-                let _ = stop;
                 Ok(info)
             }
             Err(err) => {
@@ -708,7 +771,53 @@ impl ProbeBackend for JLinkGdbServerBackend {
 
     fn set_timeout(&mut self, timeout: Duration) {
         self.config.rsp_timeout = timeout;
+        self.config.ready_timeout = timeout;
         self.session.session.set_timeout(timeout);
+    }
+
+    fn probe_open(&mut self, timeout: Duration) -> Result<String, ErrorInfo> {
+        if timeout.is_zero() {
+            return Err(ErrorInfo::timeout(
+                "doctor --probe-open 超时：剩余时间预算为 0 ms",
+            ));
+        }
+        let program = self.resolve_gdb_server()?;
+        let program_display = program.display().to_string();
+        let port = allocate_loopback_port()?;
+        let args = build_gdb_server_args(
+            &self.config.target.part,
+            self.config.swd_khz,
+            port,
+            self.selector_serial.as_deref(),
+            true,
+            Some(timeout),
+        )?;
+        let mut spec = ServerSpec::new(
+            program,
+            port,
+            self.config.log_dir.clone(),
+            "jlink-gdbserver-probe",
+        );
+        spec.flavor = ServerFlavor::JLinkGdbServer;
+        spec.args = args;
+        spec.ready_timeout = timeout;
+        let launcher: Arc<dyn GdbServerLauncher> = self
+            .config
+            .launcher
+            .clone()
+            .unwrap_or_else(|| Arc::new(SupervisedGdbServerLauncher));
+        let LaunchedGdbServer { mut server, client } = launcher.launch(&spec, timeout)?;
+        let log_path = server.log_path();
+        let pid = server.pid();
+        drop(client);
+        // Unconditionally terminate the probe child tree so doctor never leaks
+        // a JLinkGDBServerCL.exe process.
+        server.stop();
+        Ok(format!(
+            "JLinkGDBServerCL.exe 独立子进程启动探测成功（program={program_display}, pid={pid}, port={port}, 硬超时={} ms, log={}）；子进程已强制清理，未创建会话/租约，未执行烧录或复位",
+            timeout.as_millis(),
+            log_path.display()
+        ))
     }
 
     fn flash_program(
@@ -726,7 +835,7 @@ impl ProbeBackend for JLinkGdbServerBackend {
         let script = build_flash_script(
             &self.config.target.part,
             self.config.swd_khz,
-            self.probe_serial.as_deref(),
+            self.selector_serial.as_deref(),
             &request.file_path,
             request.format,
             request.address,
@@ -773,7 +882,7 @@ impl ProbeBackend for JLinkGdbServerBackend {
         let script = build_erase_script(
             &self.config.target.part,
             self.config.swd_khz,
-            self.probe_serial.as_deref(),
+            self.selector_serial.as_deref(),
             Some(address),
             Some(length),
         );
@@ -802,7 +911,7 @@ impl ProbeBackend for JLinkGdbServerBackend {
         let script = build_erase_script(
             &self.config.target.part,
             self.config.swd_khz,
-            self.probe_serial.as_deref(),
+            self.selector_serial.as_deref(),
             None,
             None,
         );
@@ -881,9 +990,16 @@ impl BackendFactory for JLinkGdbServerFactory {
         let mut backend = JLinkGdbServerBackend::new(config);
         if let Some(raw) = &selector.serial {
             let (_, serial) = crate::routing::split_selector(raw);
-            backend.probe_serial = serial
+            let serial = serial
                 .map(|sn| sn.trim().to_owned())
                 .filter(|sn| !sn.is_empty());
+            if let Some(sn) = &serial {
+                // Fail fast on non-numeric J-Link serials instead of passing an
+                // invalid `-USB` argument to JLinkGDBServerCL.exe later.
+                parse_jlink_usb_serial(sn)?;
+            }
+            backend.selector_serial = serial.clone();
+            backend.probe_serial = serial;
         }
         // Fail fast with a structured TOOL_NOT_FOUND when the tool is missing
         // (skipped when a mock launcher is injected in tests).
@@ -895,33 +1011,133 @@ impl BackendFactory for JLinkGdbServerFactory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "embedpilot-jlink-{tag}-{}-{}",
+            std::process::id(),
+            TEST_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn write_fake_gdb_server(dir: &Path, win_body: &str, unix_body: &str) -> PathBuf {
+        #[cfg(windows)]
+        let _ = unix_body;
+        #[cfg(not(windows))]
+        let _ = win_body;
+        #[cfg(windows)]
+        {
+            let path = dir.join("FakeJLinkGDBServerCL.cmd");
+            fs::write(&path, win_body).unwrap();
+            path
+        }
+        #[cfg(not(windows))]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.join("fake-jlink-gdbserver.sh");
+            fs::write(&path, unix_body).unwrap();
+            let mut perms = fs::metadata(&path).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&path, perms).unwrap();
+            path
+        }
+    }
+
+    fn backend_with_fake_server(
+        dir: &Path,
+        script: PathBuf,
+        timeout: Duration,
+    ) -> JLinkGdbServerBackend {
+        let config = JLinkConfig {
+            gdb_server_path: Some(script),
+            log_dir: dir.join("logs"),
+            ready_timeout: timeout,
+            rsp_timeout: timeout,
+            ..JLinkConfig::default()
+        };
+        let mut backend = JLinkGdbServerBackend::new(config);
+        backend.selector_serial = Some("000069745445".to_owned());
+        backend.probe_serial = Some("000069745445".to_owned());
+        backend
+    }
 
     #[test]
-    fn gdb_server_args_enforce_loopback_serial_and_attach_only() {
-        let args = build_gdb_server_args("GD32F303VE", 4000, 54321, Some("JL-123"), true);
+    fn gdb_server_args_enforce_loopback_usb_decimal_timeout_and_attach_only() {
+        let args = build_gdb_server_args(
+            "GD32F303VE",
+            4000,
+            54321,
+            Some("000069745445"),
+            true,
+            Some(Duration::from_millis(2500)),
+        )
+        .unwrap();
         let joined = args.join(" ");
         assert!(joined.contains("-device GD32F303VE"));
         assert!(joined.contains("-if SWD"));
         assert!(joined.contains("-speed 4000"));
         assert!(joined.contains("-port 54321"));
         assert!(joined.contains("-localhostonly"));
-        assert!(joined.contains("-SelectEmuBySN JL-123"));
+        assert!(joined.contains("-timeout 2500"), "{joined}");
+        assert!(joined.contains("-USB 69745445"), "{joined}");
+        assert!(!joined.contains("-SelectEmuBySN"), "{joined}");
         assert!(joined.contains("-noreset"));
         assert!(!joined.contains("0.0.0.0"));
     }
 
     #[test]
-    fn normal_connect_does_not_pass_noreset() {
-        let args = build_gdb_server_args("GD32F303VE", 4000, 3333, None, false);
+    fn normal_connect_omits_noreset_usb_and_timeout_args() {
+        let args = build_gdb_server_args("GD32F303VE", 4000, 3333, None, false, None).unwrap();
         assert!(!args.iter().any(|arg| arg == "-noreset"));
+        assert!(!args.iter().any(|arg| arg == "-USB"));
+        assert!(!args.iter().any(|arg| arg == "-SelectEmuBySN"));
+        assert!(!args.iter().any(|arg| arg == "-timeout"));
+    }
+
+    #[test]
+    fn parse_jlink_usb_serial_strips_leading_zeros_and_rejects_non_numeric() {
+        assert_eq!(parse_jlink_usb_serial("000069745445").unwrap(), 69_745_445);
+        assert_eq!(parse_jlink_usb_serial("69745445").unwrap(), 69_745_445);
+        assert_eq!(
+            parse_jlink_usb_serial(" 000069745445 ").unwrap(),
+            69_745_445
+        );
+
+        let err = parse_jlink_usb_serial("JL-123").unwrap_err();
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+        assert_eq!(err.exit_code().as_i32(), 1);
+        assert!(err.message.contains("-USB"), "{}", err.message);
+        assert!(err.message.contains("十进制"), "{}", err.message);
+
+        let err = build_gdb_server_args("GD32F303VE", 4000, 3333, Some("JL-123"), false, None)
+            .unwrap_err();
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+
+        // Factory open fails fast with a usage error before launching a process.
+        let factory = JLinkGdbServerFactory::new();
+        let err = factory
+            .open(&ProbeSelector {
+                serial: Some("jlink:JL-123".to_owned()),
+                target_part: None,
+            })
+            .err()
+            .expect("non-numeric J-Link serial must be rejected");
+        assert_eq!(err.code, codes::INVALID_ARGUMENT);
+        assert_eq!(err.exit_code().as_i32(), 1);
     }
 
     #[test]
     fn flash_script_contains_loadfile_reset_go_exit() {
+        // JLink.exe Commander scripts still use `SelectEmuBySN <SN>` unchanged.
         let script = build_flash_script(
             "GD32F303VE",
             4000,
-            Some("JL-123"),
+            Some("000069745445"),
             "build/app.bin",
             FirmwareFormat::Bin,
             0x0800_0000,
@@ -929,7 +1145,7 @@ mod tests {
         assert!(script.contains("device GD32F303VE"));
         assert!(script.contains("si SWD"));
         assert!(script.contains("speed 4000"));
-        assert!(script.contains("SelectEmuBySN JL-123"));
+        assert!(script.contains("SelectEmuBySN 000069745445"));
         assert!(script.contains("loadfile \"build/app.bin\" 0x08000000"));
         assert!(script.contains("verify \"build/app.bin\" 0x08000000"));
         assert!(script.contains("\nr\n"));
@@ -990,5 +1206,111 @@ mod tests {
         let caps = jlink_gdb_capabilities(&swo_config);
         assert!(caps.trace.swo_itm);
         assert!(caps.trace.max_swo_hz > 0);
+    }
+
+    #[test]
+    fn jlink_fast_fails_on_could_not_select_jlink_and_probe_open_takes_same_path() {
+        let dir = temp_test_dir("fast-fail");
+        let script = write_fake_gdb_server(
+            &dir,
+            "@echo Could not select J-Link with specified S/N (69745445). 1>&2\r\n@exit /b 1\r\n",
+            "#!/bin/sh\necho 'Could not select J-Link with specified S/N (69745445).' >&2\nexit 1\n",
+        );
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_secs(2));
+
+        let start = Instant::now();
+        let err = backend.probe_open(Duration::from_secs(2)).unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "probe_open must fast-fail instead of waiting for timeout"
+        );
+        assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Probe);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.retryable);
+        assert!(
+            err.message
+                .contains("Could not select J-Link with specified S/N (69745445)."),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("阶段 = 连接 J-Link USB 探针"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("doctor"), "{}", err.next_action);
+
+        let start = Instant::now();
+        let err = backend.connect().unwrap_err();
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "connect must fast-fail instead of reporting generic TIMEOUT"
+        );
+        assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");
+        assert_ne!(err.code, codes::TIMEOUT);
+        assert!(
+            err.message
+                .contains("Could not select J-Link with specified S/N (69745445)."),
+            "{}",
+            err.message
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jlink_timeout_classifies_probe_usb_stage() {
+        let dir = temp_test_dir("probe-stage-timeout");
+        let script = write_fake_gdb_server(
+            &dir,
+            "@echo Connecting to J-Link... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'Connecting to J-Link...' >&2\nsleep 30\n",
+        );
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(350));
+        let err = backend.connect().unwrap_err();
+        assert_eq!(err.code, codes::PROBE_CONNECT_TIMEOUT, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Timeout);
+        assert_eq!(err.exit_code().as_i32(), 3);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("阶段 = 连接 J-Link USB 探针"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("Connecting to J-Link"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("USB"), "{}", err.next_action);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn jlink_timeout_classifies_target_board_stage() {
+        let dir = temp_test_dir("target-stage-timeout");
+        let script = write_fake_gdb_server(
+            &dir,
+            "@echo J-Link is connected. 1>&2\r\n@echo Connecting to target... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
+            "#!/bin/sh\necho 'J-Link is connected.' >&2\necho 'Connecting to target...' >&2\nsleep 30\n",
+        );
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(350));
+        let err = backend.connect().unwrap_err();
+        assert_eq!(err.code, codes::TARGET_CONNECT_TIMEOUT, "err={err}");
+        assert_eq!(err.category, ErrorCategory::Timeout);
+        assert_eq!(err.exit_code().as_i32(), 3);
+        assert!(err.retryable);
+        assert!(
+            err.message.contains("阶段 = 连接目标板（SWD/供电/接线）"),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message.contains("J-Link is connected"),
+            "{}",
+            err.message
+        );
+        assert!(err.next_action.contains("SWD"), "{}", err.next_action);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
