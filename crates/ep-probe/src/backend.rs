@@ -188,12 +188,28 @@ pub trait ProbeBackend: Send {
     /// Apply the caller's timeout budget to backend transport operations.
     fn set_timeout(&mut self, _timeout: std::time::Duration) {}
 
+    /// Apply explicit SWD clock speed in kHz before initial connect (0 = keep default).
+    fn set_swd_khz(&mut self, _swd_khz: u32) {}
+
+    /// Apply explicit OpenOCD target cfg before initial connect.
+    fn set_openocd_target_cfg(&mut self, _target_cfg: &str) {}
+
     /// One-shot probe/tool startup check used by `doctor --probe-open`.
     ///
     /// Implementations must stay within `timeout`, must not create a session or
     /// lease, and must force-clean any child process before returning.
     fn probe_open(&mut self, _timeout: std::time::Duration) -> Result<String, ErrorInfo> {
         Err(ErrorInfo::unsupported_capability("probe_open"))
+    }
+
+    /// SWD connect negotiation diagnostics: `(requested_khz, actual_khz, attempts_json)`.
+    fn swd_negotiation_info(&self) -> Option<(u32, u32, Vec<serde_json::Value>)> {
+        None
+    }
+
+    /// Structured error returned by daemon when `capabilities().flash_program` is false.
+    fn unsupported_flash_error(&self, operation: &str) -> ErrorInfo {
+        ErrorInfo::unsupported_capability(operation)
     }
 
     /// Program a firmware image into target flash (L3; policy enforced by daemon).

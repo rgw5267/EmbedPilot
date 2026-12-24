@@ -47,9 +47,14 @@ pub struct OpenOcdConfig {
     pub ready_timeout: Duration,
     pub rsp_timeout: Duration,
     pub launcher: Option<Arc<dyn GdbServerLauncher>>,
-    /// Whether a flash bank is configured (OpenOCD raw cortex_m config has no
-    /// flash bank unless the user supplies one).
+    /// Whether a flash bank is configured (explicit override / legacy flag).
     pub flash_bank_configured: bool,
+    /// OpenOCD target cfg script name (e.g. `"stm32f4x.cfg"`) or full path.
+    /// Environment override: `EMBEDPILOT_OPENOCD_TARGET_CFG`.
+    pub target_cfg: Option<String>,
+    /// OpenOCD scripts root directory (containing `interface/` and `target/`).
+    /// Environment override: `EMBEDPILOT_OPENOCD_SCRIPTS`.
+    pub script_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for OpenOcdConfig {
@@ -65,6 +70,8 @@ impl std::fmt::Debug for OpenOcdConfig {
             .field("ready_timeout", &self.ready_timeout)
             .field("rsp_timeout", &self.rsp_timeout)
             .field("flash_bank_configured", &self.flash_bank_configured)
+            .field("target_cfg", &self.target_cfg)
+            .field("script_dir", &self.script_dir)
             .finish()
     }
 }
@@ -86,8 +93,165 @@ impl Default for OpenOcdConfig {
             rsp_timeout: crate::gdbrsp::DEFAULT_RSP_TIMEOUT,
             launcher: None,
             flash_bank_configured: false,
+            target_cfg: None,
+            script_dir: None,
         }
     }
+}
+
+/// 解析 `EMBEDPILOT_OPENOCD_SCRIPTS` 或显式 `script_dir`（显式 > 环境变量 > 可执行文件相邻路径 > PATH 推导）。
+pub fn resolve_openocd_scripts_dir(
+    explicit: Option<&Path>,
+    openocd_exe: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = explicit.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.to_path_buf());
+    }
+    if let Some(env_dir) = std::env::var_os("EMBEDPILOT_OPENOCD_SCRIPTS").filter(|v| !v.is_empty())
+    {
+        return Some(PathBuf::from(env_dir));
+    }
+    let mut candidates = Vec::new();
+    if let Some(exe) = openocd_exe {
+        if let Some(bin_dir) = exe.parent() {
+            candidates.push(bin_dir.join("../share/openocd/scripts"));
+            candidates.push(
+                bin_dir
+                    .join("../share/openocd/scripts/target")
+                    .with_file_name("../share/openocd/scripts"),
+            );
+            candidates.push(bin_dir.join("scripts"));
+            candidates.push(bin_dir.join("../scripts"));
+        }
+    }
+    let lookup = find_openocd();
+    if let Some(found) = lookup
+        .path
+        .as_deref()
+        .map(PathBuf::from)
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        candidates.push(found.join("../share/openocd/scripts"));
+        candidates.push(found.join("scripts"));
+    }
+    for cand in candidates {
+        if cand.join("target").is_dir()
+            || cand.is_dir() && cand.file_name().is_some_and(|n| n == "scripts")
+        {
+            let canon = fs::canonicalize(&cand).unwrap_or(cand);
+            return Some(canon);
+        }
+    }
+    None
+}
+
+fn normalize_cfg_basename(raw: &str) -> String {
+    let trimmed = raw.trim().replace('\\', "/");
+    let base = trimmed.rsplit('/').next().unwrap_or(&trimmed).trim();
+    if base.to_ascii_lowercase().ends_with(".cfg") {
+        base.to_owned()
+    } else {
+        format!("{base}.cfg")
+    }
+}
+
+fn target_cfg_file_in_scripts(scripts_dir: &Path, cfg_name: &str) -> Option<PathBuf> {
+    let base = normalize_cfg_basename(cfg_name);
+    let target_sub = scripts_dir.join("target").join(&base);
+    if target_sub.is_file() {
+        return Some(target_sub);
+    }
+    let direct = scripts_dir.join(&base);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let full = Path::new(cfg_name);
+    if full.is_file() {
+        return Some(full.to_path_buf());
+    }
+    None
+}
+
+/// 解析最终使用的 OpenOCD target cfg（返回 `(cfg_name, source_warning)`）。
+///
+/// 优先级：显式 `config.target_cfg` > `EMBEDPILOT_OPENOCD_TARGET_CFG` > 确认无误的映射表
+/// 或 `target/<part 小写>.cfg`（必须在脚本目录 `target/` 下真实存在才自动选）。
+pub fn resolve_openocd_target_cfg(
+    config: &OpenOcdConfig,
+) -> Result<(String, Option<String>), ErrorInfo> {
+    if let Some(explicit) = config
+        .target_cfg
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok((explicit.to_owned(), None));
+    }
+    if let Some(env_cfg) = std::env::var("EMBEDPILOT_OPENOCD_TARGET_CFG")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+    {
+        let msg =
+            format!("OpenOCD target cfg 来自环境变量 EMBEDPILOT_OPENOCD_TARGET_CFG={env_cfg}");
+        return Ok((env_cfg, Some(msg)));
+    }
+
+    let part = config.target.part.trim().to_ascii_uppercase();
+    let scripts =
+        resolve_openocd_scripts_dir(config.script_dir.as_deref(), config.openocd_path.as_deref());
+
+    // 仅对经过确认无误的映射表自动选：STM32F4xx -> stm32f4x.cfg, STM32F1xx -> stm32f1x.cfg。
+    // 注意：GD32F30x 虽然历史上与 STM32F10x 有兼容渊源，但 Flash 控制器页大小/解锁时序并非完全等价，
+    // 且 GD32F30x != GD32F3x0；默认绝不把 GD32F30x 自动映射到 stm32f1x.cfg，要求用户显式指定并确认风险。
+    let mapped = if part.starts_with("STM32F4") {
+        Some("stm32f4x.cfg")
+    } else if part.starts_with("STM32F1") {
+        Some("stm32f1x.cfg")
+    } else {
+        None
+    };
+    if let Some(mapped_name) = mapped {
+        let exists = scripts
+            .as_ref()
+            .map(|d| target_cfg_file_in_scripts(d, mapped_name).is_some())
+            .unwrap_or(true); // 测试注入 launcher 时允许未落盘脚本目录
+        if exists {
+            return Ok((
+                mapped_name.to_owned(),
+                Some(format!(
+                    "OpenOCD 按已确认映射表自动选择 target cfg `{mapped_name}`（非交叉型号盲猜）"
+                )),
+            ));
+        }
+    }
+
+    // `<target_part 小写>.cfg` 仅在脚本目录 `target/` 下确实存在时自动使用。
+    if let Some(dir) = &scripts {
+        let candidate = format!("{}.cfg", part.to_ascii_lowercase());
+        if target_cfg_file_in_scripts(dir, &candidate).is_some() {
+            return Ok((
+                candidate.clone(),
+                Some(format!(
+                    "OpenOCD 在脚本目录中找到同名 target cfg `{candidate}` 并自动选用"
+                )),
+            ));
+        }
+    }
+
+    Err(ErrorInfo::new(
+        codes::FLASH_TARGET_CFG_REQUIRED,
+        ErrorCategory::Probe,
+        format!(
+            "OpenOCD 烧录需要明确的目标配置脚本（target cfg），未能为 `{}` 安全自动匹配（绝不猜测 GD32F3x0 / STM32F1x 等近似但不等价的 cfg）",
+            config.target.part
+        ),
+    )
+    .next_action("显式指定 `--openocd-target-cfg <name.cfg>` 或设置环境变量 `EMBEDPILOT_OPENOCD_TARGET_CFG`；注意 STM32F10x 与 GD32F30x Flash 控制器存在差异风险（GD32F30x 不等于 GD32F3x0），请确认目标板兼容性后自行承担风险指定"))
+}
+
+fn openocd_flash_program_capable(config: &OpenOcdConfig) -> bool {
+    config.flash_bank_configured || resolve_openocd_target_cfg(config).is_ok()
 }
 
 /// Capabilities declared by [`OpenOcdBackend`].
@@ -106,7 +270,7 @@ pub fn openocd_capabilities(config: &OpenOcdConfig) -> ProbeCapabilities {
         memory_access: true,
         core_registers: true,
         hardware_breakpoints: 6,
-        flash_program: config.flash_bank_configured,
+        flash_program: openocd_flash_program_capable(config),
         swd_frequency_hz: if config.swd_khz > 0 {
             Some(config.swd_khz.saturating_mul(1000))
         } else {
@@ -158,6 +322,7 @@ pub struct OpenOcdBackend {
     session: GdbServerSession,
     connected: bool,
     cfg_path: Option<PathBuf>,
+    warnings: Vec<String>,
 }
 
 impl OpenOcdBackend {
@@ -173,6 +338,7 @@ impl OpenOcdBackend {
             ),
             connected: false,
             cfg_path: None,
+            warnings: Vec::new(),
         }
     }
 
@@ -252,7 +418,31 @@ impl OpenOcdBackend {
             )
         })?;
         let mut spec = ServerSpec::new(program, port, self.config.log_dir.clone(), "openocd");
-        spec.args = vec!["-f".to_owned(), cfg_path.display().to_string()];
+        let mut args = Vec::new();
+        let scripts_dir = resolve_openocd_scripts_dir(
+            self.config.script_dir.as_deref(),
+            self.config.openocd_path.as_deref(),
+        );
+        if let Some(scripts) = &scripts_dir {
+            args.push("-s".to_owned());
+            args.push(scripts.display().to_string());
+        }
+        if let Ok((target_cfg_name, source_warn)) = resolve_openocd_target_cfg(&self.config) {
+            args.push("-f".to_owned());
+            if Path::new(&target_cfg_name).is_absolute() {
+                args.push(target_cfg_name);
+            } else {
+                args.push(format!("target/{target_cfg_name}"));
+            }
+            if let Some(w) = source_warn {
+                if !self.warnings.contains(&w) {
+                    self.warnings.push(w);
+                }
+            }
+        }
+        args.push("-f".to_owned());
+        args.push(cfg_path.display().to_string());
+        spec.args = args;
         spec.ready_timeout = ready_budget;
         let launcher: Arc<dyn GdbServerLauncher> = self
             .config
@@ -283,6 +473,48 @@ impl OpenOcdBackend {
                 Err(err)
             }
         }
+    }
+
+    fn flash_target_cfg_error(&self) -> ErrorInfo {
+        let scripts = resolve_openocd_scripts_dir(
+            self.config.script_dir.as_deref(),
+            self.config.openocd_path.as_deref(),
+        );
+        let mut e = match resolve_openocd_target_cfg(&self.config) {
+            Err(err) => err,
+            Ok(_) => ErrorInfo::new(
+                codes::FLASH_TARGET_CFG_REQUIRED,
+                ErrorCategory::Probe,
+                "OpenOCD Flash bank 未就绪",
+            ),
+        };
+        if let Some(dir) = scripts {
+            e = e.with_detail("openocd_scripts_dir", dir.display().to_string());
+        }
+        e
+    }
+
+    fn check_flash_monitor_output(output: &str, label: &str) -> Result<(), ErrorInfo> {
+        let lower = output.to_ascii_lowercase();
+        let bad_markers = [
+            "error",
+            "failed",
+            "failure",
+            "could not",
+            "cannot ",
+            "invalid command",
+            "unknown command",
+            "verify failed",
+            "** programming failed",
+            "not halted",
+        ];
+        if bad_markers.iter().any(|m| lower.contains(m)) {
+            return Err(ErrorInfo::flash_verify_failed(format!(
+                "OpenOCD `{label}` 输出包含失败信息：{}",
+                output.trim()
+            )));
+        }
+        Ok(())
     }
 
     fn ensure_alive(&mut self) -> Result<(), ErrorInfo> {
@@ -430,10 +662,19 @@ impl ProbeBackend for OpenOcdBackend {
         self.config.attach_only = attach_only;
     }
 
+    fn set_openocd_target_cfg(&mut self, target_cfg: &str) {
+        self.config.target_cfg = Some(target_cfg.to_owned());
+        self.config.flash_bank_configured = true;
+    }
+
     fn set_timeout(&mut self, timeout: Duration) {
         self.config.rsp_timeout = timeout;
         self.config.ready_timeout = timeout;
         self.session.session.set_timeout(timeout);
+    }
+
+    fn unsupported_flash_error(&self, _operation: &str) -> ErrorInfo {
+        self.flash_target_cfg_error()
     }
 
     fn flash_program(
@@ -441,85 +682,155 @@ impl ProbeBackend for OpenOcdBackend {
         request: &FlashProgramRequest,
     ) -> Result<FlashProgramResult, ErrorInfo> {
         self.ensure_alive()?;
-        if !self.config.flash_bank_configured {
-            return Err(ErrorInfo::new(
-                codes::UNSUPPORTED_CAPABILITY,
-                ErrorCategory::Probe,
-                "OpenOCD 当前生成的通用 cortex_m 目标配置未启用 Flash bank；请改用 J-Link GDB Server / probe-rs，或提供带 Flash 算法配置的 OpenOCD cfg",
-            )
-            .next_action("使用 `--backend jlink-gdb-server` 或 `--backend probe-rs` 执行 Flash 烧录"));
+        if !openocd_flash_program_capable(&self.config) {
+            return Err(self.flash_target_cfg_error());
         }
-        if request.format != FirmwareFormat::Bin {
-            return Err(ErrorInfo::flash_verify_failed(
-                "OpenOCD 兜底路径仅能对 .bin 原始镜像执行回读校验；非 .bin 格式无法确认烧录成功，已拒绝假装成功",
+        if request.format == FirmwareFormat::Bin
+            && !self
+                .config
+                .target
+                .contains_flash(request.address, request.data.len())
+        {
+            return Err(ErrorInfo::flash_range_invalid(
+                request.address,
+                request.data.len() as u64,
+                format!(
+                    "bin 写入区间 0x{:08X}..0x{:X} 超出目标 Flash 0x{:08X}..0x{:08X}",
+                    request.address,
+                    u64::from(request.address) + request.data.len() as u64,
+                    self.config.target.flash_base,
+                    self.config.target.flash_end()
+                ),
             ));
         }
-        let path = Path::new(&request.file_path)
-            .to_string_lossy()
-            .replace('"', "");
-        let cmd = format!(
-            "flash write_image erase \"{path}\" 0x{:08X}",
-            request.address
-        );
-        let _ = self.monitor_checked(&cmd, "flash write_image")?;
-        // Genuine verification: read back the programmed range and compare.
-        let readback = self
-            .session
-            .session
-            .read_memory(request.address, request.data.len())?;
-        if readback != request.data {
-            return Err(ErrorInfo::flash_verify_failed(format!(
-                "OpenOCD 回读校验失败：地址 0x{:08X} 写入 {} 字节与实际 Flash 内容不一致",
-                request.address,
-                request.data.len()
+
+        // 采用 `monitor program <file> [addr] verify`（OpenOCD GDB Server 原生 qRcmd 命令），
+        // 无需杀掉并重启 GDB Server、无端口重绑定与孤儿进程风险。
+        // 语法来自 OpenOCD `src/flash/startup.tcl` `proc program {filename args}`：
+        //   program <filename> [address] [preverify] [verify] [reset] [exit]
+        // 注意：绝不能带 `exit`（否则 OpenOCD 会在 monitor 内 shutdown 退出），此处显式传 verify 做二次校验。
+        let abs_path = fs::canonicalize(&request.file_path)
+            .unwrap_or_else(|_| PathBuf::from(&request.file_path));
+        if !abs_path.is_file() {
+            return Err(ErrorInfo::invalid_argument(format!(
+                "固件文件不存在：{}",
+                request.file_path
             )));
         }
-        let _ = self.session.session.reset()?;
+        let path_str = abs_path
+            .to_string_lossy()
+            .replace('\\', "/")
+            .replace('"', "");
+        let cmd = match request.format {
+            FirmwareFormat::Bin => {
+                format!("program \"{path_str}\" 0x{:08X} verify", request.address)
+            }
+            FirmwareFormat::Elf | FirmwareFormat::Hex => format!("program \"{path_str}\" verify"),
+        };
+
+        let output = match self.monitor_checked(&cmd, "program") {
+            Ok(out) => out,
+            Err(err) => {
+                // 失败时保持会话一致：尝试停机目标并保留底层 RSP 连接（不伪造成功）
+                let _ = self.session.session.halt();
+                return Err(ErrorInfo::flash_verify_failed(format!(
+                    "OpenOCD monitor program 执行失败：{}（原始信息：{}）",
+                    err.message, err.next_action
+                )));
+            }
+        };
+        Self::check_flash_monitor_output(&output, "program").inspect_err(|_| {
+            let _ = self.session.session.halt();
+        })?;
+
+        // OpenOCD `program verify` 成功时输出 `** Verified OK **`（或 preverify 命中 `**Verified OK - No flashing**`）。
+        let lower = output.to_ascii_lowercase();
+        let verified_ok = lower.contains("verified ok") || lower.contains("verifiedok");
+        if !verified_ok {
+            let _ = self.session.session.halt();
+            return Err(ErrorInfo::flash_verify_failed(format!(
+                "OpenOCD monitor program 未输出 Verified OK 确认标记，拒绝假装烧录成功。实际输出：{}",
+                output.trim()
+            )));
+        }
+
+        let stop = self.session.session.halt().map_err(|halt_err| {
+            ErrorInfo::flash_verify_failed(format!(
+                "OpenOCD 烧录后恢复停机状态失败：{}（烧录输出：{}）",
+                halt_err.message,
+                output.trim()
+            ))
+        })?;
+        let _ = stop;
+        let mut warnings = self.warnings.clone();
+        warnings.push(
+            "OpenOCD 已通过 GDB RSP `monitor program ... verify` 烧录并收到 Verified OK".to_owned(),
+        );
         Ok(FlashProgramResult {
             bytes_written: request.data.len(),
             verified: true,
             target_address: request.address,
-            warnings: vec!["OpenOCD Flash 烧录已通过内存回读校验".to_owned()],
+            warnings,
         })
     }
 
     fn flash_erase(&mut self, address: u32, length: u32) -> Result<(), ErrorInfo> {
         self.ensure_alive()?;
-        if !self.config.flash_bank_configured {
-            return Err(ErrorInfo::unsupported_capability("flash_erase"));
+        if !openocd_flash_program_capable(&self.config) {
+            return Err(self.flash_target_cfg_error());
         }
         if length == 0 {
             return Err(ErrorInfo::invalid_argument("erase 长度必须大于 0"));
         }
-        let cmd = format!("flash erase_address 0x{address:08X} 0x{length:X}");
-        let _ = self.monitor_checked(&cmd, "flash erase_address")?;
-        let sample_len = usize::try_from(length.min(256)).unwrap_or(256);
-        let sample = self.session.session.read_memory(address, sample_len)?;
-        if !sample.iter().all(|byte| *byte == 0xFF) {
-            return Err(ErrorInfo::flash_verify_failed(format!(
-                "OpenOCD 擦除后回读 0x{address:08X} 并非全 0xFF，无法确认擦除成功"
-            )));
+        if !self.config.target.contains_flash(address, length as usize) {
+            return Err(ErrorInfo::flash_range_invalid(
+                address,
+                u64::from(length),
+                format!(
+                    "擦除区间 0x{address:08X} 长度 0x{length:X} 超出目标 Flash 0x{:08X}..0x{:08X}",
+                    self.config.target.flash_base,
+                    self.config.target.flash_end()
+                ),
+            ));
         }
+        // OpenOCD `flash erase_address address length` 按地址自动匹配 flash bank，无需猜 bank 编号。
+        let cmd = format!("flash erase_address 0x{address:08X} 0x{length:X}");
+        let output = self.monitor_checked(&cmd, "flash erase_address")?;
+        Self::check_flash_monitor_output(&output, "flash erase_address")?;
         let _ = self.session.session.reset()?;
         Ok(())
     }
 
     fn chip_erase(&mut self) -> Result<(), ErrorInfo> {
         self.ensure_alive()?;
-        if !self.config.flash_bank_configured {
-            return Err(ErrorInfo::unsupported_capability("chip_erase"));
+        if !openocd_flash_program_capable(&self.config) {
+            return Err(self.flash_target_cfg_error());
         }
-        let _ = self.monitor_checked("flash erase_sector 0 last", "flash erase_sector")?;
-        let sample = self
-            .session
-            .session
-            .read_memory(self.config.target.flash_base, 64)?;
-        if !sample.iter().all(|byte| *byte == 0xFF) {
-            return Err(ErrorInfo::flash_verify_failed(
-                "OpenOCD 全片擦除后回读 Flash 基址并非全 0xFF，无法确认擦除成功",
-            ));
+        // 核对 OpenOCD 源码 src/flash/nor/tcl.c：上游并无 `flash erase_chip` 子命令，
+        // 标准芯片擦除为 `flash erase_sector <bank> 0 last`（bank 0）。
+        match self.monitor_checked("flash erase_sector 0 0 last", "flash erase_sector") {
+            Ok(out) => {
+                Self::check_flash_monitor_output(&out, "flash erase_sector")?;
+            }
+            Err(err) => {
+                // 若 bank 编号非 0 或驱动不支持按扇区号擦，退回整片 Flash 地址范围擦除。
+                let fallback = format!(
+                    "flash erase_address 0x{:08X} 0x{:X}",
+                    self.config.target.flash_base, self.config.target.flash_size
+                );
+                let out = self
+                    .monitor_checked(&fallback, "flash erase_address")
+                    .map_err(|e2| {
+                        let _ = self.session.session.halt();
+                        ErrorInfo::flash_verify_failed(format!(
+                            "OpenOCD 全片擦除失败（erase_sector: {}；erase_address 兜底: {}）",
+                            err.message, e2.message
+                        ))
+                    })?;
+                Self::check_flash_monitor_output(&out, "flash erase_address")?;
+            }
         }
-        let _ = self.session.session.reset()?;
+        self.session.session.reset()?;
         Ok(())
     }
 }

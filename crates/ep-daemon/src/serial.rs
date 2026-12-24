@@ -193,6 +193,8 @@ struct MockSerialState {
     total_open_calls: usize,
     written: HashMap<String, Vec<u8>>,
     pending_rx: HashMap<String, VecDeque<u8>>,
+    scheduled_rx: HashMap<String, VecDeque<(u64, Vec<u8>)>>,
+    virtual_clock_ms: Option<Arc<std::sync::atomic::AtomicU64>>,
     periodic_chunk: HashMap<String, Vec<u8>>,
     write_replies: WriteReplyRules,
 }
@@ -234,6 +236,31 @@ impl MockSerialTransport {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let q = state.pending_rx.entry(key).or_default();
         q.extend(bytes.iter().copied());
+    }
+
+    /// 预加载指定虚拟时间 `at_ms` 到达的字节分片（配合 `with_serial_clock_hook` 精确模拟 t=0ms / t=50ms 到达）。
+    pub fn push_rx_at(&self, port: &str, at_ms: u64, bytes: &[u8]) {
+        let key = normalize_port_name(port);
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let clock = state
+            .virtual_clock_ms
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone();
+        let _ = clock;
+        state
+            .scheduled_rx
+            .entry(key)
+            .or_default()
+            .push_back((at_ms, bytes.to_vec()));
+    }
+
+    /// 返回当前 mock 使用的虚拟时钟（毫秒），可传给 `Daemon::with_serial_clock_hook`。
+    pub fn virtual_clock_handle(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state
+            .virtual_clock_ms
+            .get_or_insert_with(|| Arc::new(std::sync::atomic::AtomicU64::new(0)))
+            .clone()
     }
 
     /// Configure a scripted reply appended to `pending_rx` whenever `trigger`
@@ -314,6 +341,38 @@ impl SerialPortHandle for MockSerialHandle {
     fn read(&mut self, buf: &mut [u8]) -> Result<usize, ErrorInfo> {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let mut out = Vec::new();
+        // 若配置了分时段到达脚本：每次 read 只返回同一时间戳的一批字节，并把虚拟时钟推进到下一批时间戳。
+        let scheduled_batch = {
+            if let Some(q) = state.scheduled_rx.get_mut(&self.key) {
+                if !q.is_empty() {
+                    let batch_time = q[0].0;
+                    let mut batch = Vec::new();
+                    while q.front().is_some_and(|(t, _)| *t == batch_time) {
+                        if let Some((_, bytes)) = q.pop_front() {
+                            batch.extend(bytes);
+                        }
+                    }
+                    let next_time = q.front().map(|(t, _)| *t).unwrap_or(u64::MAX);
+                    let _ = next_time;
+                    if let Some(clock) = &state.virtual_clock_ms {
+                        clock.store(batch_time, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    Some(batch)
+                } else {
+                    if let Some(clock) = &state.virtual_clock_ms {
+                        clock.fetch_add(200, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some(batch) = scheduled_batch {
+            let n = batch.len().min(buf.len()).min(256);
+            buf[..n].copy_from_slice(&batch[..n]);
+            return Ok(n);
+        }
         if let Some(q) = state.pending_rx.get_mut(&self.key) {
             while out.len() < buf.len() && out.len() < 256 {
                 match q.pop_front() {

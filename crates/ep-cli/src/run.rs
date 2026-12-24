@@ -93,6 +93,8 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         probe: normalize_optional(cli.global.probe.clone()),
         target: normalize_optional(cli.global.target.clone()),
         attach_only: cli.global.attach_only,
+        speed_khz: cli.global.speed,
+        openocd_target_cfg: normalize_optional(cli.global.openocd_target_cfg.clone()),
         confirm: cli.global.confirm,
         confirm_flash: cli.global.confirm_flash,
         confirm_chip_erase: cli.global.confirm_chip_erase,
@@ -126,6 +128,28 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 return finish_value("skill install", res, json, stdout, stderr);
             }
         }
+    }
+
+    // `pack import/list` 是纯本地 Pack/缓存操作，不连接或拉起 daemon。
+    if let Commands::Pack(sub) = &cli.command {
+        use crate::args::PackCommand;
+        let res = match &sub.command {
+            PackCommand::Import(args) => ep_probe::import_pack(
+                std::path::Path::new(&args.pack),
+                args.target.as_deref(),
+                args.dir.as_deref().map(std::path::Path::new),
+            )
+            .and_then(|r| to_json_value(&r)),
+            PackCommand::List(args) => {
+                ep_probe::list_imported_targets(args.dir.as_deref().map(std::path::Path::new))
+                    .and_then(|r| to_json_value(&r))
+            }
+        };
+        let label = match &sub.command {
+            PackCommand::Import(_) => "pack import",
+            PackCommand::List(_) => "pack list",
+        };
+        return finish_value(label, res, json, stdout, stderr);
     }
 
     // Offline commands never require the daemon or probe.
@@ -475,6 +499,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         Commands::Daemon(_)
         | Commands::Svd(_)
         | Commands::Skill(_)
+        | Commands::Pack(_)
         | Commands::Audit(_)
         | Commands::Web(_) => {
             unreachable!("handled above")
@@ -1202,6 +1227,7 @@ fn execute_m3_command(
                     "duration": args.duration,
                     "until": args.until,
                     "max_bytes": args.max_bytes,
+                    "ignore_first_ms": args.ignore_first_ms,
                 });
                 match client.request(
                     "serial_capture_start",
@@ -1229,6 +1255,7 @@ fn execute_m3_command(
                     "data": args.data,
                     "hex": args.hex,
                     "capture_ms": args.capture_ms,
+                    "ignore_first_ms": args.ignore_first_ms,
                 });
                 let mut ro = rpc_opts.clone();
                 ro.dry_run = cli.global.dry_run;

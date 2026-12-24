@@ -62,3 +62,11 @@
 - **`--attach-only`**：透传 `-noreset`（J-Link GDB Server）/ attach-only 模式，不擦 Flash、不自动复位目标，只附着并停机在**当前 PC**（适合保留现场、排查运行一段时间后才出现的偶发卡死）。
   - 注意：`--attach-only` 下若目标运行状态未变，`state` 可能显示 `run_state="running"`（执行 `halt` 后即可读全量寄存器）；若连接时目标已在异常态，结合 `diagnose` 看故障栈帧。
 - **GDB Server 异常退出后的清理**：如果之前 daemon 或 GDB Server 异常退出，先执行 `disconnect --session <ID>` 确保旧句柄、子进程与租约释放，再重新 `connect`；若是自己用 `--pipe` 拉起的隔离 daemon，用完执行 `daemon stop --pipe <NAME>` 收尾。
+
+
+## 9. probe-rs 缺 Flash 算法与 CH340 首字节杂波
+
+- **probe-rs 烧录提示缺 Flash 算法**（`flash_algorithms` 为空或 `TARGET_NOT_SUPPORTED`）：先执行 `embedpilot pack import <GD32F30x DFP.pack> --target GD32F303VE --json` 把 DFP 中的 `.FLM` 自动转换为 probe-rs target YAML 缓存（纯本地操作，不碰硬件）；随后重新 `connect --backend probe-rs` 会自动查找缓存（若芯片在内置 registry 已有非空算法则优先内置）。也可显式设置 `EMBEDPILOT_PROBE_RS_TARGET_YAML`。
+- **OpenOCD 烧录报 `FLASH_TARGET_CFG_REQUIRED`**：显式加 `--openocd-target-cfg <name.cfg>`（或设 `EMBEDPILOT_OPENOCD_TARGET_CFG`）。注意 `GD32F30x` 不等于 `GD32F3x0`，也不要默认与 `stm32f1x.cfg` 混用（Flash 控制器参数有风险），EmbedPilot 不会替你盲猜。
+- **CH340 打开瞬间杂波**：`serial capture` 和 `serial write` 支持 `--ignore-first-ms <MS>`（默认 0），例如 `--ignore-first-ms 20` 丢弃前 20ms 字节，丢弃数量见 `ignored_prefix_bytes`，不计入 `bytes_read` 也不触发 `--until` 正则。
+- **SWD 速度偏高连不上目标**：`connect` 支持 `--speed <khz>`；`jlink-gdb-server` 初始连接遇到目标侧连接失败/超时会按严格递减序列（如 4000 -> 1000 -> 400）降速重试，USB 假死不会盲目降速。

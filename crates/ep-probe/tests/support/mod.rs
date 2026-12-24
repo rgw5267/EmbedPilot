@@ -61,6 +61,8 @@ pub struct MockServerConfig {
     pub reset_keeps_pc: bool,
     /// Emit multiple `O<hex>` console packets before final `OK` (OpenOCD style).
     pub multi_chunk_monitor: bool,
+    /// Per-test `qRcmd` monitor reply overrides: `(prefix, reply_packets)`. First matching prefix wins.
+    pub monitor_reply_overrides: Vec<(String, Vec<String>)>,
 }
 
 impl Default for MockServerConfig {
@@ -83,6 +85,7 @@ impl Default for MockServerConfig {
             fail_reset_text: None,
             reset_keeps_pc: false,
             multi_chunk_monitor: false,
+            monitor_reply_overrides: Vec::new(),
         }
     }
 }
@@ -583,6 +586,11 @@ fn build_replies(
                 .unwrap()
                 .monitor_commands
                 .push(command.clone());
+            for (prefix, replies) in &config.monitor_reply_overrides {
+                if command.starts_with(prefix.as_str()) {
+                    return replies.clone();
+                }
+            }
             if config.segger_monitor {
                 return match command.trim() {
                     "reset halt" => {
@@ -743,6 +751,15 @@ impl MockLauncher {
 
     pub fn launch_count(&self) -> usize {
         self.records.lock().unwrap().len()
+    }
+
+    pub fn monitor_commands(&self) -> Vec<String> {
+        self.servers
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|s| s.log().monitor_commands.into_iter())
+            .collect()
     }
 
     pub fn update_config<F: FnOnce(&mut MockServerConfig)>(&self, update: F) {

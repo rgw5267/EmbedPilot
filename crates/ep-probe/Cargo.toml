@@ -7,9 +7,15 @@ description = "EmbedPilot probe abstraction (ProbeBackend trait, BackendFactory 
 
 [dependencies]
 ep-core.workspace = true
+ep-target = { path = "../ep-target" }
+object = { version = "0.39", default-features = false, features = ["read", "std", "elf"] }
 probe-rs = { version = "0.32.0", default-features = false, features = ["builtin-targets", "cmsisdap_v1", "builtin-formats"] }
+probe-rs-target = "0.32.0"
+roxmltree = "0.21"
 serde.workspace = true
 serde_json.workspace = true
+yaml_serde = "0.10"
+zip = { version = "2.4.2", default-features = false, features = ["deflate-flate2", "flate2"] }
 
 [lints]
 workspace = true

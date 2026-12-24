@@ -104,6 +104,8 @@ pub struct SerialCaptureParams {
     pub until: Option<String>,
     #[serde(default)]
     pub max_bytes: Option<u64>,
+    #[serde(default)]
+    pub ignore_first_ms: Option<u64>,
 }
 
 /// Parameters for `serial write`.
@@ -117,6 +119,8 @@ pub struct SerialWriteParams {
     pub hex: bool,
     #[serde(default)]
     pub capture_ms: Option<u64>,
+    #[serde(default)]
+    pub ignore_first_ms: Option<u64>,
 }
 
 /// Parameters for `sample`.
@@ -305,6 +309,16 @@ impl crate::daemon::Daemon {
     #[must_use]
     pub fn with_serial_transport(mut self, transport: Arc<dyn SerialTransport>) -> Self {
         self.serial_transport = transport;
+        self
+    }
+
+    /// 注入串口采集相对起始时间 `start` 的单调时钟读取函数（测试模拟 t=0ms / t=50ms 毛刺用）。
+    #[must_use]
+    pub fn with_serial_clock_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(Instant) -> Duration + Send + Sync + 'static,
+    {
+        self.serial_clock_hook = Some(Arc::new(hook));
         self
     }
 
@@ -1062,6 +1076,12 @@ impl crate::daemon::Daemon {
                 "serial capture --duration 须在 1..=300 秒之间",
             ));
         }
+        let ignore_first_ms = params.ignore_first_ms.unwrap_or(0);
+        if ignore_first_ms > 60_000 {
+            return Err(ErrorInfo::invalid_argument(
+                "--ignore-first-ms 上限为 60000 ms",
+            ));
+        }
         let baud = params.baud.unwrap_or(115200);
         if baud == 0 || baud > 4_000_000 {
             return Err(ErrorInfo::invalid_argument(format!("非法波特率 {baud}")));
@@ -1144,6 +1164,7 @@ impl crate::daemon::Daemon {
         let port_disp = params.port.trim().to_owned();
         let task_id_th = task_id.clone();
         let serial_event_bus = self.event_bus.clone();
+        let clock_hook = self.serial_clock_hook.clone();
         thread::Builder::new()
             .name(format!("ep-serial-{port_key_for_lease}"))
             .spawn(move || {
@@ -1164,6 +1185,8 @@ impl crate::daemon::Daemon {
                     }
                 };
                 let mut total_read: usize = 0;
+                let mut ignored_prefix_bytes: usize = 0;
+                let ignore_window = Duration::from_millis(ignore_first_ms);
                 let mut head_buf: Vec<u8> = Vec::new();
                 let mut tail_win: VecDeque<u8> = VecDeque::new();
                 let mut tail_last_8k: VecDeque<u8> = VecDeque::new();
@@ -1171,18 +1194,31 @@ impl crate::daemon::Daemon {
                 let mut stop_reason = "duration".to_owned();
                 let mut warnings = Vec::new();
 
+                let read_elapsed = || -> Duration {
+                    match &clock_hook {
+                        Some(h) => h(start),
+                        None => start.elapsed(),
+                    }
+                };
+
                 let mut buf = [0u8; 4096];
                 while total_read < max_bytes {
                     if cancel.load(Ordering::SeqCst) {
                         stop_reason = "cancelled".to_owned();
                         break;
                     }
-                    if start.elapsed() >= deadline {
+                    let now_elapsed = read_elapsed();
+                    if now_elapsed >= deadline {
                         stop_reason = "duration".to_owned();
                         break;
                     }
                     match port_handle.read(&mut buf) {
                         Ok(n) if n > 0 => {
+                            let now_elapsed = read_elapsed();
+                            if now_elapsed < ignore_window {
+                                ignored_prefix_bytes += n;
+                                continue;
+                            }
                             let slice = &buf[..n];
                             if writer.write_all(slice).is_err() {
                                 warnings.push("串口数据写入文件失败".to_owned());
@@ -1219,7 +1255,11 @@ impl crate::daemon::Daemon {
                             }
                         }
                         Ok(_) => {
-                            thread::sleep(Duration::from_millis(5));
+                            if clock_hook.is_some() {
+                                thread::yield_now();
+                            } else {
+                                thread::sleep(Duration::from_millis(5));
+                            }
                         }
                         Err(err) => {
                             warnings.push(format!("串口读取错误：{}", err.message));
@@ -1244,11 +1284,18 @@ impl crate::daemon::Daemon {
                 let head_preview = utf8_preview(&head_buf, PREVIEW_MAX);
                 let tail_vec: Vec<u8> = tail_last_8k.into_iter().collect();
                 let tail_preview = utf8_preview(&tail_vec, PREVIEW_MAX);
-                let dur_ms = start.elapsed().as_millis() as u64;
+                let dur_ms = read_elapsed().as_millis() as u64;
+                if ignored_prefix_bytes > 0 {
+                    warnings.push(format!(
+                        "已忽略串口打开/采集起始 {ignore_first_ms} ms 内的 {ignored_prefix_bytes} 字节毛刺（未计入 bytes_read、未参与 until 匹配）"
+                    ));
+                }
                 let sev_data = json!({
                     "port": port_disp,
                     "baud": baud,
                     "bytes_read": total_read,
+                    "ignore_first_ms": ignore_first_ms,
+                    "ignored_prefix_bytes": ignored_prefix_bytes,
                     "stop_reason": stop_reason,
                     "file": file_str,
                 });
@@ -1283,6 +1330,8 @@ impl crate::daemon::Daemon {
                             port: port_disp,
                             baud,
                             bytes_read: total_read,
+                            ignore_first_ms,
+                            ignored_prefix_bytes,
                             duration_ms: dur_ms,
                             matched,
                             stop_reason,
@@ -1350,6 +1399,12 @@ impl crate::daemon::Daemon {
                 return Err(ErrorInfo::invalid_argument("--capture-ms 上限为 60000 ms"));
             }
         }
+        let ignore_first_ms = params.ignore_first_ms.unwrap_or(0);
+        if ignore_first_ms > 60_000 {
+            return Err(ErrorInfo::invalid_argument(
+                "--ignore-first-ms 上限为 60000 ms",
+            ));
+        }
         if params.port.trim().is_empty() {
             return Err(ErrorInfo::invalid_argument("--port 不能为空"));
         }
@@ -1360,6 +1415,8 @@ impl crate::daemon::Daemon {
                 bytes_written: payload.len(),
                 port: params.port.trim().to_owned(),
                 baud,
+                ignore_first_ms,
+                ignored_prefix_bytes: 0,
                 capture_ms: params.capture_ms,
                 reply_bytes: None,
                 reply_preview: None,
@@ -1410,15 +1467,36 @@ impl crate::daemon::Daemon {
         let mut reply_bytes = None;
         let mut reply_preview = None;
         let mut reply_file = None;
+        let mut ignored_prefix_bytes: usize = 0;
+        let clock_hook = self.serial_clock_hook.clone();
 
         if let Some(ms) = params.capture_ms {
             let cap_start = Instant::now();
+            let read_elapsed = || -> Duration {
+                match &clock_hook {
+                    Some(h) => h(cap_start),
+                    None => cap_start.elapsed(),
+                }
+            };
+            let ignore_window = Duration::from_millis(ignore_first_ms);
             let mut reply = Vec::new();
             let mut buf = [0u8; 2048];
-            while cap_start.elapsed() < Duration::from_millis(ms) {
+            while read_elapsed() < Duration::from_millis(ms) {
                 match port.read(&mut buf) {
-                    Ok(n) if n > 0 => reply.extend_from_slice(&buf[..n]),
-                    Ok(_) => thread::sleep(Duration::from_millis(5)),
+                    Ok(n) if n > 0 => {
+                        if read_elapsed() < ignore_window {
+                            ignored_prefix_bytes += n;
+                        } else {
+                            reply.extend_from_slice(&buf[..n]);
+                        }
+                    }
+                    Ok(_) => {
+                        if clock_hook.is_some() {
+                            thread::yield_now();
+                        } else {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                    }
                     Err(err) => {
                         warnings.push(format!("回包读取错误：{}", err.message));
                         break;
@@ -1431,6 +1509,11 @@ impl crate::daemon::Daemon {
             reply_bytes = Some(reply.len());
             reply_preview = Some(utf8_preview(&reply, PREVIEW_MAX));
             reply_file = Some(p.to_string_lossy().into_owned());
+        }
+        if ignored_prefix_bytes > 0 {
+            warnings.push(format!(
+                "已忽略回包采集窗口前 {ignore_first_ms} ms 内的 {ignored_prefix_bytes} 字节毛刺（未计入回包内容）"
+            ));
         }
 
         let (b_arc, target_part, probe_serial, bname) =
@@ -1461,6 +1544,8 @@ impl crate::daemon::Daemon {
                         "port": params.port.trim(),
                         "bytes_written": payload.len(),
                         "capture_ms": params.capture_ms,
+                        "ignore_first_ms": ignore_first_ms,
+                        "ignored_prefix_bytes": ignored_prefix_bytes,
                     }),
                 )?)
             }
@@ -1471,6 +1556,8 @@ impl crate::daemon::Daemon {
                         "port": params.port.trim(),
                         "bytes_written": payload.len(),
                         "capture_ms": params.capture_ms,
+                    "ignore_first_ms": ignore_first_ms,
+                    "ignored_prefix_bytes": ignored_prefix_bytes,
                     }))
                     .build()
                     .map_err(|err| ErrorInfo::internal(format!("Evidence 构造失败：{err}")))?,
@@ -1482,6 +1569,8 @@ impl crate::daemon::Daemon {
             bytes_written: payload.len(),
             port: params.port.trim().to_owned(),
             baud,
+            ignore_first_ms,
+            ignored_prefix_bytes,
             capture_ms: params.capture_ms,
             reply_bytes,
             reply_preview,

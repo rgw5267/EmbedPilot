@@ -131,6 +131,12 @@ pub struct ConnectReport {
     pub probe_serial: Option<String>,
     pub lease: ProbeLease,
     pub attach_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swd_speed_khz_requested: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub swd_speed_khz_actual: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub swd_speed_attempts: Vec<serde_json::Value>,
     pub evidence: Evidence,
 }
 
@@ -524,6 +530,8 @@ pub struct SerialCaptureReport {
     pub port: String,
     pub baud: u32,
     pub bytes_read: usize,
+    pub ignore_first_ms: u64,
+    pub ignored_prefix_bytes: usize,
     pub duration_ms: u64,
     pub matched: bool,
     pub stop_reason: String,
@@ -542,6 +550,8 @@ pub struct SerialWriteReport {
     pub bytes_written: usize,
     pub port: String,
     pub baud: u32,
+    pub ignore_first_ms: u64,
+    pub ignored_prefix_bytes: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub capture_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]

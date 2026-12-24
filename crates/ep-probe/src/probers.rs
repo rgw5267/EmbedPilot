@@ -8,12 +8,12 @@
 //! bounded.
 //!
 //! ## GD32F303VE flash algorithm source
-//! probe-rs resolves `GD32F303VE` from its built-in target registry when
-//! available. If the target (or its CMSIS-Pack flash algorithm) is not built
-//! in, set `EMBEDPILOT_PROBE_RS_TARGET_YAML` to a probe-rs target YAML
-//! exported from `GD32F30x_DFP` (including the `GD32F30x_512.FLM` flash
-//! algorithm). When no flash algorithm is available, [`ProbeBackend::flash_program`]
-//! returns a structured error instead of pretending success.
+//! probe-rs 目标 YAML 解析优先级：
+//! 1. 显式 `config.target_yaml_path` 或环境变量 `EMBEDPILOT_PROBE_RS_TARGET_YAML`；
+//! 2. probe-rs 内置 registry 中已带非空 `flash_algorithms` 的目标；
+//! 3. 本地导入缓存（`EMBEDPILOT_TARGET_CACHE_DIR` 或 `embedpilot pack import` 默认缓存目录），
+//!    命中时在 `backend_warnings` / Evidence warnings 中注明自动加载的缓存 YAML 路径。
+//!    若仍无 Flash 算法，`flash_program` 返回结构化错误并提示执行 `embedpilot pack import <GD32F30x DFP.pack>`。
 //!
 //! ## J-Link official driver guard
 //! J-Link defaults to [`crate::jlink::JLinkGdbServerBackend`] which keeps the
@@ -49,6 +49,7 @@ use crate::routing::{
     probers_jlink_driver_error, probers_probe_not_found, select_cmsisdap_probe, EnumeratedProbe,
     ParsedProbeSelector, ProbeFamily, ProbeTransport,
 };
+use crate::target_pack::{find_cached_target_yaml, resolve_target_cache_root};
 
 /// Version of the `probe-rs` crate linked into this backend.
 pub const PROBE_RS_VERSION: &str = "0.32.0";
@@ -192,6 +193,8 @@ pub struct ProbeRsConfig {
     pub halt_timeout: Duration,
     /// Explicit probe-rs target YAML (overrides `EMBEDPILOT_PROBE_RS_TARGET_YAML`).
     pub target_yaml_path: Option<PathBuf>,
+    /// Optional override for the imported target cache root (defaults to `EMBEDPILOT_TARGET_CACHE_DIR` / OS dir).
+    pub target_cache_dir: Option<PathBuf>,
     pub enumerator: Option<Arc<dyn ProbeEnumerator>>,
 }
 
@@ -204,6 +207,7 @@ impl std::fmt::Debug for ProbeRsConfig {
             .field("selector", &self.selector)
             .field("halt_timeout", &self.halt_timeout)
             .field("target_yaml_path", &self.target_yaml_path)
+            .field("target_cache_dir", &self.target_cache_dir)
             .finish()
     }
 }
@@ -217,6 +221,7 @@ impl Default for ProbeRsConfig {
             selector: String::new(),
             halt_timeout: DEFAULT_PROBERS_HALT_TIMEOUT,
             target_yaml_path: None,
+            target_cache_dir: None,
             enumerator: None,
         }
     }
@@ -230,40 +235,94 @@ fn resolve_target_yaml_path(config: &ProbeRsConfig) -> Option<PathBuf> {
     })
 }
 
-fn build_target_registry(config: &ProbeRsConfig) -> Result<Registry, ErrorInfo> {
-    let mut registry = Registry::from_builtin_families();
-    if let Some(path) = resolve_target_yaml_path(config) {
-        let yaml = fs::read_to_string(&path).map_err(|err| {
-            ErrorInfo::invalid_argument(format!(
-                "无法读取 probe-rs target YAML {}：{err}",
-                path.display()
-            ))
-        })?;
-        registry.add_target_family_from_yaml(&yaml).map_err(|err| {
-            ErrorInfo::invalid_argument(format!(
-                "解析 probe-rs target YAML 失败（{}）：{err}",
-                path.display()
-            ))
-        })?;
-    }
-    Ok(registry)
+fn load_yaml_into_registry(
+    registry: &mut Registry,
+    path: &std::path::Path,
+) -> Result<(), ErrorInfo> {
+    let yaml = fs::read_to_string(path).map_err(|err| {
+        ErrorInfo::invalid_argument(format!(
+            "无法读取 probe-rs target YAML {}：{err}",
+            path.display()
+        ))
+    })?;
+    registry.add_target_family_from_yaml(&yaml).map_err(|err| {
+        ErrorInfo::invalid_argument(format!(
+            "解析 probe-rs target YAML 失败（{}）：{err}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
-fn resolve_target(config: &ProbeRsConfig) -> Result<Target, ErrorInfo> {
-    let registry = build_target_registry(config)?;
-    registry.get_target_by_name(&config.target.part).map_err(|err| {
-        ErrorInfo::new(
+fn probers_missing_target_next_action() -> &'static str {
+    "可执行 `embedpilot pack import <GD32F30x DFP.pack>` 自动导入 Flash 算法（或设置 EMBEDPILOT_PROBE_RS_TARGET_YAML 显式指定 YAML，或改用 `--backend jlink-gdb-server`）"
+}
+
+/// 解析目标及附加告警（显式 YAML > 内置已有 Flash 算法的 target > 自动缓存查找）。
+pub fn resolve_probe_rs_target(
+    config: &ProbeRsConfig,
+) -> Result<(Target, Option<String>), ErrorInfo> {
+    let part = config.target.part.trim();
+    if let Some(explicit) = resolve_target_yaml_path(config) {
+        let mut registry = Registry::from_builtin_families();
+        load_yaml_into_registry(&mut registry, &explicit)?;
+        return registry
+            .get_target_by_name(part)
+            .map(|t| (t, None))
+            .map_err(|err| {
+                ErrorInfo::new(
+                    codes::TARGET_NOT_SUPPORTED,
+                    ErrorCategory::Probe,
+                    format!(
+                        "probe-rs 目标库（含显式 YAML `{}`）未找到目标 `{part}`（{err}）",
+                        explicit.display()
+                    ),
+                )
+                .next_action(probers_missing_target_next_action())
+            });
+    }
+
+    let mut registry = Registry::from_builtin_families();
+    // 内置 registry 对该 part 已有非空 flash_algorithms 时优先用内置。
+    if let Ok(builtin) = registry.get_target_by_name(part) {
+        if !builtin.flash_algorithms.is_empty() {
+            return Ok((builtin, None));
+        }
+    }
+
+    // 自动查找本地缓存（`EMBEDPILOT_TARGET_CACHE_DIR` 或默认缓存目录）。
+    let cache_root = resolve_target_cache_root(config.target_cache_dir.as_deref());
+    if let Some(hit) = find_cached_target_yaml(&cache_root, part) {
+        load_yaml_into_registry(&mut registry, &hit.yaml_path)?;
+        let lookup_name = if registry.get_target_by_name(part).is_ok() {
+            part.to_owned()
+        } else {
+            hit.chip_name.clone()
+        };
+        if let Ok(target) = registry.get_target_by_name(&lookup_name) {
+            let warning = format!(
+                "probe-rs 已自动加载本地缓存 target YAML（family={}，part={}）：{}",
+                hit.family,
+                lookup_name,
+                hit.yaml_path.display()
+            );
+            return Ok((target, Some(warning)));
+        }
+    }
+
+    match registry.get_target_by_name(part) {
+        Ok(target) => Ok((target, None)),
+        Err(err) => Err(ErrorInfo::new(
             codes::TARGET_NOT_SUPPORTED,
             ErrorCategory::Probe,
-            format!(
-                "probe-rs 内置目标库未找到目标 `{}`（{err}）",
-                config.target.part
-            ),
+            format!("probe-rs 内置目标库与本地缓存均未找到目标 `{part}`（{err}）"),
         )
-        .next_action(
-            "设置环境变量 EMBEDPILOT_PROBE_RS_TARGET_YAML，指向由 CMSIS-Pack `GD32F30x_DFP`（含 `GD32F30x_512.FLM` Flash 算法）导出/转换的 probe-rs target YAML；或改用 `--backend jlink-gdb-server`（J-Link 官方驱动免 WinUSB）",
-        )
-    })
+        .next_action(probers_missing_target_next_action())),
+    }
+}
+
+pub fn resolve_target(config: &ProbeRsConfig) -> Result<Target, ErrorInfo> {
+    resolve_probe_rs_target(config).map(|(target, _)| target)
 }
 
 /// Capabilities computed for a resolved target.
@@ -366,6 +425,12 @@ impl ProbeRsBackend {
                 "检查 USB 子系统与探针驱动；运行 `embedpilot doctor --json` 查看环境",
             )
         })
+    }
+
+    /// 不打开 USB 设备地解析目标 target（供测试与诊断验证缓存命中）。
+    pub fn resolve_target_offline(&self) -> Result<(Target, Vec<String>), ErrorInfo> {
+        let (target, warning) = resolve_probe_rs_target(&self.config)?;
+        Ok((target, warning.into_iter().collect()))
     }
 
     fn require_halted(&self) -> Result<(), ErrorInfo> {
@@ -518,7 +583,10 @@ impl ProbeBackend for ProbeRsBackend {
 
         self.probe_serial = selected.serial.clone();
 
-        let target = resolve_target(&self.config)?;
+        let (target, cache_warning) = resolve_probe_rs_target(&self.config)?;
+        if let Some(w) = cache_warning {
+            self.warnings.push(w);
+        }
         let has_flash_algo = !target.flash_algorithms.is_empty();
         let ps_selector = DebugProbeSelector {
             vendor_id: selected.vendor_id,
@@ -886,7 +954,7 @@ impl ProbeBackend for ProbeRsBackend {
                 ),
             )
             .next_action(
-                "通过 EMBEDPILOT_PROBE_RS_TARGET_YAML 提供包含 `GD32F30x_DFP`（`GD32F30x_512.FLM`）Flash 算法的 probe-rs target YAML，或改用 `--backend jlink-gdb-server`",
+                "可执行 `embedpilot pack import <GD32F30x DFP.pack>` 自动导入 Flash 算法（或设置 EMBEDPILOT_PROBE_RS_TARGET_YAML 指定 YAML，或改用 `--backend jlink-gdb-server`）",
             ));
         }
         let mut options = DownloadOptions::default();
@@ -1164,7 +1232,7 @@ fn map_flash_error(err: probe_rs::flashing::FlashError) -> ErrorInfo {
             format!("probe-rs 未找到匹配的 Flash 算法：{text}"),
         )
         .next_action(
-            "通过 EMBEDPILOT_PROBE_RS_TARGET_YAML 提供包含 GD32F30x_DFP（GD32F30x_512.FLM）的 target YAML",
+            "可执行 `embedpilot pack import <GD32F30x DFP.pack>` 自动导入 Flash 算法（或设置 EMBEDPILOT_PROBE_RS_TARGET_YAML 指定 YAML，或改用 `--backend jlink-gdb-server`）",
         );
     }
     ErrorInfo::new(
