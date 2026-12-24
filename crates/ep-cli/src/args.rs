@@ -590,119 +590,259 @@ JSON 返回与退出码：
 "#;
 
 const RTT_LONG: &str = r#"用途：
-  主机侧 RTT 日志读取入口：rtt read 做一次性快照落盘，rtt stream 持续输出 NDJSON 事件到文件（M3 实现）。
+  主机侧 RTT 日志读取与流式采集（扫描目标 SRAM 中的 "SEGGER RTT" 控制块，按环形缓冲 WrOff/RdOff 读取）：
+  - `rtt read`：一次性读取指定 Up 通道、推进 RdOff、完整原始字节落盘并返回预览与丢包/模式告警。
+  - `rtt stream`：在 daemon 后台任务循环采集指定时长，持续落盘，返回 task_id 与统计摘要。
+  - `rtt stop`：幂等取消当前会话正在进行的 RTT 后台流任务并返回已采集统计。
+  SWO 说明：当前 J-Link GDB Server（jlink-gdb-server）路径 `trace.swo_itm = false`（本机无物理 SWO/ITM 通道），
+  不支持 SWO 数据面读取；请求 SWO 能力返回结构化 UNSUPPORTED_CAPABILITY（exit 2），请改用 `rtt` 或 `serial capture`。
 
 参数约束：
-  使用子命令 read（--channel 默认 0，--max-bytes 默认 4096）或 stream（--channel、--duration）。
+  子命令 read / stream / stop。公共参数 `--channel`（默认 0）、`--max-bytes`、`--cb-address`（显式指定控制块地址跳过 RAM 扫描）、
+  `--regex`（可选 Rust `regex` 语法行过滤，非 PCRE；非法正则 exit 1）。需已有会话（--session 或自动解析唯一活跃会话）。
 
 安全级别 / 目标状态：
-  L0（只读内存中的 SEGGER_RTT 控制块），不改变目标状态。
+  读取目标 SRAM 为 L0（不要求目标 halt，running 或 halted 均可读，绝不主动 halt 干扰目标）。
+  **RdOff 消费副作用**：RTT 消费语义要求主机读完数据后向目标描述符 `+16`（RdOff 字段）写回新偏移；
+  该写回在持有会话探针租约且会话内同通道串行锁保护下由 daemon 内部自动完成，**不需要用户加 `--confirm`**，但会导致其他 RTT 读者不再看到已消费字节。
+  目标默认 Flags=0（NO_BLOCK_SKIP）时缓冲满会静默丢弃新写入，返回结果 `warnings` 与 `overflow_suspected` 如实提示风险，绝不假装零丢失。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M3 成功 exit 0，大日志落盘只回摘要+文件引用。
+  成功 exit 0（--json 输出结构化对象）；非法参数/正则 exit 1；
+  RTT_CONTROL_BLOCK_NOT_FOUND / UNSUPPORTED_CAPABILITY / 探针读取失败 exit 2；超时 exit 3。
 
 示例：
-  embedpilot rtt read --backend fake --channel 0 --json
-  embedpilot rtt stream --backend fake --channel 0 --duration 5 --events ndjson
+  embedpilot rtt read --session s1 --channel 0 --max-bytes 4096 --json
+  embedpilot rtt read --session s1 --regex "TICK|ERROR" --format text --json
+  embedpilot rtt stream --session s1 --channel 0 --duration 5 --interval-ms 50 --events ndjson
+  embedpilot rtt stop --session s1 --json
 "#;
 
 const RTT_READ_LONG: &str = r#"用途：
-  一次性读取指定 RTT 通道并落盘，返回摘要、丢数据告警与文件引用（M3 实现）。
+  一次性从目标 RAM 的 SEGGER RTT Up 通道读取当前可读数据并写回 RdOff 消费游标，原始完整字节写入产物文件，
+  stdout 返回摘要、text_preview（≤8KiB，或 hex 预览）与丢数据/NO_BLOCK_SKIP 告警。支持 --cb-address 显式指定控制块跳过扫描。
 
 参数约束：
-  --channel <N> 默认 0；--max-bytes <BYTES> 默认 4096（超出部分继续落盘并统计丢数据）。
+  --channel <N> 默认 0（不得超出控制块 MaxNumUpBuffers）；--max-bytes <BYTES> 默认 4096（本次最多读取字节数，环形回绕自动分两段读取）。
+  --regex <REGEX> 可选正则过滤行（Rust `regex` 线性时间语法，非 PCRE；非法正则返回 exit 1）。
+  --format <text|hex> 默认 text（非 UTF-8 用 lossy 替换 U+FFFD 显示；完整未截断原始字节始终写入 file）。
+  --cb-address <ADDR> 可选显式控制块地址（支持 0x 前缀）。
 
 安全级别 / 目标状态：
-  L0（只读），不改变目标状态。
+  读 SRAM 为 L0（运行中或停机状态均可读取，不要求 halt）。
+  **消费 RdOff 副作用**：读取后 daemon 在持有探针租约前提下将新 RdOff 写回目标描述符 +16 处（无需 `--confirm`）；
+  同一会话同一通道在 daemon 内串行化，避免并发 read/stream 抢占 RdOff。
+  Flags 模式始终通过 `rtt_mode` 返回（NO_BLOCK_SKIP / NO_BLOCK_TRIM / BLOCK_IF_FIFO_FULL）；NO_BLOCK_SKIP 下目标缓冲满丢数据无法由主机精确计数，
+  相关警告写入 `warnings`。若 `Evidence.data` 超过 8KiB 会自动转为文件引用。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2。
+  成功 exit 0，`--json` 返回 { session_id, channel, cb_address, rtt_mode, bytes_read, matched_count?, text_preview,
+  overflow_suspected, dropped_bytes_estimate?, file, warnings, evidence }。
+  非法正则/参数 exit 1（INVALID_ARGUMENT）；RTT_CONTROL_BLOCK_NOT_FOUND（next_action 含确认固件 RTT 符号、未 gc、RAM 权限及 --cb-address）/
+  MEMORY_OUT_OF_RANGE exit 2；超时 exit 3。
 
 示例：
-  embedpilot rtt read --backend fake --channel 0 --max-bytes 4096 --json
+  embedpilot rtt read --session s1 --channel 0 --max-bytes 4096 --json
+  embedpilot rtt read --session s1 --regex "^TICK" --cb-address 0x20000014 --json
+  embedpilot rtt read --session s1 --format hex --max-bytes 64 --json
 "#;
 
 const RTT_STREAM_LONG: &str = r#"用途：
-  持续采集 RTT 通道并输出 NDJSON 事件/落盘（M3 实现）。
+  在 daemon 后台线程中持续采集指定 RTT Up 通道（轮询读缓冲并回写 RdOff），原始字节持续写入产物文件；
+  不阻塞 daemon 其它 RPC（如 `daemon status` 或 `rtt stop`）。CLI 通过非阻塞 task_wait RPC 轮询等待完成。
 
 参数约束：
-  --channel <N> 默认 0；--duration <SECONDS> 默认 10；可配合 --events ndjson。
+  --channel <N> 默认 0；--duration <SECONDS> 默认 10（采集秒数）；--interval-ms <MS> 默认 50（轮询间隔毫秒，1..=60000）。
+  --max-bytes <BYTES> 默认 4194304（4MiB 总量安全上限，达到后提前结束并返回 limit_reached=true）。
+  --regex <REGEX> 可选行过滤正则（非法正则 exit 1）；--cb-address <ADDR> 可选显式 CB 地址。
+  --events ndjson：stdout 先输出单行动态进度 JSON 事件（形如 {"event":"progress","bytes_collected":...}），最后输出最终结果 JSON 对象（每行均可单独 JSON.parse）。
+  可用 `embedpilot rtt stop --session <ID>` 或 `disconnect` 提前取消采集并收尾文件。
 
 安全级别 / 目标状态：
-  L0（只读），不改变目标状态。
+  读 SRAM 为 L0（目标 running 或 halted 均可采集，不主动 halt）。
+  **RdOff 消费副作用**：每次轮询读完均回写 RdOff 推进消费游标（daemon 内部自动执行，无需 `--confirm`），同通道与其它 RTT 读串行互斥。
+  NO_BLOCK_SKIP 模式丢数据风险在 `warnings` 与 `overflow_suspected` 中明确报告，不伪造精确目标侧丢包数。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2。
+  成功 exit 0，`--json` 返回 { task_id, channel, duration_ms, bytes_collected, chunks, matched_count?, file, rtt_mode,
+  overflow_suspected, limit_reached, cancelled, warnings, evidence }。
+  用法/正则错 exit 1；RTT_CONTROL_BLOCK_NOT_FOUND exit 2；超时 exit 3。
 
 示例：
-  embedpilot rtt stream --backend fake --channel 0 --duration 5 --events ndjson
+  embedpilot rtt stream --session s1 --channel 0 --duration 5 --interval-ms 50 --json
+  embedpilot rtt stream --session s1 --channel 0 --duration 10 --regex "TICK" --events ndjson
+"#;
+
+const RTT_STOP_LONG: &str = r#"用途：
+  幂等取消当前会话正在运行的 RTT 后台流任务（rtt stream），等待其关闭并 flush 文件句柄、写入最终统计。
+  会话执行 `disconnect` 时也会自动取消并收尾所有该会话的后台采集任务。
+
+参数约束：
+  通过 `--session <ID>`（或 EMBEDPILOT_SESSION）指定会话；无运行中的流任务时返回 stopped_count=0 且 exit 0。
+
+安全级别 / 目标状态：
+  L0/L1 宿主任务取消（只停止 daemon 后台轮询线程与关闭文件，不修改目标代码或 Flash，不影响探针租约所有权）。
+
+JSON 返回与退出码：
+  成功 exit 0，`--json` 返回 { session_id, kind:"rtt", stopped_count, stopped_task_ids, results, evidence }。
+  会话不存在 exit 1；超时 exit 3。
+
+示例：
+  embedpilot rtt stop --session s1 --json
 "#;
 
 const SERIAL_LONG: &str = r#"用途：
-  UART/串口日志入口：serial list 列出串口，serial capture 一次性采集并落盘（M3 实现）。
+  UART 串口列表、采集与激励注入（所有串口打开都经 daemon 执行，单端口拥有者租约保护）：
+  - `serial list`：列出宿主串口（无需目标会话），提醒区分 USB 转串口（如 CH340 COM6）与调试器 VCOM（如 J-Link COM3）。
+  - `serial capture`：监听串口原始字节流并全文落盘，支持 `--until <REGEX>` 命中早停、超时或字节上限停止。
+  - `serial write`：向目标串口写入激励字节（L2，默认需 `--confirm`，支持 `--dry-run` 与 `--capture-ms` 同步收回包）。
 
 参数约束：
-  使用子命令 list 或 capture（--port 必填，--baud 默认 115200，--duration 默认 5 秒，--until 可选正则）。
+  子命令 list / capture / write / stop。串口默认参数：--baud 115200（8N1，无校验无流控），--duration 默认 5 秒（capture 1..=300 秒）。
 
 安全级别 / 目标状态：
-  L0（只读宿主串口，不触碰目标）。
+  `serial capture` 与 `serial list` 为 L0（纯宿主串口监听，绝不要求目标 halt，也不改变目标运行状态）。
+  `serial write` 属 L2（向外部目标注入激励），默认需 `--confirm`（未加返回 exit 4 CONFIRMATION_REQUIRED），`--dry-run` 不打开串口。
+  同一规范化串口（Windows 忽略大小写与首尾空格，如 com6 == COM6）同一时刻只允许一个活动租约；冲突返回 SERIAL_PORT_BUSY（exit 2, retryable=true）。
+  端口租约与句柄在任务完成、取消、`serial stop` 或会话 `disconnect` 时释放。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2。
+  成功 exit 0（--json 返回结构化对象）；参数/正则错 exit 1；SERIAL_PORT_BUSY / SERIAL_PORT_ERROR / UNSUPPORTED_CAPABILITY exit 2；
+  超时 exit 3；未加 --confirm 的 serial write exit 4。
 
 示例：
   embedpilot serial list --json
-  embedpilot serial capture --port COM3 --baud 115200 --duration 5 --json
+  embedpilot serial capture --port COM6 --baud 115200 --duration 5 --until "TICK seq=" --json
+  embedpilot serial write --port COM6 --data "PING\n" --confirm --capture-ms 500 --json
+  embedpilot serial write --port COM6 --hex --data "50494e470a" --confirm --json
 "#;
 
 const SERIAL_LIST_LONG: &str = r#"用途：
-  列出可用串口（M3 实现）。
+  列出本机当前枚举到的串口设备（名称、USB VID/PID、产品名、厂商与描述），无需目标会话。
+  注意区分 USB 转串口适配器（例如 `USB-SERIAL CH340 (COM6)`）与调试器自带虚拟串口（例如 J-Link VCOM 常为 COM3）。
 
 参数约束：
-  无命令专属参数。
+  无命令专属参数；通过 daemon RPC `serial_list` 调用，不打开任何串口句柄。
 
 安全级别 / 目标状态：
-  L0（只读宿主串口列表）。
+  L0（只读枚举宿主串口设备列表，不打开 COM 口、不连接探针、不影响目标运行）。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2。
+  成功 exit 0，`--json` 返回 { ports: [{ name, usb_vid?, usb_pid?, product?, manufacturer?, description? }], count }。
+  枚举失败 SERIAL_PORT_ERROR exit 2；参数错 exit 1。
 
 示例：
   embedpilot serial list --json
 "#;
 
 const SERIAL_CAPTURE_LONG: &str = r#"用途：
-  采集串口输出，直至 --until 正则命中或 --duration 超时；全文落盘，只回首尾摘要与文件引用（M3 实现）。
+  采集串口 RX 字节流并完整写入产物文件，同时维护尾部滚动窗口（64KiB）匹配 `--until` 正则实现早停。
+  返回首 ≤8KiB 与尾 ≤8KiB 的 lossy 文本预览及完整文件路径，不将大段日志塞进 stdout。
 
 参数约束：
-  --port <PORT> 必填；--baud <BAUD> 默认 115200；--duration <SECONDS> 默认 5；--until <REGEX> 可选。
-  串口为单拥有者资源，冲突时返回结构化错误。
+  --port <PORT> 必填（如 CH340 目标串口 COM6；勿误用 J-Link VCOM COM3）；--baud <BAUD> 默认 115200（8N1）；
+  --duration <SECONDS> 默认 5，范围 1..=300 秒；--until <REGEX> 可选停止正则（Rust `regex` 语法，非 PCRE，非法正则 exit 1）；
+  --max-bytes <BYTES> 默认 8388608（8MiB 安全上限）。
+  同端口单拥有者：若端口已被其他会话/任务的 capture 或 write 占用（比较时去空格忽略大小写），立即返回 SERIAL_PORT_BUSY（exit 2, retryable=true）。
+  可用 `embedpilot serial stop --session <ID>` 或 `disconnect` 提前停止。
 
 安全级别 / 目标状态：
-  L0（只读宿主串口，不触碰目标）。
+  L0（只读宿主串口，不打开探针句柄、不要求目标 halt、不改变目标运行状态）。任务结束、取消或断开会自动关闭串口句柄并释放端口租约。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M3 成功 exit 0，超时返回已知摘要与文件引用。
+  成功 exit 0，`--json` 返回 { task_id, port, baud, bytes_read, duration_ms, matched, stop_reason, cancelled,
+  head_preview, tail_preview, file, warnings, evidence }（stop_reason 为 "regex_match" / "duration" / "max_bytes" / "cancelled"）。
+  参数或正则错误 exit 1；SERIAL_PORT_BUSY / SERIAL_PORT_ERROR exit 2；超时 exit 3。
 
 示例：
-  embedpilot serial capture --port COM3 --baud 115200 --duration 5 --json
+  embedpilot serial capture --port COM6 --baud 115200 --duration 5 --json
+  embedpilot serial capture --port COM6 --duration 10 --until "PONG_UART" --json
+"#;
+
+const SERIAL_WRITE_LONG: &str = r#"用途：
+  向指定串口写入激励数据（如发送 "PING\n" 或 "BURST\n" 触发目标命令），可选 `--capture-ms` 在写完后继续监听一段时间
+  并把回包预览与落盘文件一并返回，方便一条命令完成 PING/PONG 闭环验证。
+
+参数约束：
+  --port <PORT> 必填；--baud <BAUD> 默认 115200（8N1）；--data <DATA> 必填（默认按 UTF-8 文本原样发送；若加 `--hex` 则按十六进制字节串解析，如 50494e470a）；
+  `--hex` 布尔开关表示 `--data` 是十六进制而非字面文本；--capture-ms <MS> 可选写后监听毫秒数（0..=60000）。
+  同样受端口单拥有者租约保护（占用冲突返回 SERIAL_PORT_BUSY exit 2）。
+
+安全级别 / 目标状态：
+  **L2（向外部目标注入激励，可能触发目标动作/状态变化）**：默认必须显式加 `--confirm`；未加 `--confirm` 返回 CONFIRMATION_REQUIRED（exit 4，requires_confirmation=true）。
+  `--dry-run` 仅返回计划写入的字节数、端口、波特率与 L2 说明，不打开串口、不连接探针、不写数据。串口 8N1 参数固定，不向目标 Flash 写入数据。
+
+JSON 返回与退出码：
+  成功 exit 0，`--json` 返回 { dry_run, bytes_written, port, baud, capture_ms?, reply_bytes?, reply_preview?, reply_file?, warnings, evidence? }。
+  未加 `--confirm` 或安全策略拒绝 exit 4；参数/hex 解析错误 exit 1；SERIAL_PORT_BUSY / SERIAL_PORT_ERROR exit 2；超时 exit 3。
+
+示例：
+  embedpilot serial write --port COM6 --data "PING" --confirm --capture-ms 500 --json
+  embedpilot serial write --port COM6 --hex --data "42555253540a" --confirm --json
+  embedpilot serial write --port COM6 --data "PING" --dry-run --json
+"#;
+
+const SERIAL_STOP_LONG: &str = r#"用途：
+  幂等取消当前会话正在运行的 `serial capture` 后台采集任务，关闭串口句柄、释放串口单拥有者租约并返回最终统计。
+
+参数约束：
+  通过 `--session <ID>` 指定会话；没有活动采集任务时幂等返回 stopped_count=0。
+
+安全级别 / 目标状态：
+  L0/L1 宿主任务清理（只停止采集并释放端口句柄，不影响目标运行状态）。
+
+JSON 返回与退出码：
+  成功 exit 0，返回 { session_id, kind:"serial", stopped_count, stopped_task_ids, results, evidence }；会话不存在 exit 1。
+
+示例：
+  embedpilot serial stop --session s1 --json
 "#;
 
 const SAMPLE_LONG: &str = r#"用途：
-  后台定时采样 ELF 变量（无需固件打印），原始序列写 CSV/二进制文件，只返回统计摘要与文件路径（M3 实现）。
+  实时变量后台采样：从 ELF/DWARF 解析全局标量变量或结构体字段路径（如 `g_wave,g_tick_count,g_boot_config.timeout_ms`），
+  在 daemon 后台线程按周期通过会话 `read_memory` 在目标运行期间连续读取内存（不 halt/resume 目标），原始序列写入 CSV 文件，
+  stdout 只返回统计摘要（min/max/mean/first/last、实际周期、丢点估计、错误计数）与 CSV 文件路径，不把大段采样数组塞进 stdout。
+  子命令 `sample stop` 取消当前会话活动采样任务并返回最终摘要。
 
 参数约束：
-  --symbols <NAME,...> 必填（逗号分隔）；--duration <SECONDS> 默认 5；--period-ms <MS> 默认 100；
-  --elf <FILE> 可选符号文件。采样默认在 daemon 后台执行，不经 LLM 往返。
+  --symbols <NAME,...> 必填（逗号分隔，1..=32 个符号/字段路径）；--duration <SECONDS> 默认 5（1..=300 秒）；
+  --period-ms <MS> 默认 100（1..=60000 且 <= duration*1000）；--elf <FILE> 可选（省略时使用会话 connect 时配置的 elf_path，两者都无返回 exit 1）；
+  --output <CSV路径> 可选（默认 daemon 产物目录 `sample-*.csv`）；--max-samples <N> 默认 200000（达到提前结束 limit_reached=true）。
+  变量不存在返回 SYMBOL_NOT_FOUND（exit 2）；非 RAM 地址默认拒绝以防 MMIO 副作用读；不支持采样的非标量类型返回明确错误。
 
 安全级别 / 目标状态：
-  L0（只读目标内存），不改变目标状态。
+  L0（只读目标 SRAM，运行中连续采样，绝不静默 halt 目标；若某后端不支持运行时读内存会停止任务并返回明确错误而非悄悄停机）。
+  注意：采样在目标运行期间连续进行，每行 CSV 样本来自不同时刻（非同一 stop_id 一致快照），每行均含实际时间戳 `t_ms`（表头 `seq,t_ms,<col1>,...`）。
+  单次某列读失败记为 `ERR` 并累计 `read_error_count`，绝不写 0 冒充读数。
+  `--events ndjson`：每约 0.5s 输出一条 `{"event":"progress","samples":...}` 进度事件，结束时输出最终摘要 JSON 对象（单行 JSON，stdout 逐行可解析）。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M3 成功 exit 0，返回摘要+CSV 文件引用。
+  成功 exit 0，`--json` 返回 { task_id, session_id, file, samples, duration_ms, requested_period_ms, actual_mean_period_ms,
+  max_period_ms, missed_period_estimate, read_error_count, limit_reached, cancelled, symbols:[{name,address,byte_size,type_kind,field_path?}],
+  stats:{<col>:{count,min,max,mean,first,last}}, run_state_at_end, warnings, evidence }（evidence 标明 `mode=live_memory_read` 与结束 stop_id）。
+  用法/参数错（缺 --symbols/--elf、非法周期）exit 1；SYMBOL_NOT_FOUND / MEMORY_OUT_OF_RANGE / RTT 探针错误 exit 2；超时 exit 3。
 
 示例：
-  embedpilot sample --backend fake --symbols g_tick,g_fault_cnt --duration 5 --elf build/app.elf --json
+  embedpilot sample --session s1 --elf scripts/m3-fixture/build/m3_fixture.axf --symbols g_wave,g_tick_count --duration 5 --period-ms 100 --json
+  embedpilot sample --session s1 --symbols g_boot_config.timeout_ms --duration 2 --period-ms 50 --output out.csv --json
+  embedpilot sample stop --session s1 --json
+"#;
+
+const SAMPLE_STOP_LONG: &str = r#"用途：
+  幂等取消当前会话正在进行的 `sample` 后台采样任务，等待其 flush 并关闭 CSV 文件、计算最终统计摘要并返回。
+
+参数约束：
+  通过 `--session <ID>` 指定会话；无活动采样任务时幂等返回 stopped_count=0。
+
+安全级别 / 目标状态：
+  L0/L1 宿主采样任务取消（停止后台读内存循环，绝不 halt 或改变目标执行状态）。
+
+JSON 返回与退出码：
+  成功 exit 0，返回 { session_id, kind:"sample", stopped_count, stopped_task_ids, results, evidence }（results 中每项为 sample 最终摘要 JSON）。
+  会话不存在 exit 1；超时 exit 3。
+
+示例：
+  embedpilot sample stop --session s1 --json
 "#;
 
 const BREAK_LONG: &str = r#"用途：
@@ -999,15 +1139,15 @@ pub enum Commands {
     Periph(PeriphArgs),
 
     /// 主机侧 RTT 日志读取与流式采集（L0；M3 实现）
-    #[command(about = "主机侧 RTT 日志读取与流式采集（L0；M3 实现）", long_about = RTT_LONG)]
+    #[command(about = "主机侧 RTT 日志读取与流式采集（L0；消费并回写目标 RdOff）", long_about = RTT_LONG)]
     Rtt(RttArgs),
 
     /// UART/串口列表与采集（L0；M3 实现）
-    #[command(about = "UART/串口列表与采集（L0；M3 实现）", long_about = SERIAL_LONG)]
+    #[command(about = "UART 串口列表、采集（L0）与激励注入（L2 需 --confirm）", long_about = SERIAL_LONG)]
     Serial(SerialArgs),
 
     /// 后台定时采样 ELF 变量并落盘 CSV（L0；M3 实现）
-    #[command(about = "后台定时采样 ELF 变量并落盘 CSV（L0；M3 实现）", long_about = SAMPLE_LONG)]
+    #[command(about = "后台定时采样 ELF 变量并落盘 CSV（L0；运行时读内存）", long_about = SAMPLE_LONG)]
     Sample(SampleArgs),
 
     /// 管理硬件断点：set / clear / list（L1/L0）
@@ -1123,7 +1263,6 @@ impl std::str::FromStr for HexBytes {
 }
 
 #[derive(Args, Debug)]
-#[command(group = clap::ArgGroup::new("symbol_query").required(true).multiple(false).args(["name", "address"]))]
 pub struct SymbolArgs {
     /// 按符号名查询（与 --address 互斥）
     #[arg(long, value_name = "SYMBOL", group = "symbol_query")]
@@ -1150,22 +1289,38 @@ pub struct PeriphArgs {
 }
 
 #[derive(Args, Debug)]
+#[command(args_conflicts_with_subcommands = true)]
 pub struct SampleArgs {
-    /// 要采样的变量符号列表（逗号分隔）
-    #[arg(long, value_name = "SYMBOLS", value_delimiter = ',', required = true)]
-    pub symbols: Vec<String>,
+    /// 要采样的变量符号或结构体字段列表（逗号分隔，1..=32 个；`sample stop` 时无需提供）
+    #[arg(long, value_name = "SYMBOLS", value_delimiter = ',')]
+    pub symbols: Option<Vec<String>>,
 
-    /// 采样时长（秒）
+    /// 采样时长（秒，1..=300）
     #[arg(long, value_name = "SECONDS", default_value_t = 5)]
     pub duration: u64,
 
-    /// 轮询周期（毫秒）
+    /// 轮询周期（毫秒，1..=60000 且不大于 duration*1000）
     #[arg(long, value_name = "MS", default_value_t = 100)]
     pub period_ms: u64,
 
-    /// ELF 符号文件路径（可选）
-    #[arg(long, value_name = "FILE")]
-    pub elf: Option<String>,
+    /// CSV 输出文件路径（默认 daemon 产物目录 sample-*.csv）
+    #[arg(long, value_name = "CSV")]
+    pub output: Option<String>,
+
+    /// 最大采样行数安全上限（达到提前结束并标 limit_reached）
+    #[arg(long, value_name = "N", default_value_t = 200_000)]
+    pub max_samples: u64,
+
+    /// 可选子命令（如 `sample stop`）
+    #[command(subcommand)]
+    pub command: Option<SampleCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum SampleCommand {
+    /// 取消当前会话活动采样任务并返回最终摘要
+    #[command(about = "取消当前会话活动采样任务并返回最终摘要", long_about = SAMPLE_STOP_LONG)]
+    Stop,
 }
 
 #[derive(Args, Debug)]
@@ -1219,13 +1374,17 @@ pub struct RttArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum RttCommand {
-    /// 一次性读取 RTT 通道并落盘（M3 实现）
-    #[command(about = "一次性读取 RTT 通道并落盘（M3 实现）", long_about = RTT_READ_LONG)]
+    /// 一次性读取 RTT 通道、推进 RdOff 并落盘（L0 读内存 + 内部 RdOff 回写）
+    #[command(about = "一次性读取 RTT 通道、推进 RdOff 并落盘（L0 读内存 + 内部 RdOff 回写）", long_about = RTT_READ_LONG)]
     Read(RttReadArgs),
 
-    /// 持续流式采集 RTT 通道（M3 实现）
-    #[command(about = "持续流式采集 RTT 通道（M3 实现）", long_about = RTT_STREAM_LONG)]
+    /// daemon 后台持续采集 RTT 通道并落盘（支持 --regex/--interval-ms/--events ndjson）
+    #[command(about = "daemon 后台持续采集 RTT 通道并落盘（支持 --regex/--interval-ms/--events ndjson）", long_about = RTT_STREAM_LONG)]
     Stream(RttStreamArgs),
+
+    /// 幂等取消当前会话的 RTT 后台流任务
+    #[command(about = "幂等取消当前会话的 RTT 后台流任务", long_about = RTT_STOP_LONG)]
+    Stop,
 }
 
 #[derive(Args, Debug)]
@@ -1237,6 +1396,18 @@ pub struct RttReadArgs {
     /// 单次最多读取字节数
     #[arg(long, value_name = "BYTES", default_value_t = 4096)]
     pub max_bytes: u32,
+
+    /// 可选正则过滤行（Rust `regex` 语法；非法正则 exit 1）
+    #[arg(long, value_name = "REGEX")]
+    pub regex: Option<String>,
+
+    /// 预览格式：text（lossy UTF-8）或 hex
+    #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "hex"])]
+    pub format: String,
+
+    /// 显式指定 RTT 控制块 RAM 地址（跳过 RAM 扫描）
+    #[arg(long, value_name = "ADDR", value_parser = parse_u32_auto)]
+    pub cb_address: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -1248,6 +1419,22 @@ pub struct RttStreamArgs {
     /// 采集时长（秒）
     #[arg(long, value_name = "SECONDS", default_value_t = 10)]
     pub duration: u64,
+
+    /// 轮询间隔（毫秒）
+    #[arg(long, value_name = "MS", default_value_t = 50)]
+    pub interval_ms: u64,
+
+    /// 采集总量安全上限（字节，默认 4MiB；达到提前结束 limit_reached）
+    #[arg(long, value_name = "BYTES", default_value_t = 4_194_304)]
+    pub max_bytes: u64,
+
+    /// 可选行过滤正则（Rust `regex` 语法；非法正则 exit 1）
+    #[arg(long, value_name = "REGEX")]
+    pub regex: Option<String>,
+
+    /// 显式指定 RTT 控制块 RAM 地址（跳过 RAM 扫描）
+    #[arg(long, value_name = "ADDR", value_parser = parse_u32_auto)]
+    pub cb_address: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -1258,32 +1445,67 @@ pub struct SerialArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum SerialCommand {
-    /// 列出可用串口（M3 实现）
-    #[command(about = "列出可用串口（M3 实现）", long_about = SERIAL_LIST_LONG)]
+    /// 列出可用串口（区分 USB 转串口与调试器 VCOM）
+    #[command(about = "列出可用串口（区分 USB 转串口与调试器 VCOM）", long_about = SERIAL_LIST_LONG)]
     List,
 
-    /// 采集串口输出并落盘（M3 实现）
-    #[command(about = "采集串口输出并落盘（M3 实现）", long_about = SERIAL_CAPTURE_LONG)]
+    /// 采集串口输出并落盘，支持 --until 正则早停（L0，单端口拥有者）
+    #[command(about = "采集串口输出并落盘，支持 --until 正则早停（L0，单端口拥有者）", long_about = SERIAL_CAPTURE_LONG)]
     Capture(SerialCaptureArgs),
+
+    /// 向串口写入激励数据（L2，默认需 --confirm；支持 --hex/--capture-ms）
+    #[command(about = "向串口写入激励数据（L2，默认需 --confirm；支持 --hex/--capture-ms）", long_about = SERIAL_WRITE_LONG)]
+    Write(SerialWriteArgs),
+
+    /// 幂等取消当前会话的 serial capture 任务并释放端口租约
+    #[command(about = "幂等取消当前会话的 serial capture 任务并释放端口租约", long_about = SERIAL_STOP_LONG)]
+    Stop,
 }
 
 #[derive(Args, Debug)]
 pub struct SerialCaptureArgs {
-    /// 串口名（如 COM3 / /dev/ttyUSB0）
+    /// 串口名（目标串口如 COM6；勿误用 J-Link VCOM COM3）
     #[arg(long, value_name = "PORT")]
     pub port: String,
 
-    /// 波特率
+    /// 波特率（8N1）
     #[arg(long, value_name = "BAUD", default_value_t = 115200)]
     pub baud: u32,
 
-    /// 采集时长（秒）
+    /// 采集时长（秒，1..=300）
     #[arg(long, value_name = "SECONDS", default_value_t = 5)]
     pub duration: u64,
 
-    /// 停止采集的正则表达式（可选）
+    /// 早停正则表达式（Rust `regex` 语法，命中即提前结束）
     #[arg(long, value_name = "REGEX")]
     pub until: Option<String>,
+
+    /// 字节数安全上限（默认 8MiB）
+    #[arg(long, value_name = "BYTES", default_value_t = 8_388_608)]
+    pub max_bytes: u64,
+}
+
+#[derive(Args, Debug)]
+pub struct SerialWriteArgs {
+    /// 串口名（必填）
+    #[arg(long, value_name = "PORT")]
+    pub port: String,
+
+    /// 波特率（8N1，默认 115200）
+    #[arg(long, value_name = "BAUD", default_value_t = 115200)]
+    pub baud: u32,
+
+    /// 要发送的数据（默认 UTF-8 文本；加 --hex 时为十六进制字节串）
+    #[arg(long, value_name = "DATA")]
+    pub data: String,
+
+    /// 将 --data 按十六进制字节串解析
+    #[arg(long)]
+    pub hex: bool,
+
+    /// 写完后继续监听回包的毫秒数（可选）
+    #[arg(long, value_name = "MS")]
+    pub capture_ms: Option<u64>,
 }
 
 #[derive(Args, Debug)]

@@ -501,21 +501,7 @@ fn usage_errors_return_exit_1_with_json_error_object() {
 
 #[test]
 fn unimplemented_later_milestone_commands_return_exit_2() {
-    let cases: &[&[&str]] = &[
-        &["rtt", "read", "--backend", "fake", "--json"],
-        &["rtt", "stream", "--backend", "fake", "--json"],
-        &["serial", "list", "--backend", "fake", "--json"],
-        &["serial", "capture", "--port", "COM3", "--json"],
-        &[
-            "sample",
-            "--backend",
-            "fake",
-            "--symbols",
-            "g_tick",
-            "--json",
-        ],
-        &["skill", "install", "--json"],
-    ];
+    let cases: &[&[&str]] = &[&["skill", "install", "--json"]];
     for args in cases {
         let output = run(args);
         assert_exit(&output, 2);
@@ -1173,7 +1159,7 @@ fn human_mode_uses_stdout_for_results_and_stderr_for_errors() {
     assert_eq!(value["category"], "probe");
 
     // Unimplemented placeholder human/JSON error formatting.
-    let human_unimpl = run(&["rtt", "read", "--backend", "fake"]);
+    let human_unimpl = run(&["skill", "install"]);
     assert_exit(&human_unimpl, 2);
     assert!(human_unimpl.stdout.is_empty());
     let stderr = text(&human_unimpl.stderr);
