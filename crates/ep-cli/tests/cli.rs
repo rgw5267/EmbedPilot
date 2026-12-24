@@ -378,6 +378,7 @@ fn help_is_self_explanatory_for_every_command() {
         &["reset"],
         &["state"],
         &["diagnose"],
+        &["symbol"],
         &["read-mem"],
         &["write-mem"],
         &["svd"],
@@ -511,16 +512,6 @@ fn unimplemented_later_milestone_commands_return_exit_2() {
             "fake",
             "--symbols",
             "g_tick",
-            "--json",
-        ],
-        &["svd", "list", "--json"],
-        &["svd", "get", "--peripheral", "GPIOA", "--json"],
-        &[
-            "periph",
-            "--backend",
-            "fake",
-            "--peripheral",
-            "GPIOA",
             "--json",
         ],
         &["skill", "install", "--json"],
@@ -955,10 +946,15 @@ fn fake_backend_commands_succeed_end_to_end_across_processes() {
     assert_exit(&diagnose, 0);
     let value = stdout_json(&diagnose);
     assert_eq!(value["fault_detected"], false);
+    assert_eq!(value["active_fault"], false);
     assert_eq!(value["pc"], 0x0800_0400_u32);
     assert_eq!(value["fault_registers"]["cfsr"], 0);
     assert_eq!(value["stop_id"], 5);
-    assert!(value["note"].as_str().unwrap().contains("M2"));
+    assert!(value["note"].as_str().unwrap().contains("未检测到活动故障"));
+    assert!(value["diagnosis"]["hypotheses"]
+        .as_array()
+        .unwrap()
+        .is_empty());
 
     // read-mem vector table
     let read = td.run(&[

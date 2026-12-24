@@ -2,6 +2,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
+use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -10,13 +11,17 @@ use clap::Parser;
 use ep_core::{codes, BackendKind, ErrorInfo, ExitCode, SessionId};
 use ep_daemon::{
     resolve_pipe_name, Action, Daemon, DaemonClient, DaemonServerConfig, DaemonStartReport,
-    DaemonStatusReport, DaemonStopReport, PlanReport, RpcOptions, RunningDaemonServer,
-    PROTOCOL_VERSION,
+    DaemonStatusReport, DaemonStopReport, PeriphReadReport, PeriphRegisterValue, PlanReport,
+    RpcOptions, RunningDaemonServer, SvdGetReport, SvdListReport, SymbolReport, PROTOCOL_VERSION,
+};
+use ep_target::{
+    decode_register, find_peripheral, find_register, list_peripherals, load_elf_file,
+    load_svd_file, resolve_svd_path,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 
-use crate::args::{BreakCommand, Cli, Commands, DaemonCommand, EraseArgs};
+use crate::args::{BreakCommand, Cli, Commands, DaemonCommand, EraseArgs, SvdCommand};
 
 /// Run `embedpilot` with explicit arguments and output writers.
 ///
@@ -88,12 +93,34 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         confirm: cli.global.confirm,
         confirm_flash: cli.global.confirm_flash,
         probe_open,
+        elf: normalize_optional(cli.global.elf.clone()),
+        svd: normalize_optional(cli.global.svd.clone()),
+        depth: Some(cli.global.depth),
     };
     let client_timeout = Duration::from_secs(cli.global.timeout.saturating_add(30).max(10));
 
     // Daemon lifecycle management commands do not auto-start a daemon.
     if let Commands::Daemon(sub) = &cli.command {
         return execute_daemon(&client, &pipe_name, &sub.command, json, stdout, stderr);
+    }
+
+    // Offline commands never require the daemon or probe.
+    match &cli.command {
+        Commands::Svd(_) => {
+            return match svd_command_value(&cli) {
+                Ok((command, value)) => finish_value(command, Ok(value), json, stdout, stderr),
+                Err(err) => emit_error(&err, json, stdout, stderr),
+            };
+        }
+        Commands::Symbol(args) if session_id.is_none() => {
+            let result = symbol_offline_value(&cli, args);
+            return finish_value("symbol", result, json, stdout, stderr);
+        }
+        Commands::Periph(args) if args.raw_value.is_some() => {
+            let result = periph_raw_offline_value(&cli, args);
+            return finish_value("periph", result, json, stdout, stderr);
+        }
+        _ => {}
     }
 
     // Commands scheduled for later milestones stay unimplemented placeholders.
@@ -259,6 +286,32 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                 client_timeout,
             ),
         ),
+        Commands::Symbol(args) => (
+            "symbol",
+            client.request(
+                "symbol",
+                json!({
+                    "backend": backend,
+                    "name": args.name,
+                    "address": args.address,
+                    "opts": rpc_opts,
+                }),
+                client_timeout,
+            ),
+        ),
+        Commands::Periph(args) => (
+            "periph",
+            client.request(
+                "periph_read",
+                json!({
+                    "backend": backend,
+                    "peripheral": args.peripheral,
+                    "register": args.register,
+                    "opts": rpc_opts,
+                }),
+                client_timeout,
+            ),
+        ),
         Commands::ReadMem(args) => (
             "read-mem",
             client.request(
@@ -321,7 +374,6 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         },
         Commands::Daemon(_)
         | Commands::Svd(_)
-        | Commands::Periph(_)
         | Commands::Rtt(_)
         | Commands::Serial(_)
         | Commands::Sample(_)
@@ -598,14 +650,6 @@ fn normalize_optional(value: Option<String>) -> Option<String> {
 
 fn unimplemented_feature(command: &Commands) -> Option<(&'static str, &'static str)> {
     match command {
-        Commands::Svd(sub) => Some((
-            match &sub.command {
-                crate::args::SvdCommand::List(_) => "svd list",
-                crate::args::SvdCommand::Get(_) => "svd get",
-            },
-            "M2",
-        )),
-        Commands::Periph(_) => Some(("periph", "M2")),
         Commands::Rtt(sub) => Some((
             match &sub.command {
                 crate::args::RttCommand::Read(_) => "rtt read",
@@ -629,6 +673,188 @@ fn unimplemented_feature(command: &Commands) -> Option<(&'static str, &'static s
         )),
         _ => None,
     }
+}
+
+fn resolve_cli_svd(cli: &Cli, explicit_file: Option<&str>) -> Result<PathBuf, ErrorInfo> {
+    let candidate = explicit_file
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            cli.global
+                .svd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+    let part = cli.global.target.as_deref();
+    resolve_svd_path(candidate.map(Path::new), part)
+}
+
+fn display_svd_path(path: &Path) -> String {
+    std::fs::canonicalize(path)
+        .unwrap_or_else(|_| path.to_path_buf())
+        .display()
+        .to_string()
+}
+
+fn to_json_value<T: Serialize>(value: &T) -> Result<Value, ErrorInfo> {
+    serde_json::to_value(value).map_err(|err| ErrorInfo::internal(format!("序列化输出失败：{err}")))
+}
+
+fn svd_command_value(cli: &Cli) -> Result<(&'static str, Value), ErrorInfo> {
+    let Commands::Svd(sub) = &cli.command else {
+        unreachable!("called only for Commands::Svd");
+    };
+    let (command, file) = match &sub.command {
+        SvdCommand::List(args) => ("svd list", args.file.as_deref()),
+        SvdCommand::Get(args) => ("svd get", args.file.as_deref()),
+    };
+    let path = resolve_cli_svd(cli, file)?;
+    let device = load_svd_file(&path)?;
+    let svd_file = display_svd_path(&path);
+    match &sub.command {
+        SvdCommand::List(args) => {
+            let peripherals = list_peripherals(&device, args.filter.as_deref());
+            let report = SvdListReport {
+                svd_file,
+                device_name: device.name.clone(),
+                filter: args.filter.clone(),
+                peripheral_count: peripherals.len(),
+                peripherals,
+            };
+            Ok((command, to_json_value(&report)?))
+        }
+        SvdCommand::Get(args) => {
+            let Some(periph) = find_peripheral(&device, &args.peripheral) else {
+                return Err(ErrorInfo::peripheral_not_found(&args.peripheral));
+            };
+            let register = if let Some(reg_name) = &args.register {
+                let Some(reg) = find_register(periph, reg_name) else {
+                    return Err(ErrorInfo::register_not_found(&periph.name, reg_name));
+                };
+                Some(reg.clone())
+            } else {
+                None
+            };
+            let report = SvdGetReport {
+                svd_file,
+                device_name: device.name.clone(),
+                peripheral: periph.clone(),
+                register,
+            };
+            Ok((command, to_json_value(&report)?))
+        }
+    }
+}
+
+fn symbol_offline_value(cli: &Cli, args: &crate::args::SymbolArgs) -> Result<Value, ErrorInfo> {
+    let Some(raw_elf) = cli
+        .global
+        .elf
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ErrorInfo::invalid_argument_with_next(
+            "离线 symbol 查询需要 --elf <FILE>",
+            "示例：embedpilot symbol --elf build/app.axf --name main --json",
+        ));
+    };
+    match (&args.name, args.address) {
+        (Some(_), Some(_)) | (None, None) => {
+            return Err(ErrorInfo::invalid_argument_with_next(
+                "symbol 必须且只能指定 --name <SYMBOL> 或 --address <HEX> 之一",
+                "示例：embedpilot symbol --elf build/app.axf --name main --json",
+            ));
+        }
+        _ => {}
+    }
+    let elf = load_elf_file(Path::new(raw_elf))?;
+    let (query, symbol, resolution) = if let Some(name) = &args.name {
+        let Some(sym) = elf.find_symbol(name).cloned() else {
+            return Err(ErrorInfo::symbol_not_found(name));
+        };
+        let resolution = elf.resolve_address(sym.address & !1);
+        (format!("name:{name}"), Some(sym), resolution)
+    } else {
+        let addr = args.address.unwrap_or(0);
+        let resolution = elf.resolve_address(addr);
+        (
+            format!("address:0x{addr:08X}"),
+            resolution.symbol.clone(),
+            resolution,
+        )
+    };
+    let warnings = resolution.warnings.clone();
+    let inline_frames = resolution
+        .location
+        .as_ref()
+        .map(|loc| loc.inline_frames.clone())
+        .unwrap_or_default();
+    let report = SymbolReport {
+        elf_path: elf.image_info().path.display().to_string(),
+        query,
+        name: args.name.clone(),
+        address: args.address,
+        symbol,
+        symbol_offset: Some(resolution.symbol_offset),
+        function: resolution.function.clone(),
+        location: resolution.location.clone(),
+        line_info_available: resolution.line_info_available,
+        inline_frames,
+        warnings,
+        session_id: None,
+        stop_id: None,
+        elf_check: None,
+    };
+    to_json_value(&report)
+}
+
+fn periph_raw_offline_value(cli: &Cli, args: &crate::args::PeriphArgs) -> Result<Value, ErrorInfo> {
+    let Some(raw) = args.raw_value else {
+        return Err(ErrorInfo::invalid_argument("缺少 --raw-value"));
+    };
+    let Some(register_name) = args
+        .register
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Err(ErrorInfo::invalid_argument_with_next(
+            "使用 --raw-value 离线解码时必须同时指定 --register <NAME>",
+            "示例：embedpilot periph --svd GD32F30x_HD.svd --peripheral GPIOD --register CTL0 --raw-value 0x44444444 --json",
+        ));
+    };
+    let path = resolve_cli_svd(cli, None)?;
+    let device = load_svd_file(&path)?;
+    let Some(periph) = find_peripheral(&device, &args.peripheral) else {
+        return Err(ErrorInfo::peripheral_not_found(&args.peripheral));
+    };
+    let Some(reg) = find_register(periph, register_name) else {
+        return Err(ErrorInfo::register_not_found(&periph.name, register_name));
+    };
+    let address = periph.base_address.wrapping_add(reg.address_offset);
+    let decoded = decode_register(reg, raw);
+    let value = PeriphRegisterValue {
+        name: reg.name.clone(),
+        address,
+        address_offset: reg.address_offset,
+        raw_value: Some(raw),
+        raw_hex: Some(format!("0x{raw:08X}")),
+        decoded: Some(decoded),
+        read_error: None,
+    };
+    let report = PeriphReadReport {
+        session_id: None,
+        stop_id: None,
+        svd_file: display_svd_path(&path),
+        peripheral: periph.name.clone(),
+        base_address: periph.base_address,
+        registers: vec![value],
+        warnings: Vec::new(),
+        evidence: None,
+    };
+    to_json_value(&report)
 }
 
 fn parse_session(raw: Option<&str>) -> Result<Option<SessionId>, ErrorInfo> {
@@ -966,9 +1192,10 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
         "state" => {
             let _ = writeln!(
                 out,
-                "state：session_id={} state={} stop_id={} stop_reason={}",
+                "state：session_id={} state={} run_state={} stop_id={} stop_reason={}",
                 str_field(value, "session_id"),
                 str_field(value, "state"),
+                str_field(value, "run_state"),
                 u64_field(value, "stop_id").unwrap_or(0),
                 value["stop_reason"].as_str().unwrap_or("-")
             );
@@ -994,6 +1221,29 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
                     u64_field(fault, "bfar").unwrap_or(0)
                 );
             }
+            if value["pc_resolution"].is_object() {
+                let res = &value["pc_resolution"];
+                if res["location"].is_object() {
+                    let loc = &res["location"];
+                    let _ = writeln!(
+                        out,
+                        "  source: {}:{} function={}",
+                        str_field(loc, "file"),
+                        u64_field(loc, "line").unwrap_or(0),
+                        res["function"].as_str().unwrap_or("-")
+                    );
+                }
+            }
+            if let Some(locals) = value["locals"].as_array() {
+                if !locals.is_empty() {
+                    let _ = writeln!(out, "  locals: {} 个", locals.len());
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
             let breakpoints = format_breakpoints(value);
             let _ = writeln!(out, "  breakpoints: [{}]", breakpoints);
         }
@@ -1001,11 +1251,12 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
             let fault = &value["fault_registers"];
             let _ = writeln!(
                 out,
-                "diagnose：session_id={} state={} stop_id={} fault_detected={}",
+                "diagnose：session_id={} state={} stop_id={} fault_detected={} active_fault={}",
                 str_field(value, "session_id"),
                 str_field(value, "state"),
                 u64_field(value, "stop_id").unwrap_or(0),
-                value["fault_detected"].as_bool().unwrap_or(false)
+                value["fault_detected"].as_bool().unwrap_or(false),
+                value["active_fault"].as_bool().unwrap_or(false)
             );
             let _ = writeln!(
                 out,
@@ -1028,6 +1279,188 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
                 frame
             );
             let _ = writeln!(out, "  note: {}", str_field(value, "note"));
+            if let Some(hypotheses) = value["diagnosis"]["hypotheses"].as_array() {
+                for (i, hyp) in hypotheses.iter().enumerate() {
+                    let _ = writeln!(
+                        out,
+                        "  hypothesis[{}]: {} (confidence={}) {}",
+                        i,
+                        str_field(hyp, "code"),
+                        str_field(hyp, "confidence"),
+                        str_field(hyp, "summary")
+                    );
+                    if let Some(action) = hyp["next_action"]["command"].as_str() {
+                        let _ = writeln!(out, "    next: {action}");
+                    }
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
+        }
+        "symbol" => {
+            let _ = writeln!(
+                out,
+                "symbol：query={} elf={}",
+                str_field(value, "query"),
+                str_field(value, "elf_path")
+            );
+            if value["symbol"].is_object() {
+                let sym = &value["symbol"];
+                let _ = writeln!(
+                    out,
+                    "  symbol: {} @ {} (+0x{:X})",
+                    str_field(sym, "name"),
+                    format_hex_addr(sym["address"].as_u64()),
+                    u64_field(value, "symbol_offset").unwrap_or(0)
+                );
+            }
+            if value["location"].is_object() {
+                let loc = &value["location"];
+                let _ = writeln!(
+                    out,
+                    "  location: {}:{} function={}",
+                    str_field(loc, "file"),
+                    u64_field(loc, "line").unwrap_or(0),
+                    value["function"].as_str().unwrap_or("-")
+                );
+            }
+            let _ = writeln!(
+                out,
+                "  line_info_available={}",
+                value["line_info_available"].as_bool().unwrap_or(false)
+            );
+            if let Some(inline) = value["inline_frames"].as_array() {
+                for frame in inline {
+                    let _ = writeln!(
+                        out,
+                        "  inline: {} {}:{}",
+                        frame["function"].as_str().unwrap_or("-"),
+                        str_field(frame, "file"),
+                        u64_field(frame, "line").unwrap_or(0)
+                    );
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
+        }
+        "svd list" => {
+            let _ = writeln!(
+                out,
+                "svd list：device={} svd={} peripherals={}",
+                str_field(value, "device_name"),
+                str_field(value, "svd_file"),
+                u64_field(value, "peripheral_count").unwrap_or(0)
+            );
+            if let Some(peripherals) = value["peripherals"].as_array() {
+                for p in peripherals {
+                    let _ = writeln!(
+                        out,
+                        "  {:<12} {} regs={} {}",
+                        str_field(p, "name"),
+                        format_hex_addr(u64_field(p, "base_address")),
+                        u64_field(p, "register_count").unwrap_or(0),
+                        p["description"].as_str().unwrap_or("")
+                    );
+                }
+            }
+        }
+        "svd get" => {
+            let peripheral = &value["peripheral"];
+            let _ = writeln!(
+                out,
+                "svd get：device={} peripheral={} base={} regs={}",
+                str_field(value, "device_name"),
+                str_field(peripheral, "name"),
+                format_hex_addr(u64_field(peripheral, "base_address")),
+                peripheral["registers"]
+                    .as_array()
+                    .map(Vec::len)
+                    .unwrap_or(0)
+            );
+            if value["register"].is_object() {
+                let reg = &value["register"];
+                let _ = writeln!(
+                    out,
+                    "  register: {} offset={} size={} bits fields={}",
+                    str_field(reg, "name"),
+                    format_hex_addr(u64_field(reg, "address_offset")),
+                    u64_field(reg, "size_bits").unwrap_or(0),
+                    reg["fields"].as_array().map(Vec::len).unwrap_or(0)
+                );
+                if let Some(fields) = reg["fields"].as_array() {
+                    for f in fields {
+                        let _ = writeln!(
+                            out,
+                            "    field {} bitOffset={} bitWidth={}",
+                            str_field(f, "name"),
+                            u64_field(f, "bit_offset").unwrap_or(0),
+                            u64_field(f, "bit_width").unwrap_or(0)
+                        );
+                    }
+                }
+            } else if let Some(regs) = peripheral["registers"].as_array() {
+                for reg in regs {
+                    let _ = writeln!(
+                        out,
+                        "  {:<12} offset={} fields={}",
+                        str_field(reg, "name"),
+                        format_hex_addr(u64_field(reg, "address_offset")),
+                        reg["fields"].as_array().map(Vec::len).unwrap_or(0)
+                    );
+                }
+            }
+        }
+        "periph" => {
+            let _ = writeln!(
+                out,
+                "periph：peripheral={} base={} svd={} stop_id={}",
+                str_field(value, "peripheral"),
+                format_hex_addr(u64_field(value, "base_address")),
+                str_field(value, "svd_file"),
+                value["stop_id"]
+                    .as_u64()
+                    .map_or_else(|| "-".to_owned(), |s| s.to_string())
+            );
+            if let Some(registers) = value["registers"].as_array() {
+                for reg in registers {
+                    let raw = reg["raw_hex"].as_str().unwrap_or("-");
+                    let _ = writeln!(
+                        out,
+                        "  {} @{} = {}",
+                        str_field(reg, "name"),
+                        format_hex_addr(u64_field(reg, "address")),
+                        raw
+                    );
+                    if let Some(fields) = reg["decoded"]["fields"].as_array() {
+                        for f in fields {
+                            let enum_name = f["enum_name"].as_str().unwrap_or("-");
+                            let _ = writeln!(
+                                out,
+                                "    {}[{}..{}]={} ({})",
+                                str_field(f, "name"),
+                                u64_field(f, "bit_offset").unwrap_or(0),
+                                u64_field(f, "bit_width").unwrap_or(0),
+                                u64_field(f, "value").unwrap_or(0),
+                                enum_name
+                            );
+                        }
+                    }
+                    if let Some(err) = reg["read_error"].as_str() {
+                        let _ = writeln!(out, "    read_error: {err}");
+                    }
+                }
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings.iter().filter_map(Value::as_str) {
+                    let _ = writeln!(out, "  warning: {w}");
+                }
+            }
         }
         "read-mem" => {
             let _ = writeln!(

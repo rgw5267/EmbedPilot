@@ -8,17 +8,26 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 
 use ep_core::BackendKind;
 
-const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固件调试 CLI（P0 / M1 本地常驻 daemon + 双探针后端最小闭环）。
+const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固件调试 CLI（P0 / M2 符号、SVD 与 HardFault 诊断）。
 
 架构与当前里程碑：
-  所有命令都通过本地常驻 daemon 的 JSON-RPC 执行（Windows 命名管道 `\\.\pipe\embedpilot-<用户名>-<哈希>`，
+  所有目标侧命令都通过本地常驻 daemon 的 JSON-RPC 执行（Windows 命名管道 `\\.\pipe\embedpilot-<用户名>-<哈希>`，
   跨平台预留 Unix domain socket）。普通命令默认在未找到 daemon 时自动拉起后台常驻 daemon 并等待就绪；
   使用 --pipe <NAME> 或环境变量 EMBEDPILOT_DAEMON_PIPE 可指定隔离端点，--no-auto-daemon（或环境变量
   EMBEDPILOT_NO_AUTO_DAEMON=1）可禁用自动拉起以便测试。会话（session_id）、目标状态与 stop_id 跨不同
-  CLI 进程持久保持，需通过 --session / EMBEDPILOT_SESSION 携带；doctor 与无会话只读命令仍支持免会话调用。
+  CLI 进程持久保持，需通过 --session / EMBEDPILOT_SESSION 携带；doctor 与纯离线命令（svd list/get、
+  symbol 无 --session、periph --raw-value）不经过探针或硬件。
+
+M2 语义能力（ep-target）：
+  ELF/DWARF（object + gimli）：符号、源码行（无 .debug_line 时回退符号表并 warning DWARF_LINE_INFO_MISSING）、
+  内联帧、DWARF 变量求值（depth 默认 3 / 最大 5）、CFI 调用栈回溯、ELF↔目标 Flash 一致性比对。
+  CMSIS-SVD / PDSC：真实 GD32F30x_HD.svd 解析（自动剥离 BOM 与前导空白）、derivedFrom 扁平化、位域与枚举解码、
+  BFAR/MMFAR 地址反解；.pdsc 精确型号匹配（不混用其他密度 SVD）。
+  Cortex-M HardFault 诊断：CFSR/HFSR/DFSR 逐位解码、严格 EXC_RETURN 异常栈帧、stacked PC/LR 源码映射、
+  最多 3 条证据排序假设与下一步 CLI 命令；目标运行中返回 null 寄存器与 warning；中途状态变化返回 MIXED_STOP_STATE。
 
 后端策略（2026-12-23 拍板的 M1 双后端组合，免 WinUSB 优先）：
-  --backend fake             内置虚拟 GD32F303VE 模拟器（无需真实探针）
+  --backend fake             内置虚拟 GD32F303VE 模拟器（无需真实探针，支持 SCS/外设内存与故障注入）
   --backend jlink-gdb-server J-Link 默认后端：托管 SEGGER 官方 JLinkGDBServerCL.exe + GDB RSP（保留官方驱动，免 WinUSB）
   --backend probe-rs         CMSIS-DAP 默认后端：probe-rs 0.32.0（v1 HID 在 Windows 免 WinUSB，同序列号优先 v2 Bulk）
   --backend openocd          通用兜底：复用共享 GDB RSP 底座与子进程监督
@@ -34,6 +43,9 @@ const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固�
   --backend <BACKEND>      auto | fake | probe-rs | jlink-gdb-server | openocd；默认 auto。
   --probe <SELECTOR>       探针序列号或规范化 selector（如 cmsisdap:<SN> / jlink:<SN> / stlink:<SN>）。
   --target <PART>          覆盖目标器件型号（默认 GD32F303VE）。
+  --elf <FILE>             ELF/AXF/OUT 固件路径（.elf/.axf/.out，上限 128MB）；供 state/diagnose/symbol 使用。
+  --svd <FILE>             CMSIS-SVD 路径；也可用环境变量 EMBEDPILOT_SVD 或 EMBEDPILOT_CMSIS_PACK_DIR + PDSC。
+  --depth <N>              变量递归展开深度（1..=5，默认 3）。
   --attach-only            仅附着目标：不擦 Flash、不自动复位目标（透传至 GDB Server -noreset / 后端 halt）。
   --confirm                M1 显式确认 L2 运行时状态写入（如写 RAM）；未加确认返回 exit 4。M4 升级为绑定操作参数哈希的确认令牌。
   --confirm-flash          M1 显式高风险确认 L3 Flash 烧录/擦除（默认策略拒绝）；M4 升级为限位文件 + 人工确认令牌。L4 逃逸默认禁用且无放行开关。
@@ -43,9 +55,9 @@ const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固�
 
 退出码约定（固定）：
   0  成功
-  1  用法/参数错误（含未知命令、缺失必填参数、非法数值）
-  2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / 内存越界 / 目标运行中；
-     未到里程碑的占位命令仍返回 BACKEND_UNIMPLEMENTED）
+  1  用法/参数错误（含未知命令、缺失必填参数、非法数值、symbol 查询参数冲突）
+  2  探针或目标错误（TOOL_NOT_FOUND / PROBE_BUSY / PROBE_NOT_FOUND / DRIVER_MISMATCH / 内存越界 / 目标运行中 /
+     INVALID_FIRMWARE / DWARF_PARSE_ERROR / SVD_NOT_FOUND / SVD_PARSE_ERROR / MIXED_STOP_STATE；未到里程碑的占位命令返回 BACKEND_UNIMPLEMENTED）
   3  超时（TIMEOUT / PROBE_CONNECT_TIMEOUT / TARGET_CONNECT_TIMEOUT）
   4  被安全策略拒绝或需要确认（SAFETY_DENIED / CONFIRMATION_REQUIRED）
 
@@ -56,22 +68,23 @@ const TOP_LONG_ABOUT: &str = r#"EmbedPilot — 面向 AI Agent 的嵌入式固�
 输出约定：--json 下成功结果为单个 JSON 对象；错误为
   {"code","category","message","retryable","next_action","requires_confirmation"}。
   证据包（Evidence）携带 evidence_id/session_id/probe_serial/target_part/stop_id/timestamp/
-  source/confidence/warnings/data；大结果（>256 字节的 read-mem）写入产物文件并以
-  {"summary","file","artifact_id"} 引用返回，不把大段内存 dump 塞进默认 JSON。
+  source/confidence/warnings/data；大结果（>8KiB 内联上限或 >256 字节 read-mem）写入产物文件并以
+  {"summary","file","artifact_id"} 引用返回，不把大段数据塞进默认 JSON。
 
 示例：
   embedpilot daemon start --json
   embedpilot daemon status --json
-  embedpilot daemon run              # 前台服务循环（供后台拉起与排障）
-  embedpilot --pipe embedpilot-dev daemon run
-  embedpilot doctor --json
   embedpilot doctor --backend fake --json
-  embedpilot connect --backend fake --session sess-demo --json
-  embedpilot state --backend fake --session sess-demo --json
-  embedpilot write-mem --backend fake --address 0x20000000 --data deadbeef --confirm --json
-  embedpilot flash --backend fake --file build/app.bin --confirm-flash --json
-  embedpilot disconnect --backend fake --session sess-demo --json
+  embedpilot svd list --file GD32F30x_HD.svd --json
+  embedpilot svd get --file GD32F30x_HD.svd --peripheral GPIOD --register CTL0 --json
+  embedpilot symbol --elf build/app.axf --name trigger_hardfault --json
+  embedpilot symbol --elf build/app.axf --address 0x080002b5 --json
+  embedpilot periph --svd GD32F30x_HD.svd --peripheral GPIOD --register CTL0 --raw-value 0x44444444 --json
+  embedpilot connect --backend fake --session sess-demo --elf build/app.axf --svd GD32F30x_HD.svd --json
+  embedpilot state --session sess-demo --depth 3 --json
+  embedpilot diagnose --session sess-demo --json
   embedpilot daemon stop --json
+  embedpilot --pipe embedpilot-dev daemon run
 "#;
 
 const DOCTOR_LONG: &str = r#"用途：
@@ -284,41 +297,54 @@ JSON 返回与退出码：
 "#;
 
 const STATE_LONG: &str = r#"用途：
-  读取当前目标状态与同一 stop_id 下的现场摘要：运行状态、stop_reason、核心寄存器、故障寄存器、
-  异常栈帧与断点列表，并生成 Evidence。
+  读取当前目标状态与同一 stop_id 下的完整现场摘要：运行状态、stop_reason、核心寄存器、故障寄存器、
+  异常栈帧、断点列表、CFI 调用栈、栈顶帧局部变量（加载 --elf 时）、故障摘要与 ELF↔Flash 比对。
+  目标 running 时 registers/fault_registers/stack_trace 为 null 并返回明确 warning，不拼装跨代次现场。
+  读取期间若 stop_id 或运行状态变化返回 MIXED_STOP_STATE（exit 2, retryable=true）。
 
 参数约束：
-  无命令专属参数；目标 running 时 registers/fault_registers 为 null（避免跨代次拼接现场）。
+  --elf <FILE>   可选 ELF/AXF/OUT（.elf/.axf/.out，上限 128MB）；用于源码行、调用栈、局部变量与 Flash 比对。
+  --svd <FILE>   可选 CMSIS-SVD（或环境变量 EMBEDPILOT_SVD / EMBEDPILOT_CMSIS_PACK_DIR）。
+  --depth <N>    变量展开深度 1..=5，默认 3。
 
 安全级别 / 目标状态：
   L0（只读），不改变目标状态或 stop_id。
 
 JSON 返回与退出码：
-  成功 exit 0；--json 返回 { session_id, stop_id, state, stop_reason, registers, fault_registers,
-  exception_frame, breakpoints, evidence }。未实现后端 BACKEND_UNIMPLEMENTED exit 2；超时 exit 3。
+  成功 exit 0；--json 返回 { session_id, stop_id, state, run_state, stop_reason, registers,
+  fault_registers, exception_frame, breakpoints, warnings, elf_path, svd_path, pc_resolution,
+  stack_trace, locals, fault_summary, elf_check, evidence }。
+  INVALID_FIRMWARE / MIXED_STOP_STATE / TARGET_RUNNING 等 exit 2；用法错 exit 1；超时 exit 3。
 
 示例：
   embedpilot state --backend fake --session sess-demo --json
-  embedpilot state --backend fake --json
+  embedpilot state --session sess-demo --elf build/app.axf --depth 3 --json
 "#;
 
 const DIAGNOSE_LONG: &str = r#"用途：
-  抓取 Cortex-M 故障现场：故障寄存器（CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR）、异常栈帧与 PC，
-  并以 Evidence 返回。M0 仅返回原始证据；逐位解码、PC→源码行与最多 3 条排序假设在 M2 提供。
+  抓取 Cortex-M 故障现场并输出证据包：读取 SCS（CPUID/ICSR/VTOR/CCSR/CFSR/HFSR/DFSR/MMFAR/BFAR/AFSR/
+  CPACR/SHCSR），逐位解码故障位，严格 EXC_RETURN 定位硬件异常栈帧（支持基本帧与 FPU 扩展帧 warning），
+  将 stacked PC/LR 映射到函数与源码行（加载 --elf 时），输出 CFI 调用栈、BFAR/MMFAR 的 SVD 反解、
+  以及最多 3 条按证据排序的假设（每条附具体下一步 CLI 命令）。无活动故障时 hypotheses 为空且明确说明，
+  绝不编造故障结论。读取期间若 stop_id 变化返回 MIXED_STOP_STATE（exit 2）。
 
 参数约束：
   目标必须 halted（running 返回 TARGET_RUNNING，exit 2；先执行 halt）。
+  --elf <FILE> 可选 ELF/AXF/OUT；--svd <FILE> 可选 SVD（或环境变量）；--depth <N> 变量深度。
 
 安全级别 / 目标状态：
-  L0（只读），不改变目标状态或 stop_id；若抓取期间 stop_id 变化返回 STALE_STOP_ID（exit 2）。
+  L0（只读），不改变目标状态或 stop_id。
 
 JSON 返回与退出码：
-  成功 exit 0；--json 返回 { session_id, stop_id, state, stop_reason, fault_detected,
-  fault_registers, exception_frame, pc, note, evidence }。
-  未实现后端 BACKEND_UNIMPLEMENTED exit 2；超时 exit 3。
+  成功 exit 0；--json 返回 { session_id, stop_id, state, run_state, stop_reason, fault_detected,
+  active_fault, fault_registers, exception_frame, pc, note, diagnosis, elf_path, svd_path,
+  elf_check, warnings, evidence }。diagnosis 含 active_fault/exception/fault_registers/
+  exception_frame/fault_location/stack_trace/hypotheses(<=3)。
+  未实现后端 BACKEND_UNIMPLEMENTED exit 2；MIXED_STOP_STATE / INVALID_FIRMWARE exit 2；超时 exit 3。
 
 示例：
   embedpilot diagnose --backend fake --session sess-demo --json
+  embedpilot diagnose --session sess-demo --elf build/app.axf --svd GD32F30x_HD.svd --json
 "#;
 
 const READ_MEM_LONG: &str = r#"用途：
@@ -459,69 +485,108 @@ JSON 返回与退出码：
 "#;
 
 const SVD_LONG: &str = r#"用途：
-  CMSIS-SVD 离线查询入口：svd list 列出外设/寄存器，svd get 查询单个外设或寄存器。
-  纯离线能力不触碰目标（在 M2 提供）。
+  CMSIS-SVD 离线查询入口（不碰目标、不需要 daemon）：svd list 列出外设，svd get 查询单个外设寄存器或
+  指定寄存器的位域 schema。支持真实 GD32F30x_HD.svd（自动剥离 BOM/前导空白）与 derivedFrom 扁平化。
 
 参数约束：
-  使用子命令 list（可选 --file <SVD>）或 get（--peripheral 必填，--register 可选）。
+  子命令 list（--file <SVD> 或全局 --svd / EMBEDPILOT_SVD，或 --target + EMBEDPILOT_CMSIS_PACK_DIR 经 PDSC 精确匹配）
+  或 get（--peripheral 必填，--register 可选）。未找到 SVD 时返回 SVD_NOT_FOUND（exit 2），不会混用其他密度 SVD。
 
 安全级别 / 目标状态：
-  L0（只读/离线），不修改目标。
+  L0（只读/离线），不触碰目标或探针。
 
 JSON 返回与退出码：
-  M0 占位：返回 BACKEND_UNIMPLEMENTED（exit 2，next_action 指向 M2）。
+  成功 exit 0；svd list 返回 { svd_file, device_name, filter, peripheral_count, peripherals }；
+  svd get 返回 { svd_file, device_name, peripheral, register? }。
+  SVD_NOT_FOUND / SVD_PARSE_ERROR / PERIPHERAL_NOT_FOUND / REGISTER_NOT_FOUND exit 2；用法错 exit 1。
 
 示例：
-  embedpilot svd list --json
-  embedpilot svd get --peripheral GPIOA --register CTL --json
+  embedpilot svd list --file GD32F30x_HD.svd --json
+  embedpilot svd get --file GD32F30x_HD.svd --peripheral GPIOD --register CTL0 --json
 "#;
 
 const SVD_LIST_LONG: &str = r#"用途：
-  列出 SVD 中的外设与寄存器（M2 实现）。
+  列出 SVD 中的外设清单（名称、描述、基址、寄存器数量），支持 --filter 子串过滤（离线）。
 
 参数约束：
-  --file <FILE> 可选，指定 .svd 文件；省略时使用 CMSIS-Pack 解析结果。
+  --file <FILE> 可选，指定 .svd 文件；省略时依次使用全局 --svd、EMBEDPILOT_SVD、或
+  EMBEDPILOT_CMSIS_PACK_DIR 下 PDSC 的精确器件映射。--filter <TEXT> 按外设名/描述过滤。
 
 安全级别 / 目标状态：
   L0（只读/离线），不触碰目标。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M2 成功 exit 0 返回外设/寄存器清单。
+  成功 exit 0，返回 { svd_file, device_name, filter, peripheral_count, peripherals }。
+  SVD_NOT_FOUND / SVD_PARSE_ERROR exit 2；用法错 exit 1。
 
 示例：
-  embedpilot svd list --file GD32F30x.svd --json
+  embedpilot svd list --file GD32F30x_HD.svd --json
+  embedpilot svd list --file GD32F30x_HD.svd --filter GPIO --json
 "#;
 
 const SVD_GET_LONG: &str = r#"用途：
-  查询单个外设或寄存器的地址、位域与访问属性（M2 实现）。
+  查询单个外设的全部寄存器清单，或指定寄存器的地址、位域与访问属性（离线）。
 
 参数约束：
-  --peripheral <NAME> 必填；--register <NAME> 可选。
+  --peripheral <NAME> 必填；--register <NAME> 可选。SVD 来源同 svd list（--file / --svd / EMBEDPILOT_SVD / PDSC）。
 
 安全级别 / 目标状态：
   L0（只读/离线），不触碰目标。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M2 成功 exit 0。
+  成功 exit 0，返回 { svd_file, device_name, peripheral, register? }。
+  SVD_NOT_FOUND / PERIPHERAL_NOT_FOUND / REGISTER_NOT_FOUND exit 2；用法错 exit 1。
 
 示例：
-  embedpilot svd get --peripheral USART0 --register STAT0 --json
+  embedpilot svd get --file GD32F30x_HD.svd --peripheral USART0 --register STAT0 --json
+"#;
+
+const SYMBOL_LONG: &str = r#"用途：
+  ELF/AXF 符号与地址→源码行查询。--name 按符号名查地址/大小/类型并给源码行；--address 按地址反查
+  最近符号、函数名、文件:行与内联帧（无 .debug_line 时回退符号表并给 DWARF_LINE_INFO_MISSING warning）。
+  不带 --session 时纯离线运行；带 --session 时经 daemon 并附加 elf_matches_target Flash 比对（同一 stop_id）。
+
+参数约束：
+  --elf <FILE>（全局参数）必填（离线路径）；--name <SYMBOL> 与 --address <HEX> 二选一互斥，缺失或同时
+  指定为用法错误（exit 1）。文件须为 .elf/.axf/.out 且 <= 128MB。
+
+安全级别 / 目标状态：
+  L0（只读）；带 --session 时读取目标 Flash 比对，不改变目标状态或 stop_id。
+
+JSON 返回与退出码：
+  成功 exit 0，返回 { elf_path, query, name?, address?, symbol?, symbol_offset?, function?, location?,
+  line_info_available, inline_frames, warnings, session_id?, stop_id?, elf_check? }。
+  INVALID_FIRMWARE / DWARF_PARSE_ERROR / SYMBOL_NOT_FOUND / MIXED_STOP_STATE exit 2；用法错 exit 1；超时 exit 3。
+
+示例：
+  embedpilot symbol --elf build/app.axf --name trigger_hardfault --json
+  embedpilot symbol --elf build/app.axf --address 0x080002b5 --json
+  embedpilot symbol --session sess-demo --elf build/app.axf --name main --json
 "#;
 
 const PERIPH_LONG: &str = r#"用途：
-  按 SVD 位域读取并解码外设寄存器（M2 实现，实时读取目标）。
+  按 SVD 位域读取并解码外设寄存器（在线读目标 L0），或使用 --raw-value 纯离线解码给定位域值。
+  不指定 --register 时读取该外设寄存器列表（单次最多 32 个，超出截断并给 warning）。
 
 参数约束：
-  --peripheral <NAME> 必填；--register <NAME> 可选（省略时读取外设摘要/全部寄存器）。
+  --peripheral <NAME> 必填；--register <NAME> 可选（--raw-value 离线解码时必须提供）。
+  --raw-value <HEX> 可选：纯离线解码，不连接 daemon/探针。
+  SVD 来源：全局 --svd / 环境变量 EMBEDPILOT_SVD / EMBEDPILOT_CMSIS_PACK_DIR + PDSC 精确映射。
+  在线读取目标须 halted，并核对 stop_id 一致性（变化返回 MIXED_STOP_STATE exit 2）。
 
 安全级别 / 目标状态：
   L0（只读），不改变目标状态或 stop_id。
 
 JSON 返回与退出码：
-  M0 占位：BACKEND_UNIMPLEMENTED exit 2；M2 成功 exit 0 返回解码后的字段与 Evidence。
+  成功 exit 0，返回 { session_id?, stop_id?, svd_file, peripheral, base_address, registers,
+  warnings, evidence? }，其中每个寄存器含 raw_value/raw_hex/decoded(fields+enum_name)。
+  SVD_NOT_FOUND / PERIPHERAL_NOT_FOUND / REGISTER_NOT_FOUND / MEMORY_OUT_OF_RANGE / MIXED_STOP_STATE exit 2；
+  用法错 exit 1；超时 exit 3。
 
 示例：
-  embedpilot periph --backend fake --peripheral GPIOA --register OCTL --json
+  embedpilot periph --svd GD32F30x_HD.svd --peripheral GPIOD --register CTL0 --raw-value 0x44444444 --json
+  embedpilot periph --backend fake --session sess-demo --peripheral GPIOD --register CTL0 --json
+  embedpilot periph --backend fake --session sess-demo --peripheral GPIOD --json
 "#;
 
 const RTT_LONG: &str = r#"用途：
@@ -799,6 +864,18 @@ pub struct GlobalArgs {
     #[arg(long, global = true, value_name = "PART")]
     pub target: Option<String>,
 
+    /// ELF/AXF/OUT 固件路径（.elf/.axf/.out，上限 128MB），供 state/diagnose/symbol 使用
+    #[arg(long, global = true, value_name = "FILE")]
+    pub elf: Option<String>,
+
+    /// CMSIS-SVD 文件路径（也可用 EMBEDPILOT_SVD 或 EMBEDPILOT_CMSIS_PACK_DIR + PDSC）
+    #[arg(long, global = true, value_name = "FILE")]
+    pub svd: Option<String>,
+
+    /// 变量递归展开深度（1..=5，默认 3）
+    #[arg(long, global = true, value_name = "N", default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=5))]
+    pub depth: u8,
+
     /// 仅附着目标：不擦 Flash、不自动复位
     #[arg(long, global = true)]
     pub attach_only: bool,
@@ -897,9 +974,13 @@ pub enum Commands {
     #[command(about = "读取目标状态、寄存器、故障寄存器与断点（L0）", long_about = STATE_LONG)]
     State,
 
-    /// 抓取 HardFault 现场证据（L0；M0 返回原始寄存器与异常帧）
-    #[command(about = "抓取 HardFault 现场证据（L0；M0 返回原始寄存器与异常帧）", long_about = DIAGNOSE_LONG)]
+    /// 抓取 HardFault 现场证据：逐位解码 + 异常栈帧 + 源码行 + 排序假设（L0）
+    #[command(about = "抓取 HardFault 现场证据：逐位解码 + 异常栈帧 + 源码行 + 排序假设（L0）", long_about = DIAGNOSE_LONG)]
     Diagnose,
+
+    /// ELF/AXF 符号与地址→源码行查询（L0；离线或带 --session 比对 Flash）
+    #[command(about = "ELF/AXF 符号与地址→源码行查询（L0；离线或带 --session 比对 Flash）", long_about = SYMBOL_LONG)]
+    Symbol(SymbolArgs),
 
     /// 读取目标内存（L0；大结果落盘为 artifact 引用）
     #[command(name = "read-mem", about = "读取目标内存（L0；大结果落盘为 artifact 引用）", long_about = READ_MEM_LONG)]
@@ -909,12 +990,12 @@ pub enum Commands {
     #[command(name = "write-mem", about = "写入目标内存（SRAM 为 L2 需确认，Flash 为 L3 默认拒绝；--dry-run 可预览）", long_about = WRITE_MEM_LONG)]
     WriteMem(WriteMemArgs),
 
-    /// CMSIS-SVD 离线查询（L0；M2 实现）
-    #[command(about = "CMSIS-SVD 离线查询（L0；M2 实现）", long_about = SVD_LONG)]
+    /// CMSIS-SVD 离线查询（L0；无需 daemon/探针）
+    #[command(about = "CMSIS-SVD 离线查询（L0；无需 daemon/探针）", long_about = SVD_LONG)]
     Svd(SvdArgs),
 
-    /// 按 SVD 读取并解码外设寄存器（L0；M2 实现）
-    #[command(about = "按 SVD 读取并解码外设寄存器（L0；M2 实现）", long_about = PERIPH_LONG)]
+    /// 按 SVD 读取并解码外设寄存器，或离线解码 --raw-value（L0）
+    #[command(about = "按 SVD 读取并解码外设寄存器，或离线解码 --raw-value（L0）", long_about = PERIPH_LONG)]
     Periph(PeriphArgs),
 
     /// 主机侧 RTT 日志读取与流式采集（L0；M3 实现）
@@ -1042,6 +1123,18 @@ impl std::str::FromStr for HexBytes {
 }
 
 #[derive(Args, Debug)]
+#[command(group = clap::ArgGroup::new("symbol_query").required(true).multiple(false).args(["name", "address"]))]
+pub struct SymbolArgs {
+    /// 按符号名查询（与 --address 互斥）
+    #[arg(long, value_name = "SYMBOL", group = "symbol_query")]
+    pub name: Option<String>,
+
+    /// 按地址查询（十六进制或十进制，与 --name 互斥）
+    #[arg(long, value_name = "ADDR", group = "symbol_query", value_parser = parse_u32_auto)]
+    pub address: Option<u32>,
+}
+
+#[derive(Args, Debug)]
 pub struct PeriphArgs {
     /// 外设名称（来自 SVD）
     #[arg(long, value_name = "NAME")]
@@ -1050,6 +1143,10 @@ pub struct PeriphArgs {
     /// 可选寄存器名称
     #[arg(long, value_name = "NAME")]
     pub register: Option<String>,
+
+    /// 可选纯离线解码原始寄存器值（十六进制或十进制；不碰目标/daemon）
+    #[arg(long, value_name = "HEX", value_parser = parse_u32_auto)]
+    pub raw_value: Option<u32>,
 }
 
 #[derive(Args, Debug)]
@@ -1090,9 +1187,13 @@ pub enum SvdCommand {
 
 #[derive(Args, Debug)]
 pub struct SvdListArgs {
-    /// SVD 文件路径（省略时使用 CMSIS-Pack 解析结果）
+    /// SVD 文件路径（省略时使用全局 --svd、EMBEDPILOT_SVD 或 CMSIS-Pack 解析结果）
     #[arg(long, value_name = "FILE")]
     pub file: Option<String>,
+
+    /// 按外设名称/描述子串过滤（大小写不敏感）
+    #[arg(long, value_name = "TEXT")]
+    pub filter: Option<String>,
 }
 
 #[derive(Args, Debug)]
@@ -1104,6 +1205,10 @@ pub struct SvdGetArgs {
     /// 可选寄存器名称
     #[arg(long, value_name = "NAME")]
     pub register: Option<String>,
+
+    /// SVD 文件路径（省略时使用全局 --svd、EMBEDPILOT_SVD 或 CMSIS-Pack 解析结果）
+    #[arg(long, value_name = "FILE")]
+    pub file: Option<String>,
 }
 
 #[derive(Args, Debug)]
