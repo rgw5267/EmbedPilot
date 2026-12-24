@@ -231,6 +231,7 @@ pub struct LoadedElf {
     info: ElfImageInfo,
     symbols: Vec<Symbol>,
     elf_flags: u32,
+    pt_load_segments: Vec<(u32, u32, u32)>,
     /// Map lowercase/name -> index into `symbols` (prefers global defs).
     symbol_by_name: HashMap<String, usize>,
     /// Indices sorted by address for nearest-symbol lookup.
@@ -612,10 +613,27 @@ pub fn parse_elf_bytes(bytes: Vec<u8>, path: PathBuf) -> Result<LoadedElf, Error
         _ => 0,
     };
 
+    let mut pt_load_segments: Vec<(u32, u32, u32)> = Vec::new();
+    if let object::File::Elf32(f) = &file {
+        use object::read::elf::ProgramHeader as _;
+        let endian = f.endianness();
+        for seg in f.segments() {
+            let ph = seg.elf_program_header();
+            if ph.p_type(endian) == object::elf::PT_LOAD {
+                let addr = ph.p_vaddr(endian);
+                let memsz = ph.p_memsz(endian);
+                if memsz > 0 {
+                    pt_load_segments.push((addr, memsz, ph.p_flags(endian)));
+                }
+            }
+        }
+    }
+
     Ok(LoadedElf {
         info,
         symbols,
         elf_flags,
+        pt_load_segments,
         symbol_by_name,
         symbols_by_address,
         dwarf: dwarf_data,
@@ -699,6 +717,12 @@ impl LoadedElf {
     /// ELF `e_flags` value from the ELF header (0 if unavailable).
     pub fn elf_flags(&self) -> u32 {
         self.elf_flags
+    }
+
+    /// Return raw `PT_LOAD` program header segments (`(addr, mem_size, flags)`).
+    /// Used for core-dump segment planning (RAM vs Flash `PT_LOAD` selection).
+    pub fn pt_load_segments(&self) -> Vec<(u32, u32, u32)> {
+        self.pt_load_segments.clone()
     }
 
     /// Find the nearest preceding symbol (optionally restricted to functions).

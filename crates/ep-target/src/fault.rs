@@ -142,6 +142,9 @@ pub struct FaultDiagnosis {
     pub stack_trace: StackTrace,
     pub hypotheses: Vec<FaultHypothesis>,
     pub warnings: Vec<String>,
+    /// Optional RTOS fault-task attribution (populated by daemon when FreeRTOS is detected).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtos: Option<crate::rtos::RtosFaultCorrelation>,
 }
 
 /// Input bundle for [`diagnose_fault`]. Everything is read under the caller's
@@ -709,6 +712,7 @@ pub fn diagnose_fault(input: FaultDiagnosisInput<'_>) -> FaultDiagnosis {
         stack_trace,
         hypotheses,
         warnings,
+        rtos: None,
     }
 }
 

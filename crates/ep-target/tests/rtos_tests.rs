@@ -61,6 +61,7 @@ struct TcbSpec<'a> {
     free_words: u32,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_list(
     mem: &mut SramImage,
     list_addr: u32,
@@ -237,7 +238,7 @@ fn freertos_offsets_are_dynamic_and_parse_three_states() {
     );
     build_list(
         &mut mem,
-        ready_base + 1 * list_size,
+        ready_base + list_size,
         list_size,
         x_list_end,
         item_px_next,
@@ -383,7 +384,7 @@ fn freertos_cyclic_list_terminates_with_warning() {
 
     let mut mem = SramImage::new();
     // Items point to each other in a non-sentinel cycle -> never reaches xListEnd!
-    mem.write_u32(bucket0 + 0, 2);
+    mem.write_u32(bucket0, 2);
     mem.write_u32(bucket0 + x_list_end + px_next, item_a);
     mem.write_u32(item_a + px_next, item_b);
     mem.write_u32(item_a + pv_owner, tcb_a);

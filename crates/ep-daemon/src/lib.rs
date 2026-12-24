@@ -2,6 +2,7 @@
 
 pub mod artifact;
 pub mod audit;
+pub mod core_elf;
 pub mod daemon;
 pub mod environment;
 pub mod event_bus;
@@ -11,6 +12,7 @@ pub mod m3_ops;
 pub mod range;
 pub mod recovery;
 pub mod reports;
+pub mod rtos_ops;
 pub mod rtt;
 pub mod serial;
 pub mod web;
@@ -35,15 +37,16 @@ pub use range::{MAX_WRITE_MEM_BYTES, PERIPH_WRITE_BASE, PERIPH_WRITE_SIZE};
 pub use recovery::{is_transport_failure, RecoverySessionState, RecoveryTracker};
 pub use reports::{
     BreakPrecheck, BreakpointListReport, CheckStatus, ClearBreakpointReport, ConnectReport,
-    DaemonStartReport, DaemonStatusReport, DaemonStopReport, DiagnoseReport, DisconnectReport,
-    DoctorCheck, DoctorReport, DriverGuidance, EnvironmentReport, EraseReport, FaultSummary,
-    FlashReport, PeriphReadReport, PeriphRegisterValue, PlanReport, ProbeEnumerationSummary,
-    ProbeInfo, ReadMemoryReport, RttReadReport, RttStreamSummary, SafetyPolicySummary,
-    SampleColumnStats, SampleSummaryReport, SampleSymbolInfo, SerialCaptureReport,
-    SerialListReport, SerialWriteReport, SetBreakpointReport, StateReport, SvdGetReport,
-    SvdListReport, SymbolReport, TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo,
-    WriteMemoryReport,
+    CoreDumpReport, CoreSegmentInfo, DaemonStartReport, DaemonStatusReport, DaemonStopReport,
+    DiagnoseReport, DisconnectReport, DoctorCheck, DoctorReport, DriverGuidance, EnvironmentReport,
+    EraseReport, FaultSummary, FlashReport, PeriphReadReport, PeriphRegisterValue, PlanReport,
+    ProbeEnumerationSummary, ProbeInfo, ReadMemoryReport, RtosTasksReport, RttReadReport,
+    RttStreamSummary, SafetyPolicySummary, SampleColumnStats, SampleSummaryReport,
+    SampleSymbolInfo, SerialCaptureReport, SerialListReport, SerialWriteReport,
+    SetBreakpointReport, StateReport, SvdGetReport, SvdListReport, SymbolReport,
+    TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo, WriteMemoryReport,
 };
+pub use rtos_ops::CoreDumpArgs;
 pub use rtt::{RttCursorState, RttMode, RttReadOutcome, UpDescriptor};
 pub use serial::{
     MockSerialTransport, NativeSerialTransport, SerialPortHandle, SerialPortInfoRecord,

@@ -262,7 +262,7 @@ pub(crate) fn acquire_session_op_lock(
     Ok(SessionOpGuard { inner: entry })
 }
 
-fn check_shared_snapshot(
+pub(crate) fn check_shared_snapshot(
     b: &SharedBackend,
     stop_before: StopId,
     run_before: TargetRunState,
@@ -1979,6 +1979,16 @@ impl Daemon {
                 ram_base: target.ram_base,
                 ram_size: target.ram_size,
             });
+            let mut diagnosis = diagnosis;
+            if diagnosis.active_fault {
+                crate::rtos_ops::enrich_diagnosis_with_rtos(
+                    &mut diagnosis,
+                    elf.as_deref(),
+                    target.ram_base,
+                    target.ram_size,
+                    &mut |addr: u32, len: u32| read_mem(addr, len as usize),
+                );
+            }
             let elf_check = if let Some(elf) = &elf {
                 Some(elf.compare_flash(target.flash_base, target.flash_size, &mut read_mem)?)
             } else {
@@ -2018,6 +2028,7 @@ impl Daemon {
         }
 
         let fault_detected = diagnosis.active_fault;
+        let note = diagnosis.summary.clone();
         let meta = self.evidence_meta(&session_id)?;
         check_elapsed(start, opts, "diagnose")?;
         let data = json!({
@@ -2049,7 +2060,7 @@ impl Daemon {
             fault_registers,
             exception_frame: report_frame,
             pc: Some(registers.pc),
-            note: diagnosis.summary.clone(),
+            note,
             diagnosis: Some(diagnosis),
             elf_path,
             svd_path,
@@ -2397,6 +2408,13 @@ impl Daemon {
                 };
                 fake.set_memory_value(addr, &bytes);
                 Ok(json!({ "address": addr, "bytes_written": bytes.len() }))
+            }
+            "set_psp" => {
+                let psp = params
+                    .address
+                    .ok_or_else(|| ErrorInfo::invalid_argument("set_psp 需要 address（PSP 值）"))?;
+                fake.set_psp(psp);
+                Ok(json!({ "psp": psp }))
             }
             "set_flash_value" => {
                 let addr = params

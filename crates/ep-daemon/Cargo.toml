@@ -23,3 +23,7 @@ tungstenite = "0.29"
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+object = { version = "0.39", default-features = false, features = ["read", "std", "elf"] }
+
