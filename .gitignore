@@ -12,5 +12,6 @@ scripts/m3-fixture/build/
 scripts/m3-fixture/m3_fixture.axf
 scripts/m3-fixture/m3_fixture.bin
 /examples/m6-selftest/build/
+/examples/n32-hil-fixture/build/
 /artifacts/
 examples/freertos-fixture/build/

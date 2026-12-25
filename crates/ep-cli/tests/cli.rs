@@ -393,6 +393,7 @@ fn help_is_self_explanatory_for_every_command() {
         &["periph"],
         &["rtt"],
         &["rtt", "read"],
+        &["rtt", "write"],
         &["rtt", "stream"],
         &["serial"],
         &["serial", "list"],

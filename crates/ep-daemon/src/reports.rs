@@ -505,6 +505,35 @@ pub struct RttReadReport {
     pub evidence: Evidence,
 }
 
+/// Result of `rtt write`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RttWriteReport {
+    pub dry_run: bool,
+    pub session_id: SessionId,
+    pub channel: u16,
+    pub cb_address: Option<u32>,
+    pub bytes_written: usize,
+    pub planned_bytes: usize,
+    pub down_wr_off_before: Option<u32>,
+    pub down_wr_off_after: Option<u32>,
+    pub down_rd_off_before: Option<u32>,
+    pub down_free_before: Option<u32>,
+    pub down_free_after: Option<u32>,
+    pub flags: Option<u32>,
+    pub read_ms: u64,
+    pub read_channel: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_text: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_bytes: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reply_file: Option<String>,
+    pub warnings: Vec<String>,
+    pub evidence: Evidence,
+}
+
 /// Final summary of an RTT background stream task.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RttStreamSummary {

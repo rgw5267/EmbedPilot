@@ -438,6 +438,22 @@ pub fn summarize_args(method: &str, params: &Value) -> Value {
                         }
                     }
                 }
+                "rtt_write" => {
+                    if let Some(ro) = val.as_object() {
+                        for k in ["channel", "read_ms", "read_channel", "cb_address"] {
+                            if let Some(v) = ro.get(k) {
+                                if !v.is_null() {
+                                    summary.insert(k.to_owned(), v.clone());
+                                }
+                            }
+                        }
+                        if let Some(s) = ro.get("data").and_then(Value::as_str) {
+                            summary.insert("data_len".to_owned(), json!(s.len()));
+                        } else if let Some(h) = ro.get("hex").and_then(Value::as_str) {
+                            summary.insert("data_len".to_owned(), json!(h.trim().len() / 2));
+                        }
+                    }
+                }
                 "sample" => {
                     if let Some(smo) = val.as_object() {
                         if let Some(arr) = smo.get("symbols").and_then(Value::as_array) {
@@ -499,7 +515,7 @@ pub fn classify_rpc_safety(method: &str, params: &Value) -> SafetyLevel {
         "halt" | "run" | "step" | "reset" | "connect" | "disconnect" | "break_set"
         | "break_clear" | "shutdown" | "daemon_stop" | "daemon_start" | "rtt_stop"
         | "serial_stop" | "sample_stop" => SafetyLevel::L1,
-        "write_mem" | "serial_write" => SafetyLevel::L2,
+        "write_mem" | "serial_write" | "rtt_write" => SafetyLevel::L2,
         "flash" | "erase" => SafetyLevel::L3,
         _ => SafetyLevel::L0,
     }

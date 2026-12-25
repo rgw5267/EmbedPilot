@@ -611,21 +611,23 @@ JSON 返回与退出码：
 "#;
 
 const RTT_LONG: &str = r#"用途：
-  主机侧 RTT 日志读取与流式采集（扫描目标 SRAM 中的 "SEGGER RTT" 控制块，按环形缓冲 WrOff/RdOff 读取）：
+  主机侧 RTT 日志读取、流式采集与 Down 通道激励写入（扫描目标 SRAM 中的 "SEGGER RTT" 控制块，按环形缓冲 WrOff/RdOff 操作）：
   - `rtt read`：一次性读取指定 Up 通道、推进 RdOff、完整原始字节落盘并返回预览与丢包/模式告警。
+  - `rtt write`：向 Down 通道写入激励数据并推进 WrOff（L2 需 `--confirm`，支持 `--dry-run` 与 `--read-ms` 写后读 Up 回包，满缓冲拒绝覆盖）。
   - `rtt stream`：在 daemon 后台任务循环采集指定时长，持续落盘，返回 task_id 与统计摘要。
   - `rtt stop`：幂等取消当前会话正在进行的 RTT 后台流任务并返回已采集统计。
   SWO 说明：当前 J-Link GDB Server（jlink-gdb-server）路径 `trace.swo_itm = false`（本机无物理 SWO/ITM 通道），
   不支持 SWO 数据面读取；请求 SWO 能力返回结构化 UNSUPPORTED_CAPABILITY（exit 2），请改用 `rtt` 或 `serial capture`。
 
 参数约束：
-  子命令 read / stream / stop。公共参数 `--channel`（默认 0）、`--max-bytes`、`--cb-address`（显式指定控制块地址跳过 RAM 扫描）、
-  `--regex`（可选 Rust `regex` 语法行过滤，非 PCRE；非法正则 exit 1）。需已有会话（--session 或自动解析唯一活跃会话）。
+  子命令 read / write / stream / stop。公共参数 `--channel`（默认 0）、`--cb-address`（显式指定控制块地址跳过 RAM 扫描）；
+  read/stream 另有 `--max-bytes`、`--regex`（可选 Rust `regex` 语法行过滤，非 PCRE；非法正则 exit 1）。需已有会话（--session 或自动解析唯一活跃会话）。
 
 安全级别 / 目标状态：
   读取目标 SRAM 为 L0（不要求目标 halt，running 或 halted 均可读，绝不主动 halt 干扰目标）。
   **RdOff 消费副作用**：RTT 消费语义要求主机读完数据后向目标描述符 `+16`（RdOff 字段）写回新偏移；
   该写回在持有会话探针租约且会话内同通道串行锁保护下由 daemon 内部自动完成，**不需要用户加 `--confirm`**，但会导致其他 RTT 读者不再看到已消费字节。
+  `rtt write` 为 L2（写 Down 缓冲并推进 WrOff），必须带 `--confirm`（或 `--dry-run` 预览），满缓冲报 RTT_DOWN_FULL（exit 2）绝不覆盖未读字节。
   目标默认 Flags=0（NO_BLOCK_SKIP）时缓冲满会静默丢弃新写入，返回结果 `warnings` 与 `overflow_suspected` 如实提示风险，绝不假装零丢失。
 
 JSON 返回与退出码：
@@ -666,6 +668,36 @@ JSON 返回与退出码：
   embedpilot rtt read --session s1 --channel 0 --max-bytes 4096 --json
   embedpilot rtt read --session s1 --regex "^TICK" --cb-address 0x20000014 --json
   embedpilot rtt read --session s1 --format hex --max-bytes 64 --json
+"#;
+
+const RTT_WRITE_LONG: &str = r#"用途：
+  主机作为生产者向 SEGGER RTT Down 通道环形缓冲写入激励字节（先写环形数据字节——回绕分两段写，再单独一次 4 字节对齐写入提交新 WrOff），
+  可选 `--read-ms` 在写完后轮询读取 Up 通道回复（`reply_text` / `reply_preview` / `reply_bytes` / `reply_file`），仅用一根探针完成双向命令闭环。
+
+参数约束：
+  --channel <N> 默认 0（须 < MaxNumDownBuffers）；--data <文本> 与 --hex <hex字符串> 二选一且必填、非空，单次上限 16 KiB（hex 非法返回 INVALID_ARGUMENT exit 1；
+  --data 文本支持常见转义 \\n、\\r、\\t 还原为换行/回车/制表符以便 shell 传参）。
+  --cb-address <ADDR> 可选显式指定 RTT 控制块地址（跳过自动扫描，同样严格校验 RAM 边界、通道号、SizeOfBuffer 16..=65536 与 pBuffer 范围）。
+  --read-ms <MS> 可选默认 0（0..=60000），--read-channel <N> 默认 0。
+  注意：--read-ms 读取 Up 会像 `rtt read` 一样推进 Up 的 RdOff 消费游标（其他 RTT 读者将读不到这部分字节）。
+
+安全级别 / 目标状态：
+  **L2（写目标 SRAM Down 环形缓冲并推进 WrOff，触发目标命令/状态变化）**：必须显式加 `--confirm`；未加返回 CONFIRMATION_REQUIRED（exit 4，requires_confirmation=true），CB/缓冲零写入。
+  `--dry-run` 不要求 `--confirm`，返回计划 CB 地址、通道、字节数与当前 Down 可用空间估算（`dry_run: true`），不写目标内存。
+  **满缓冲保护**：每次写前重读 RdOff/WrOff，按 `free = SizeOfBuffer - used - 1` 计算可用空间；`data.len() > free` 立即返回 RTT_DOWN_FULL（exit 2, category=target, retryable=true，
+  附 `free_bytes`/`buffer_size`/`requested_bytes`），绝不部分写入、绝不覆盖未读字节、WrOff 保持不变。
+  同会话同 Down 通道在 daemon 内互斥串行化；Down `Flags` 在结果中如实返回。
+
+JSON 返回与退出码：
+  成功 exit 0，`--json` 返回 { dry_run, session_id, channel, cb_address, bytes_written, down_wr_off_before, down_wr_off_after,
+  down_free_before, down_free_after, flags, reply_text?, reply_preview?, reply_bytes?, reply_file?, warnings, evidence }。
+  未加 --confirm exit 4；非法 hex/参数 exit 1（INVALID_ARGUMENT）；RTT_DOWN_FULL / CB 或 Down 描述符非法 / 越界 exit 2；超时 exit 3。
+  审计日志记录 RPC 方法 `rtt_write`、字节数、confirmed 标志与 outcome。
+
+示例：
+  embedpilot rtt write --session s1 --data "PING\\n" --confirm --read-ms 600 --json
+  embedpilot rtt write --session s1 --hex "50494e470a" --confirm --read-ms 600 --read-channel 0 --json
+  embedpilot rtt write --session s1 --data "PING\\n" --dry-run --json
 "#;
 
 const RTT_STREAM_LONG: &str = r#"用途：
@@ -1689,6 +1721,10 @@ pub enum RttCommand {
     #[command(about = "一次性读取 RTT 通道、推进 RdOff 并落盘（L0 读内存 + 内部 RdOff 回写）", long_about = RTT_READ_LONG)]
     Read(RttReadArgs),
 
+    /// 向 RTT Down 通道写入激励字节（L2，需 --confirm；支持 --hex/--read-ms 收回包）
+    #[command(about = "向 RTT Down 通道写入激励字节（L2，需 --confirm；支持 --hex/--read-ms 收回包）", long_about = RTT_WRITE_LONG)]
+    Write(RttWriteArgs),
+
     /// daemon 后台持续采集 RTT 通道并落盘（支持 --regex/--interval-ms/--events ndjson）
     #[command(about = "daemon 后台持续采集 RTT 通道并落盘（支持 --regex/--interval-ms/--events ndjson）", long_about = RTT_STREAM_LONG)]
     Stream(RttStreamArgs),
@@ -1715,6 +1751,38 @@ pub struct RttReadArgs {
     /// 预览格式：text（lossy UTF-8）或 hex
     #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "hex"])]
     pub format: String,
+
+    /// 显式指定 RTT 控制块 RAM 地址（跳过 RAM 扫描）
+    #[arg(long, value_name = "ADDR", value_parser = parse_u32_auto)]
+    pub cb_address: Option<u32>,
+}
+
+#[derive(Args, Debug)]
+pub struct RttWriteArgs {
+    /// RTT Down 通道号（默认 0，须小于 MaxNumDownBuffers）
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub channel: u16,
+
+    /// 要写入的 UTF-8 文本（与 --hex 二选一且必填；支持 \\n 转义换行，单次上限 16 KiB）
+    #[arg(
+        long,
+        value_name = "TEXT",
+        conflicts_with = "hex",
+        required_unless_present = "hex"
+    )]
+    pub data: Option<String>,
+
+    /// 十六进制字节串（与 --data 二选一且必填，如 50494e470a）
+    #[arg(long, value_name = "HEX", conflicts_with = "data")]
+    pub hex: Option<String>,
+
+    /// 可选：写完后在最多 read_ms 内轮询读 Up 收集回包（会推进 Up RdOff 消费游标）
+    #[arg(long, value_name = "MS", default_value_t = 0, value_parser = clap::value_parser!(u64).range(0..=60_000))]
+    pub read_ms: u64,
+
+    /// 可选：--read-ms 读取的 Up 通道号（默认 0）
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    pub read_channel: u16,
 
     /// 显式指定 RTT 控制块 RAM 地址（跳过 RAM 扫描）
     #[arg(long, value_name = "ADDR", value_parser = parse_u32_auto)]

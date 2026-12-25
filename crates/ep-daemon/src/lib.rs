@@ -30,8 +30,8 @@ pub use ipc::{
 };
 pub use lease::{LeaseTable, ProbeLease, DEFAULT_LEASE_TTL_SECS};
 pub use m3_ops::{
-    parse_hex_data, wait_task_status, BgTaskHandle, RttParams, SampleParams, SerialCaptureParams,
-    SerialLeaseInfo, SerialWriteParams,
+    parse_hex_data, wait_task_status, BgTaskHandle, RttParams, RttWriteParams, SampleParams,
+    SerialCaptureParams, SerialLeaseInfo, SerialWriteParams,
 };
 pub use range::{MAX_WRITE_MEM_BYTES, PERIPH_WRITE_BASE, PERIPH_WRITE_SIZE};
 pub use recovery::{is_transport_failure, RecoverySessionState, RecoveryTracker};
@@ -41,7 +41,7 @@ pub use reports::{
     DiagnoseReport, DisconnectReport, DoctorCheck, DoctorReport, DriverGuidance, EnvironmentReport,
     EraseReport, FaultSummary, FlashReport, PeriphReadReport, PeriphRegisterValue, PlanReport,
     ProbeEnumerationSummary, ProbeInfo, ReadMemoryReport, RtosTasksReport, RttReadReport,
-    RttStreamSummary, SafetyPolicySummary, SampleColumnStats, SampleSummaryReport,
+    RttStreamSummary, RttWriteReport, SafetyPolicySummary, SampleColumnStats, SampleSummaryReport,
     SampleSymbolInfo, SerialCaptureReport, SerialListReport, SerialWriteReport,
     SetBreakpointReport, StateReport, SvdGetReport, SvdListReport, SymbolReport,
     TargetControlReport, TaskStatusReport, TaskStopReport, ToolInfo, WriteMemoryReport,

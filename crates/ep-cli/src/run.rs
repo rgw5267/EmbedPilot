@@ -1072,6 +1072,36 @@ fn validate_m3_local(cli: &Cli) -> Result<(), ErrorInfo> {
                     })?;
                 }
             }
+            crate::args::RttCommand::Write(args) => {
+                let bytes_len = if let Some(hex_str) = &args.hex {
+                    let p = ep_daemon::RttWriteParams {
+                        channel: Some(args.channel),
+                        data: None,
+                        hex: Some(hex_str.clone()),
+                        read_ms: Some(args.read_ms),
+                        read_channel: Some(args.read_channel),
+                        cb_address: args.cb_address,
+                    };
+                    ep_daemon::m3_ops::parse_rtt_write_payload(&p)?.len()
+                } else {
+                    let p = ep_daemon::RttWriteParams {
+                        channel: Some(args.channel),
+                        data: args.data.clone(),
+                        hex: None,
+                        read_ms: Some(args.read_ms),
+                        read_channel: Some(args.read_channel),
+                        cb_address: args.cb_address,
+                    };
+                    ep_daemon::m3_ops::parse_rtt_write_payload(&p)?.len()
+                };
+                let _ = bytes_len;
+                if !cli.global.dry_run && !cli.global.confirm {
+                    return Err(ErrorInfo::confirmation_required(
+                        "rtt-write",
+                        ep_daemon::SafetyLevel::L2,
+                    ));
+                }
+            }
             crate::args::RttCommand::Stop => {}
         },
         Commands::Serial(sub) => match &sub.command {
@@ -1265,6 +1295,23 @@ fn execute_m3_command(
                     Err(err) => Err(err),
                 }
             }
+            crate::args::RttCommand::Write(args) => {
+                let rtt_write = json!({
+                    "channel": args.channel,
+                    "data": args.data,
+                    "hex": args.hex,
+                    "read_ms": args.read_ms,
+                    "read_channel": args.read_channel,
+                    "cb_address": args.cb_address,
+                });
+                let mut ro = rpc_opts.clone();
+                ro.dry_run = cli.global.dry_run;
+                client.request(
+                    "rtt_write",
+                    json!({ "backend": backend, "rtt_write": rtt_write, "opts": ro }),
+                    client_timeout,
+                )
+            }
             crate::args::RttCommand::Stop => client.request(
                 "rtt_stop",
                 json!({ "backend": backend, "opts": rpc_opts }),
@@ -1369,6 +1416,7 @@ fn execute_m3_command(
         Commands::Rtt(sub) => match sub.command {
             crate::args::RttCommand::Read(_) => "rtt read",
             crate::args::RttCommand::Stream(_) => "rtt stream",
+            crate::args::RttCommand::Write(_) => "rtt write",
             crate::args::RttCommand::Stop => "rtt stop",
         },
         Commands::Serial(sub) => match sub.command {
@@ -1515,11 +1563,15 @@ fn symbol_offline_value(cli: &Cli, args: &crate::args::SymbolArgs) -> Result<Val
         .as_ref()
         .map(|loc| loc.inline_frames.clone())
         .unwrap_or_default();
+    let report_address = match &args.name {
+        Some(_) => symbol.as_ref().map(|s| s.address),
+        None => args.address,
+    };
     let report = SymbolReport {
         elf_path: elf.image_info().path.display().to_string(),
         query,
         name: args.name.clone(),
-        address: args.address,
+        address: report_address,
         symbol,
         symbol_offset: Some(resolution.symbol_offset),
         function: resolution.function.clone(),

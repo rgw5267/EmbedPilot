@@ -418,6 +418,7 @@ fn offline_symbol_queries_and_errors() {
     assert_eq!(value["line_info_available"], true);
     assert_eq!(value["symbol"]["name"], "trigger_hardfault");
     assert_eq!(value["symbol"]["kind"], "function");
+    assert_eq!(value["address"], value["symbol"]["address"]);
     assert_eq!(value["symbol_offset"], 0);
     assert_eq!(value["location"]["line"], 39);
     assert!(value["location"]["file"]
@@ -884,6 +885,7 @@ fn isolated_pipe_fake_fault_diagnose_state_and_periph_end_to_end() {
     assert_eq!(value["function"], "main");
     assert_eq!(value["location"]["line"], 57);
     assert_eq!(value["line_info_available"], true);
+    assert_eq!(value["address"], value["symbol"]["address"]);
     assert_eq!(value["elf_check"]["elf_matches_target"], false);
 
     // Peripheral decode online: write GPIOD.CTL0 then read+decode.
