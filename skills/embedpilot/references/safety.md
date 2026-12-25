@@ -16,7 +16,7 @@
 |---|---|---|---|
 | L0 | 只读：`read-mem`、`state`、`diagnose`、`periph`、`svd list/get`、`symbol`（离线/在线）、`serial list/capture`、`rtt read/stream`、`sample`（运行期只读内存）、`audit list`、`doctor` | 直接放行（受只读范围合法性约束） | 无需确认 |
 | L1 | 改变执行状态 / 会话生命周期：`connect`、`disconnect`、`halt`、`run`、`step`、`reset`、`break set/clear` | 会话持有探针租约时放行，写审计日志 | 无需确认 |
-| L2 | 运行时状态写入：`write-mem`（RAM / 受控外设窗口）、`serial write`（串口激励注入） | 未确认返回 `CONFIRMATION_REQUIRED`（exit 4） | `--confirm` |
+| L2 | 运行时状态写入：`write-mem`（RAM / 受控外设窗口）、`serial write`（串口激励注入）、`rtt write`（写 RTT Down 环形缓冲并推进 WrOff） | 未确认返回 `CONFIRMATION_REQUIRED`（exit 4） | `--confirm` |
 | L3 | 持久破坏性：Flash 烧录（`flash`）、范围擦除（`erase --address --length`）、全片擦除（`erase --all`） | 默认拒绝 `SAFETY_DENIED`（exit 4） | `--confirm-flash`；全片擦除另需 `--confirm-chip-erase` |
 | L4 | 宿主逃逸：任意 GDB 透传、原始探针透传、Host Shell | **始终禁用** `SAFETY_DENIED`（exit 4），无 CLI 放行开关 | 无 |
 
@@ -50,8 +50,9 @@ Agent 处理分两类，**不要无脑自动补 flag，也不要该闭环时反�
 - **`erase --address <ADDR> --length <BYTES>`**（L3，`--confirm-flash`）：
   - `length > 0`（`0` 返回 `INVALID_ARGUMENT` exit 1）；区间不溢出且完整落在目标 Flash 内，长度不超过 Flash 总容量。
   - 越界返回 `FLASH_RANGE_INVALID`（`exit=2`），不做截断。
-- **内部路径覆盖审查**：
-  - `rtt read` / `rtt stream` 内部 `RdOff` 回写只写入已验证在目标 RAM 内且 4 字节对齐的 `Up[ch].RdOff` 描述符地址（CB + 24 + ch*24 + 16），消费游标语义无需 `--confirm`。
+  - 内部路径覆盖审查：
+  - `rtt read` / `rtt stream` 内部 `RdOff` 回写只写入已验证在目标 RAM 内且 4 字节对齐的 `Up[ch].RdOff` 描述符地址，消费游标语义无需 `--confirm`。
+  - `rtt write`（L2，`--confirm`）：严格校验 CB 在目标 RAM、`channel < MaxNumDownBuffers`、`SizeOfBuffer` 在 `16..=65536` 且 `pBuffer..pBuffer+SizeOfBuffer` 在目标 RAM 内；按 `free = SizeOfBuffer - used - 1` 预留 1 字节判满，满则返回 `RTT_DOWN_FULL`（exit 2，`retryable=true`，`WrOff` 不变，绝不覆盖未读字节）；先写数据段再单独 4 字节对齐提交 `WrOff`。单次上限 16 KiB。审计记录 `method=rtt_write`、`safety_level=L2` 与 `confirmed`。
   - `sample` 只读采样已验证落在目标 SRAM 内的标量变量地址（拒绝 MMIO 副作用读）。
   - `diagnose` / `state` / `periph` 纯只读；`serial write` 维持 `--confirm` 防外部激励注入。
 

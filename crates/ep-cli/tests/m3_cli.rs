@@ -180,6 +180,18 @@ fn m3_cli_help_documents_safety_and_confirm() {
             &["RdOff", "NO_BLOCK_SKIP", "--confirm", "退出码"][..],
         ),
         (
+            &["rtt", "write"][..],
+            &[
+                "L2",
+                "--confirm",
+                "--hex",
+                "--read-ms",
+                "RdOff",
+                "RTT_DOWN_FULL",
+                "退出码",
+            ][..],
+        ),
+        (
             &["rtt", "stream"][..],
             &["RdOff", "interval-ms", "--events", "退出码"][..],
         ),
@@ -570,4 +582,91 @@ fn m3_cli_sample_summary_ndjson_symbol_not_found_and_swo_gate() {
     assert_eq!(swo_err.code, "UNSUPPORTED_CAPABILITY");
     assert_eq!(swo_err.exit_code().as_i32(), 2);
     assert!(swo_err.message.contains("RTT") && swo_err.message.contains("UART"));
+}
+
+#[test]
+fn m3_cli_rtt_write_confirm_dry_run_and_hex_validation() {
+    let td = TestDaemon::start("rtt-write-cli");
+    let sid = "s-cli-rttw";
+    td.connect_fake(sid, None);
+
+    // Without --confirm -> exit 4 CONFIRMATION_REQUIRED.
+    let err = td.exit_json(
+        &[
+            "rtt",
+            "write",
+            "--session",
+            sid,
+            "--data",
+            "PING\\n",
+            "--json",
+        ],
+        4,
+    );
+    assert_eq!(err["code"], "CONFIRMATION_REQUIRED");
+    assert_eq!(err["requires_confirmation"], true);
+
+    // Invalid --hex -> exit 1 INVALID_ARGUMENT.
+    let err_hex = td.exit_json(
+        &[
+            "rtt",
+            "write",
+            "--session",
+            sid,
+            "--hex",
+            "zz",
+            "--confirm",
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(err_hex["code"], "INVALID_ARGUMENT");
+
+    // Dry-run without --confirm -> exit 0 dry_run=true bytes_written=0.
+    let dry = td.json(&[
+        "rtt",
+        "write",
+        "--session",
+        sid,
+        "--data",
+        "PING\\n",
+        "--dry-run",
+        "--json",
+    ]);
+    assert_eq!(dry["dry_run"], true);
+    assert_eq!(dry["bytes_written"], 0);
+    assert_eq!(dry["planned_bytes"], 5);
+
+    // Confirmed --data "PING\n" -> bytes_written=5, WrOff advances 0 -> 5.
+    let w = td.json(&[
+        "rtt",
+        "write",
+        "--session",
+        sid,
+        "--data",
+        "PING\\n",
+        "--confirm",
+        "--json",
+    ]);
+    assert_eq!(w["bytes_written"], 5);
+    assert_eq!(w["down_wr_off_before"], 0);
+    assert_eq!(w["down_wr_off_after"], 5);
+    assert!(w["cb_address"].is_u64());
+
+    // Over 16 KiB -> exit 1 INVALID_ARGUMENT.
+    let big = "A".repeat(16 * 1024 + 1);
+    let err_big = td.exit_json(
+        &[
+            "rtt",
+            "write",
+            "--session",
+            sid,
+            "--data",
+            &big,
+            "--confirm",
+            "--json",
+        ],
+        1,
+    );
+    assert_eq!(err_big["code"], "INVALID_ARGUMENT");
 }

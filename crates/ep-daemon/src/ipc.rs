@@ -804,6 +804,14 @@ struct RttRpcParams {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+struct RttWriteRpcParams {
+    backend: BackendKind,
+    rtt_write: crate::m3_ops::RttWriteParams,
+    #[serde(default)]
+    opts: RpcOptions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 struct TaskIdParams {
     task_id: String,
 }
@@ -1171,6 +1179,13 @@ fn dispatch_inner(
             let p: RttRpcParams = parse_params(params, method)?;
             let opts = p.opts.to_call_options();
             to_value(daemon.rtt_read(p.backend, p.rtt, &opts)?, method)
+        }
+        "rtt_write" => {
+            let p: RttWriteRpcParams = parse_params(params, method)?;
+            to_value(
+                daemon.rtt_write(p.backend, p.rtt_write, &p.opts.to_call_options())?,
+                method,
+            )
         }
         "rtt_stream_start" => {
             let p: RttRpcParams = parse_params(params, method)?;

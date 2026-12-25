@@ -371,6 +371,7 @@ pub struct Daemon {
     pub(crate) rtt_cb_cache: crate::m3_ops::RttCbSessionCache,
     pub(crate) rtt_cursors: crate::m3_ops::RttCursorSessionMap,
     pub(crate) rtt_channel_locks: crate::m3_ops::RttChannelLockMap,
+    pub(crate) rtt_down_locks: crate::m3_ops::RttChannelLockMap,
     pub(crate) recovery: crate::recovery::RecoveryTracker,
     pub(crate) audit: Arc<crate::audit::AuditLogger>,
     pub(crate) event_bus: crate::event_bus::EventBus,
@@ -453,6 +454,7 @@ impl Daemon {
             rtt_cb_cache: HashMap::new(),
             rtt_cursors: HashMap::new(),
             rtt_channel_locks: HashMap::new(),
+            rtt_down_locks: HashMap::new(),
             recovery: crate::recovery::RecoveryTracker::default(),
             audit,
             event_bus,
@@ -2142,13 +2144,17 @@ impl Daemon {
         } else {
             warnings.push("目标运行中，跳过 elf_matches_target 检查；请先 halt".to_owned());
         }
+        let report_address = match &name {
+            Some(_) => symbol.as_ref().map(|s| s.address),
+            None => address,
+        };
         let stop_after = self.session(&session_id)?.stop_id();
         let elf_path = elf.image_info().path.display().to_string();
         Ok(SymbolReport {
             elf_path,
             query,
             name,
-            address,
+            address: report_address,
             symbol_offset: Some(resolution.symbol_offset),
             symbol,
             function: resolution.function,
@@ -3027,7 +3033,7 @@ impl Daemon {
         }
     }
 
-    fn opts_session_target(&self, opts: &CallOptions) -> Option<TargetInfo> {
+    pub(crate) fn opts_session_target(&self, opts: &CallOptions) -> Option<TargetInfo> {
         if let Some(sid) = &opts.session {
             if let Some(rec) = self.sessions.get(sid) {
                 return Some(rec.target.clone());

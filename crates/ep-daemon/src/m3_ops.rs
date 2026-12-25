@@ -19,18 +19,21 @@ use serde_json::{json, Value};
 use crate::artifact::ArtifactStore;
 use crate::daemon::{build_evidence, lock_backend, timeout_guard, EvidenceMeta, SharedBackend};
 use crate::reports::{
-    RttReadReport, RttStreamSummary, SampleColumnStats, SampleSummaryReport, SampleSymbolInfo,
-    SerialCaptureReport, SerialListReport, SerialWriteReport, TaskStatusReport, TaskStopReport,
+    RttReadReport, RttStreamSummary, RttWriteReport, SampleColumnStats, SampleSummaryReport,
+    SampleSymbolInfo, SerialCaptureReport, SerialListReport, SerialWriteReport, TaskStatusReport,
+    TaskStopReport,
 };
 use crate::rtt::{
-    compile_regex, filter_lines_regex, hex_encode_lower, read_rtt_channel_once, utf8_preview,
-    RttCursorState,
+    compile_regex, filter_lines_regex, hex_encode_lower, locate_down_channel, plan_ring_write,
+    read_rtt_channel_once, utf8_preview, write_rtt_down_once, RttCursorState,
 };
 use crate::serial::{normalize_port_name, SerialPortHandle, SerialTransport};
 
 const FAKE_WARNING: &str = "FakeBackend 模拟数据，非真实硬件读数";
 const PREVIEW_MAX: usize = 8 * 1024;
 const TAIL_WINDOW_MAX: usize = 64 * 1024;
+/// Maximum bytes per single `rtt write` payload (16 KiB).
+pub const MAX_RTT_WRITE_BYTES: usize = 16 * 1024;
 
 /// Information about an active serial port lease held inside the daemon.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -90,6 +93,128 @@ pub struct RttParams {
     pub format: Option<String>,
     #[serde(default)]
     pub cb_address: Option<u32>,
+}
+
+/// Parameters for `rtt write`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RttWriteParams {
+    #[serde(default)]
+    pub channel: Option<u16>,
+    #[serde(default)]
+    pub data: Option<String>,
+    #[serde(default)]
+    pub hex: Option<String>,
+    #[serde(default)]
+    pub read_ms: Option<u64>,
+    #[serde(default)]
+    pub read_channel: Option<u16>,
+    #[serde(default)]
+    pub cb_address: Option<u32>,
+}
+
+/// Decode `--data` (with common `\n`/`\r`/`\t`/`\\` escapes for shell convenience)
+/// or `--hex` hex string; exactly one must be provided, non-empty, <= 16 KiB.
+pub fn parse_rtt_write_payload(params: &RttWriteParams) -> Result<Vec<u8>, ErrorInfo> {
+    let bytes = match (&params.data, &params.hex) {
+        (Some(_), Some(_)) => {
+            return Err(ErrorInfo::invalid_argument(
+                "rtt write 的 --data 与 --hex 二选一，不能同时指定",
+            ))
+        }
+        (None, None) => {
+            return Err(ErrorInfo::invalid_argument(
+                "rtt write 必须指定 --data <文本> 或 --hex <hex字符串> 之一",
+            ))
+        }
+        (Some(text), None) => {
+            if text.is_empty() {
+                return Err(ErrorInfo::invalid_argument("rtt write --data 不能为空"));
+            }
+            unescape_text_bytes(text)
+        }
+        (None, Some(hex_str)) => {
+            if hex_str.trim().is_empty() {
+                return Err(ErrorInfo::invalid_argument(
+                    "rtt write --hex 字符串不能为空",
+                ));
+            }
+            let cleaned: String = hex_str
+                .trim()
+                .strip_prefix("0x")
+                .or_else(|| hex_str.trim().strip_prefix("0X"))
+                .unwrap_or(hex_str.trim())
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '_')
+                .collect();
+            if cleaned.is_empty()
+                || cleaned.len() % 2 != 0
+                || !cleaned.chars().all(|c| c.is_ascii_hexdigit())
+            {
+                return Err(ErrorInfo::invalid_argument(
+                    "rtt write --hex 必须为偶数长度的十六进制字符（0-9a-fA-F，可含空格或 0x 前缀）",
+                ));
+            }
+            let mut out = Vec::with_capacity(cleaned.len() / 2);
+            for pair in cleaned.as_bytes().chunks(2) {
+                let s = std::str::from_utf8(pair)
+                    .map_err(|e| ErrorInfo::invalid_argument(e.to_string()))?;
+                out.push(
+                    u8::from_str_radix(s, 16)
+                        .map_err(|e| ErrorInfo::invalid_argument(e.to_string()))?,
+                );
+            }
+            out
+        }
+    };
+    if bytes.is_empty() {
+        return Err(ErrorInfo::invalid_argument("rtt write 解码后负载为空"));
+    }
+    if bytes.len() > MAX_RTT_WRITE_BYTES {
+        return Err(ErrorInfo::invalid_argument(format!(
+            "rtt write 单次负载上限 16 KiB（16384 字节），当前为 {} 字节",
+            bytes.len()
+        )));
+    }
+    Ok(bytes)
+}
+
+fn unescape_text_bytes(input: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.peek().copied() {
+                Some('n') => {
+                    chars.next();
+                    out.push(b'\n');
+                }
+                Some('r') => {
+                    chars.next();
+                    out.push(b'\r');
+                }
+                Some('t') => {
+                    chars.next();
+                    out.push(b'\t');
+                }
+                Some('0') => {
+                    chars.next();
+                    out.push(0);
+                }
+                Some('\\') => {
+                    chars.next();
+                    out.push(b'\\');
+                }
+                _ => {
+                    let mut buf = [0u8; 4];
+                    out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+                }
+            }
+        } else {
+            let mut buf = [0u8; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+        }
+    }
+    out
 }
 
 /// Parameters for `serial capture`.
@@ -376,6 +501,327 @@ impl crate::daemon::Daemon {
             .entry((session_id.clone(), channel))
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone()
+    }
+
+    fn rtt_down_lock(&mut self, session_id: &SessionId, channel: u16) -> Arc<Mutex<()>> {
+        self.rtt_down_locks
+            .entry((session_id.clone(), channel))
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// `rtt write`: host producer write into SEGGER RTT Down channel (`WrOff` advance).
+    pub fn rtt_write(
+        &mut self,
+        backend_kind: BackendKind,
+        params: RttWriteParams,
+        opts: &crate::daemon::CallOptions,
+    ) -> Result<RttWriteReport, ErrorInfo> {
+        timeout_guard(opts, "rtt write")?;
+        let payload = parse_rtt_write_payload(&params)?;
+        let channel = params.channel.unwrap_or(0);
+        let read_channel = params.read_channel.unwrap_or(0);
+        let read_ms = params.read_ms.unwrap_or(0);
+        if read_ms > 60_000 {
+            return Err(ErrorInfo::invalid_argument(
+                "rtt write --read-ms 上限为 60000 ms",
+            ));
+        }
+
+        // Confirmation gate before touching target write path (dry-run bypasses).
+        if !opts.dry_run {
+            let target_for_plan = self.opts_session_target(opts);
+            let action = ep_safety::Action::RttWrite {
+                channel,
+                length: u32::try_from(payload.len()).unwrap_or(u32::MAX),
+            };
+            let assessment = self.classifier.classify(&action, target_for_plan.as_ref());
+            if assessment.decision != ep_safety::SafetyDecision::Allow && !opts.confirm {
+                return Err(ErrorInfo::confirmation_required(
+                    "rtt-write",
+                    ep_safety::SafetyLevel::L2,
+                ));
+            }
+        }
+
+        // Dry-run without an existing session still returns a pure plan.
+        if opts.dry_run && self.sessions.is_empty() && opts.session.is_none() {
+            let warnings = vec![
+                "dry-run：计划向 RTT Down 通道写入数据（L2 激励注入），未连接目标、未执行任何内存写入；正式执行需加 --confirm"
+                    .to_owned(),
+            ];
+            let inline = json!({
+                "dry_run": true,
+                "channel": channel,
+                "planned_bytes": payload.len(),
+            });
+            let evidence =
+                Evidence::builder(SessionId::new("dry-run"), StopId::ZERO, "rtt write dry-run")
+                    .warnings(warnings.iter().cloned())
+                    .inline_data(inline)
+                    .build()
+                    .map_err(|err| ErrorInfo::internal(format!("Evidence 构造失败：{err}")))?;
+            return Ok(RttWriteReport {
+                dry_run: true,
+                session_id: SessionId::new("dry-run"),
+                channel,
+                cb_address: params.cb_address,
+                bytes_written: 0,
+                planned_bytes: payload.len(),
+                down_wr_off_before: None,
+                down_wr_off_after: None,
+                down_rd_off_before: None,
+                down_free_before: None,
+                down_free_after: None,
+                flags: None,
+                read_ms,
+                read_channel,
+                reply_text: None,
+                reply_preview: None,
+                reply_bytes: None,
+                reply_file: None,
+                warnings,
+                evidence,
+            });
+        }
+
+        let session_id = self.resolve_session(backend_kind, opts)?;
+        self.ensure_lease(&session_id)?;
+        let down_lock = self.rtt_down_lock(&session_id, channel);
+        let _down_guard = down_lock
+            .lock()
+            .map_err(|_| ErrorInfo::internal("RTT Down 通道锁已中毒"))?;
+
+        if opts.dry_run {
+            let (cb, _desc_addr, desc) = {
+                let cb_cache = {
+                    let (cb_cache, _cursors) = self.rtt_session_handles(&session_id);
+                    cb_cache
+                };
+                let mut cb_guard = cb_cache.lock().unwrap_or_else(|p| p.into_inner());
+                let record = self.session(&session_id)?;
+                let target = record.target.clone();
+                let b = record.backend.clone();
+                let mut cb_cache_local = *cb_guard;
+                let res = locate_down_channel(
+                    &target,
+                    &mut cb_cache_local,
+                    channel,
+                    params.cb_address,
+                    &mut |a, l| lock_backend(&b).read_memory(a, l),
+                )?;
+                *cb_guard = Some(res.0);
+                res
+            };
+            let plan = plan_ring_write(_desc_addr, &desc, payload.len())?;
+            let (stop_id, target_part, probe_serial, backend_name_str, session_backend_kind) = {
+                let record = self.session(&session_id)?;
+                let (sid_stop, bname) = {
+                    let g = lock_backend(&record.backend);
+                    (g.current_stop_id(), g.backend_name().to_owned())
+                };
+                (
+                    sid_stop,
+                    record.target.part.clone(),
+                    record.probe_serial.clone(),
+                    bname,
+                    record.backend_kind,
+                )
+            };
+            let mut warnings = vec![format!(
+                "dry-run：计划向 CB=0x{cb:08X} Down[{channel}] 写入 {} 字节（L2 激励注入，正式执行需 --confirm），当前 Down 可用空间 {} 字节；未执行任何写内存",
+                payload.len(), plan.free_before
+            )];
+            if session_backend_kind == BackendKind::Fake {
+                warnings.insert(0, FAKE_WARNING.to_owned());
+            }
+            let meta = EvidenceMeta {
+                session_id: session_id.clone(),
+                stop_id,
+                probe_serial,
+                target_part,
+                backend_kind: session_backend_kind,
+                backend_name: backend_name_str,
+                warnings: warnings.clone(),
+            };
+            let evidence = build_evidence(
+                &meta,
+                EvidenceData::Inline(json!({
+                    "dry_run": true,
+                    "channel": channel,
+                    "cb_address": cb,
+                    "planned_bytes": payload.len(),
+                    "down_free_before": plan.free_before,
+                })),
+                Vec::new(),
+            )?;
+            return Ok(RttWriteReport {
+                dry_run: true,
+                session_id,
+                channel,
+                cb_address: Some(cb),
+                bytes_written: 0,
+                planned_bytes: payload.len(),
+                down_wr_off_before: Some(desc.wr_off),
+                down_wr_off_after: Some(desc.wr_off),
+                down_rd_off_before: Some(desc.rd_off),
+                down_free_before: Some(plan.free_before),
+                down_free_after: Some(plan.free_after),
+                flags: Some(desc.flags),
+                read_ms,
+                read_channel,
+                reply_text: None,
+                reply_preview: None,
+                reply_bytes: None,
+                reply_file: None,
+                warnings,
+                evidence,
+            });
+        }
+
+        let (cb_cache, cursors) = self.rtt_session_handles(&session_id);
+        let mut cb_guard = cb_cache.lock().unwrap_or_else(|p| p.into_inner());
+        let outcome = {
+            let record = self.session(&session_id)?;
+            let target = record.target.clone();
+            let b = record.backend.clone();
+            write_rtt_down_once(
+                &target,
+                &mut cb_guard,
+                channel,
+                &payload,
+                params.cb_address,
+                |a, l| lock_backend(&b).read_memory(a, l),
+                |a, d: &[u8]| lock_backend(&b).write_memory(a, d),
+            )?
+        };
+        drop(cb_guard);
+
+        let mut warnings = vec![
+            "运行中向目标 RTT Down 缓冲写入并推进 WrOff 非同一 stop_id 原子快照；若目标并发消费，free 估算以写前读取的 RdOff 为准"
+                .to_owned(),
+        ];
+        if outcome.rtt_mode == crate::rtt::RttMode::NoBlockSkip {
+            warnings.push(
+                "目标 Down Flags 为 NO_BLOCK_SKIP 模式：本次已满检查拒绝覆盖未读字节；目标读取及时则正常消费"
+                    .to_owned(),
+            );
+        }
+
+        let mut reply_text = None;
+        let mut reply_preview = None;
+        let mut reply_bytes = None;
+        let mut reply_file = None;
+        if read_ms > 0 {
+            let up_lock = self.rtt_chan_lock(&session_id, read_channel);
+            let _up_guard = up_lock
+                .lock()
+                .map_err(|_| ErrorInfo::internal("RTT Up 通道锁已中毒"))?;
+            let mut cursors_guard = cursors.lock().unwrap_or_else(|p| p.into_inner());
+            let mut reply_buf: Vec<u8> = Vec::new();
+            let r_start = Instant::now();
+            let r_dur = Duration::from_millis(read_ms);
+            {
+                let record = self.session(&session_id)?;
+                let target = record.target.clone();
+                let b = record.backend.clone();
+                let mut up_cb_cache = Some(outcome.cb_address);
+                while r_start.elapsed() < r_dur {
+                    let read_out = read_rtt_channel_once(
+                        &target,
+                        &mut up_cb_cache,
+                        &mut cursors_guard,
+                        read_channel,
+                        65_536,
+                        Some(outcome.cb_address),
+                        |a, l| lock_backend(&b).read_memory(a, l),
+                        |a, d| lock_backend(&b).write_memory(a, d),
+                    )?;
+                    reply_buf.extend_from_slice(&read_out.bytes);
+                    let elapsed = r_start.elapsed();
+                    if elapsed < r_dur {
+                        let rem = r_dur.saturating_sub(elapsed);
+                        thread::sleep(rem.min(Duration::from_millis(15)));
+                    }
+                }
+            }
+            drop(cursors_guard);
+            let p = alloc_artifact_path(&self.artifacts, "rtt-reply", "bin")?;
+            fs::write(&p, &reply_buf).map_err(|err| {
+                ErrorInfo::internal(format!("写入 RTT 回包文件 {} 失败：{err}", p.display()))
+            })?;
+            let preview = utf8_preview(&reply_buf, PREVIEW_MAX);
+            reply_text = Some(preview.clone());
+            reply_preview = Some(preview);
+            reply_bytes = Some(reply_buf.len());
+            reply_file = Some(p.to_string_lossy().into_owned());
+            warnings.push(format!(
+                "--read-ms={read_ms} 通过 rtt read 路径读取 Up[{read_channel}] 回复并已推进其 RdOff 消费游标（其他 RTT 读者不再看到已消费字节）"
+            ));
+        }
+
+        let (stop_id, target_part, probe_serial, backend_name_str, session_backend_kind) = {
+            let record = self.session(&session_id)?;
+            let (sid_stop, bname) = {
+                let g = lock_backend(&record.backend);
+                (g.current_stop_id(), g.backend_name().to_owned())
+            };
+            (
+                sid_stop,
+                record.target.part.clone(),
+                record.probe_serial.clone(),
+                bname,
+                record.backend_kind,
+            )
+        };
+        let fake = session_backend_kind == BackendKind::Fake;
+        if fake {
+            warnings.insert(0, FAKE_WARNING.to_owned());
+        }
+        let meta = EvidenceMeta {
+            session_id: session_id.clone(),
+            stop_id,
+            probe_serial,
+            target_part,
+            backend_kind: session_backend_kind,
+            backend_name: backend_name_str,
+            warnings: warnings.clone(),
+        };
+        let inline = json!({
+            "channel": channel,
+            "cb_address": outcome.cb_address,
+            "bytes_written": outcome.bytes_written,
+            "down_wr_off_before": outcome.down_wr_off_before,
+            "down_wr_off_after": outcome.down_wr_off_after,
+            "down_free_before": outcome.down_free_before,
+            "down_free_after": outcome.down_free_after,
+            "flags": outcome.flags,
+            "reply_bytes": reply_bytes,
+        });
+        let evidence = build_evidence(&meta, EvidenceData::Inline(inline), Vec::new())?;
+
+        Ok(RttWriteReport {
+            dry_run: false,
+            session_id,
+            channel,
+            cb_address: Some(outcome.cb_address),
+            bytes_written: outcome.bytes_written,
+            planned_bytes: payload.len(),
+            down_wr_off_before: Some(outcome.down_wr_off_before),
+            down_wr_off_after: Some(outcome.down_wr_off_after),
+            down_rd_off_before: Some(outcome.down_rd_off_before),
+            down_free_before: Some(outcome.down_free_before),
+            down_free_after: Some(outcome.down_free_after),
+            flags: Some(outcome.flags),
+            read_ms,
+            read_channel,
+            reply_text,
+            reply_preview,
+            reply_bytes,
+            reply_file,
+            warnings,
+            evidence,
+        })
     }
 
     /// `rtt read`: one-shot host-side RTT read + `RdOff` writeback.

@@ -65,6 +65,7 @@ pub mod codes {
     pub const REGISTER_NOT_FOUND: &str = "REGISTER_NOT_FOUND";
     pub const SYMBOL_NOT_FOUND: &str = "SYMBOL_NOT_FOUND";
     pub const RTT_CONTROL_BLOCK_NOT_FOUND: &str = "RTT_CONTROL_BLOCK_NOT_FOUND";
+    pub const RTT_DOWN_FULL: &str = "RTT_DOWN_FULL";
     pub const SERIAL_PORT_BUSY: &str = "SERIAL_PORT_BUSY";
     pub const SERIAL_PORT_ERROR: &str = "SERIAL_PORT_ERROR";
     pub const TASK_NOT_FOUND: &str = "TASK_NOT_FOUND";

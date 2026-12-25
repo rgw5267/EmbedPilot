@@ -87,9 +87,11 @@ embedpilot state --session bench1 --elf build/app.elf --json
 ```bash
 embedpilot rtt read --session bench1 --channel 0 --max-bytes 4096 --regex "TICK|ERROR" --json
 embedpilot rtt stream --session bench1 --channel 0 --duration 5 --interval-ms 50 --events ndjson
+# 主机向 RTT Down 0 写激励（L2 需 --confirm；--read-ms 会读 Up 0 推进其 RdOff 并收回包）：
+embedpilot rtt write --session bench1 --channel 0 --data "PING\n" --confirm --read-ms 600 --json
 ```
-- 主机读取 SRAM 环形缓冲并推进描述符 `RdOff`（daemon 内部受控回写，无需 `--confirm`）。
-- 默认 `NO_BLOCK_SKIP` 模式缓冲满会丢数据：务必看 `overflow_suspected`、`warnings` 与目标缓冲余量；RTT 没读到不等于代码没执行。
+- `rtt read` / `rtt stream` 读取 Up 通道并回写 `RdOff`（无需 `--confirm`）；默认 `NO_BLOCK_SKIP` 缓冲满丢数据，注意看 `overflow_suspected` 与 `warnings`。
+- `rtt write` 写 Down 环形缓冲并推进 `WrOff`（L2，必须 `--confirm`；`--dry-run` 无需确认且不写内存；`--data` 与 `--hex` 二选一，单次 ≤16 KiB）。满缓冲报 `RTT_DOWN_FULL`（exit 2，可重试，绝不覆盖未读字节）。`--read-ms` 读 Up 回包时**会像 `rtt read` 一样消费并推进 Up 的 `RdOff`**。
 
 **UART 串口（先 `serial list` 区分 CH340 目标串口与 J-Link VCOM，防串台）**：
 ```bash
@@ -152,7 +154,7 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `diagnose` | HardFault 定位与排序假设；FreeRTOS 下附 `diagnosis.rtos` 故障任务；配 `--elf`/`--svd` | L0（需 halted） | `diagnosis.hypotheses`, `diagnosis.rtos`, `exception_frame` |
 | `rtos tasks` | 列 FreeRTOS 任务与栈水位；`--elf`（或会话 ELF）、`--halt` | L0（`--halt` 为 L1） | `tasks`, `task_count`, `detected`, `stop_id` |
 | `core dump` | 导出 ELF32 ARM core 与 `.json` manifest；`--out`、`--address`/`--length`、`--include-flash`、`--halt` | L0（`--halt` 为 L1） | `file`, `manifest_file`, `size_bytes`, `segments` |
-| `symbol` | 符号/地址反查源码行；`--elf` + `--name` 或 `--address`（二选一） | L0 | `symbol`, `location`, `function`, `elf_check` |
+| `symbol` | 符号/地址反查源码行；`--elf` + `--name` 或 `--address`（二选一）；`--name` 命中时顶层 `address` 与 `symbol.address` 一致 | L0 | `address`, `symbol`, `location`, `function`, `elf_check` |
 | `svd list` / `svd get` | 离线查 SVD 外设/寄存器/位域；`--file`、`--peripheral`、`--register` | L0（离线） | `peripherals`, `registers`, `decoded` |
 | `periph` | 在线按 SVD 解码读外设；`--peripheral`、`--register`（或 `--raw-value` 离线解码） | L0（需 halted） | `registers[].raw_hex`, `registers[].decoded` |
 | `flash` | 烧录 `.bin/.hex/.elf`；`--file`、`--address`（bin 默认 `0x08000000`） | L3 需 `--confirm-flash` | `bytes_written`, `verified`, `stop_id` |
@@ -160,7 +162,7 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `read-mem` | 读内存；`--address --length`（>256B 落盘产物） | L0 | `data_hex` 或 `artifact` |
 | `write-mem` | 写 SRAM / 受控外设窗口；`--address --data`（<=64KiB） | L2 需 `--confirm` | `bytes_written`, `verified` |
 | `break set/clear/list` | 硬件断点；`set` 用 `--address` 并返回 `precheck` | L1（list 为 L0） | `breakpoints`, `precheck.warnings`, `precheck.elf_matches_target` |
-| `rtt read` / `rtt stream` / `rtt stop` | RTT 读取/后台流（消费 RdOff）；`--channel`、`--regex`、`--duration` | L0 读 + 内部 RdOff 回写 | `bytes_read`, `overflow_suspected`, `file`, `text_preview` |
+| `rtt read` / `rtt write` / `rtt stream` / `rtt stop` | RTT 读取（消费 RdOff）/ Down 写入（推进 WrOff）/ 后台流；`--channel`、`--data`/`--hex`、`--read-ms` | read/stream L0；`write` L2 需 `--confirm` | `bytes_read`, `bytes_written`, `reply_preview`, `overflow_suspected` |
 | `serial list/capture/write/stop` | 串口枚举/采集（`--until` 早停）/激励（`--data`） | list/capture L0；write L2 需 `--confirm` | `ports`, `head_preview`, `tail_preview`, `matched` |
 | `sample` / `sample stop` | 实时变量采样到 CSV；`--symbols`、`--duration`、`--period-ms`、`--elf` | L0（运行期只读） | `stats`, `samples`, `file`, `missed_period_estimate` |
 | `audit list` | 查操作审计；`--session`、`--limit`（默认 50 最大 1000）、`--safety-level` | L0（只读日志） | `entries[]`（`ts`, `method`, `safety_level`, `outcome`, `exit_code`, `args_summary`） |
@@ -180,7 +182,7 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 
 P0 安全模型定位是**防手滑误操作、防失控重试风暴、全程留审计证据**，不是防本机有 shell 的模型恶意绕过（没有参数哈希令牌或签字 TOML）。
 
-- `--confirm`（L2）：`write-mem`（写 RAM `0x20000000..0x20010000` 或受控外设窗口 `0x40000000..0x40100000`，单次 ≤64KiB）与 `serial write` 需带。
+- `--confirm`（L2）：`write-mem`（写 RAM `0x20000000..0x20010000` 或受控外设窗口 `0x40000000..0x40100000`，单次 ≤64KiB）、`serial write` 与 `rtt write`（写 RTT Down 环形缓冲）需带。
 - `--confirm-flash`（L3）：`flash` 与 `erase` 范围擦除需带。用户任务包含正常开发烧录时直接带上完成闭环。
 - `--confirm-chip-erase`（全片擦除额外双确认）：`erase --all` 必须同时加 `--confirm-flash --confirm-chip-erase`。它会抹掉整片 Flash（含 Bootloader、用户参数区、校准数据）。
 

@@ -40,28 +40,40 @@ FLASH_END = 0x08080000
 # Pure helper functions (unit-tested offline)
 # ---------------------------------------------------------------------------
 
-def find_expected_line(text: str) -> int:
-    """Return the unique 1-based line number of `return total / divisor;`."""
-    matches = [
-        idx + 1
-        for idx, line in enumerate(text.splitlines())
-        if line.strip() == DIVISION_LINE
-    ]
+def find_expected_line(text: str, line_regex: str = None) -> int:
+    """Return the unique 1-based line number matching `line_regex` (or M6 DIVISION_LINE)."""
+    if line_regex is None:
+        matches = [
+            idx + 1
+            for idx, line in enumerate(text.splitlines())
+            if line.strip() == DIVISION_LINE
+        ]
+        desc = f"standalone `{DIVISION_LINE}`"
+    else:
+        pattern = re.compile(line_regex)
+        matches = [
+            idx + 1
+            for idx, line in enumerate(text.splitlines())
+            if pattern.search(line)
+        ]
+        desc = f"regex `{line_regex}`"
     if len(matches) != 1:
         raise ValueError(
-            f"Expected exactly one standalone `{DIVISION_LINE}` line, found {len(matches)} at {matches}"
+            f"Expected exactly one {desc} line, found {len(matches)} at {matches}"
         )
     return matches[0]
 
 
-def apply_fix(text: str) -> str:
-    """Replace the buggy divisor expression with `parts - 1` exactly once."""
-    count = text.count(BUGGY_DIVISOR)
+def apply_fix(text: str, fix_old: str = None, fix_new: str = None) -> str:
+    """Replace the buggy divisor expression with `fix_new` exactly once."""
+    old = BUGGY_DIVISOR if fix_old is None else fix_old
+    new = FIXED_DIVISOR if fix_new is None else fix_new
+    count = text.count(old)
     if count != 1:
         raise ValueError(
-            f"Expected `{BUGGY_DIVISOR}` to appear exactly once before patching, found {count}"
+            f"Expected `{old}` to appear exactly once before patching, found {count}"
         )
-    return text.replace(BUGGY_DIVISOR, FIXED_DIVISOR)
+    return text.replace(old, new)
 
 
 def deep_find_key(obj, key):
@@ -97,8 +109,8 @@ def extract_elf_matches_target(data: dict):
 def extract_symbol_address(data: dict) -> int:
     """Extract resolved symbol address from `symbol` command JSON.
 
-    Note: SymbolReport.top-level `address` is the *query* address (None for --name);
-    the matched symbol's address is in `symbol.address` (`Symbol.address`).
+    Note: Prefers `symbol.address` (compatible with both legacy SymbolReport where
+    top-level `address` was None for --name and the fixed report where both match).
     """
     if not isinstance(data, dict):
         raise ValueError(f"Invalid symbol JSON: {data!r}")
@@ -340,8 +352,8 @@ class HilRunner:
         rc, out_inc1, _ = self.run_build_cmd(src_dir, ["--build", "build"], f"{tag}_build.log")
         if rc != 0:
             raise StepFailure(f"cmake --build build failed rc={rc}: {out_inc1[-800:]}")
-        axf = src_dir / "build" / "m6_fixture.axf"
-        bin_path = src_dir / "build" / "m6_fixture.bin"
+        axf = src_dir / "build" / f"{getattr(self.args, 'artifact_name', 'm6_fixture')}.axf"
+        bin_path = src_dir / "build" / f"{getattr(self.args, 'artifact_name', 'm6_fixture')}.bin"
         if not axf.is_file() or not bin_path.is_file():
             raise StepFailure(f"Missing build artifacts: axf={axf.exists()} bin={bin_path.exists()}")
         inc2_summary = None
@@ -354,6 +366,14 @@ class HilRunner:
             inc2_summary = (out_inc2.strip() + "\n" + err_inc2.strip()).strip()
         return axf, bin_path, inc2_summary
 
+    def source_rel_path(self) -> Path:
+        sub = getattr(self.args, "source_subdir", "") or ""
+        fname = getattr(self.args, "source_file", "main.c") or "main.c"
+        return (Path(sub) / fname) if sub else Path(fname)
+
+    def source_path(self, src_root: Path) -> Path:
+        return src_root / self.source_rel_path()
+
     def t1_flash_and_verify(self):
         project_dir = Path(self.args.project_dir).resolve()
         if not project_dir.is_dir():
@@ -364,7 +384,8 @@ class HilRunner:
         shutil.copytree(project_dir, src_buggy, ignore=shutil.ignore_patterns("build", ".git"))
         self.src_buggy = src_buggy
         self.expected_line = find_expected_line(
-            (src_buggy / "main.c").read_text(encoding="utf-8")
+            self.source_path(src_buggy).read_text(encoding="utf-8"),
+            getattr(self.args, "fault_expect_line_regex", None),
         )
 
         def _build():
@@ -406,13 +427,15 @@ class HilRunner:
                 self.args.session,
                 "--elf",
                 str(self.buggy_axf),
-                "--svd",
-                str(self.args.svd),
                 "--timeout",
                 "60",
             ]
+            if self.args.svd:
+                conn_args += ["--svd", str(self.args.svd)]
             if self.args.probe:
                 conn_args += ["--probe", self.args.probe]
+            if getattr(self.args, "target", None):
+                conn_args += ["--target", self.args.target]
             rc, j_conn = self.run_cli(conn_args, timeout=90, label="connect_buggy")
             if rc != 0:
                 raise StepFailure(f"connect failed rc={rc}: {json.dumps(j_conn, ensure_ascii=False)[:600]}")
@@ -470,15 +493,16 @@ class HilRunner:
             if rc != 0:
                 raise StepFailure(f"run failed rc={rc}: {json.dumps(j_run)[:400]}")
 
+            tick_sym = getattr(self.args, "tick_symbol", "g_ms") or "g_ms"
             # Target must be running while read-mem observes live counter.
             rc, j_sym = self.run_cli(
-                ["symbol", "--elf", str(self.buggy_axf), "--name", "g_ms"],
+                ["symbol", "--elf", str(self.buggy_axf), "--name", tick_sym],
                 timeout=30,
-                label="symbol_g_ms_offline",
+                label="symbol_tick_offline",
             )
             if rc != 0:
-                raise StepFailure(f"offline symbol g_ms failed rc={rc}: {json.dumps(j_sym)[:400]}")
-            g_ms_addr = extract_symbol_address(j_sym)
+                raise StepFailure(f"offline symbol {tick_sym} failed rc={rc}: {json.dumps(j_sym)[:400]}")
+            tick_addr = extract_symbol_address(j_sym)
 
             rc1, m1 = self.run_cli(
                 [
@@ -486,7 +510,7 @@ class HilRunner:
                     "--session",
                     self.args.session,
                     "--address",
-                    hex(g_ms_addr),
+                    hex(tick_addr),
                     "--length",
                     "4",
                 ],
@@ -500,7 +524,7 @@ class HilRunner:
                     "--session",
                     self.args.session,
                     "--address",
-                    hex(g_ms_addr),
+                    hex(tick_addr),
                     "--length",
                     "4",
                 ],
@@ -508,16 +532,17 @@ class HilRunner:
                 label="read_mem_g_ms_2",
             )
             if rc1 != 0 or rc2 != 0:
-                raise StepFailure(f"read-mem g_ms failed rc1={rc1} rc2={rc2}")
+                raise StepFailure(f"read-mem {tick_sym} failed rc1={rc1} rc2={rc2}")
             v1 = int.from_bytes(extract_read_hex(m1)[:4], "little")
             v2 = int.from_bytes(extract_read_hex(m2)[:4], "little")
             if v2 <= v1:
-                raise StepFailure(f"g_ms not increasing while running: first={v1}, second={v2}")
-            return {"g_ms_address": hex(g_ms_addr), "g_ms_first": v1, "g_ms_second": v2, "target_running": True}
+                raise StepFailure(f"{tick_sym} not increasing while running: first={v1}, second={v2}")
+            return {"tick_symbol": tick_sym, "tick_address": hex(tick_addr), "tick_first": v1, "tick_second": v2, "target_running": True}
 
         self.step("T2_g_ms_live_counter_increasing", _run_and_gms)
 
         def _rtt():
+            rtt_pat = getattr(self.args, "rtt_hb_regex", None) or "HB ms="
             attempts = []
             combined = ""
             for attempt in range(1, 4):
@@ -531,15 +556,16 @@ class HilRunner:
                     text = j["evidence"]["data"].get("text_preview") or ""
                 attempts.append({"attempt": attempt, "rc": rc, "text_preview": text})
                 combined += text
-                if rc == 0 and "HB ms=" in combined:
+                if rc == 0 and re.search(rtt_pat, combined):
                     return {"attempt": attempt, "preview": text[:300], "found_hb": True}
                 if attempt < 3:
                     time.sleep(0.2)
-            raise StepFailure(f"RTT output missing 'HB ms=' after 3 attempts: {attempts}")
+            raise StepFailure(f"RTT output missing pattern {rtt_pat!r} after 3 attempts: {attempts}")
 
         self.step("T2_rtt_hb_log", _rtt)
 
         def _uart_capture_hb():
+            uart_pat = getattr(self.args, "uart_hb_regex", None) or "HB ms="
             rc, j = self.run_cli(
                 [
                     "serial",
@@ -558,16 +584,22 @@ class HilRunner:
                 raise StepFailure(f"serial capture failed rc={rc}: {json.dumps(j, ensure_ascii=False)[:500]}")
             preview = (j.get("head_preview") or "") + "\n" + (j.get("tail_preview") or "")
             fpath = j.get("file")
-            if "HB ms=" not in preview and fpath and os.path.isfile(fpath):
+            if not re.search(uart_pat, preview) and fpath and os.path.isfile(fpath):
                 preview = Path(fpath).read_bytes().decode("utf-8", "replace")
-            if "HB ms=" not in preview:
-                raise StepFailure(f"UART serial capture missing 'HB ms=': {preview[:300]!r}")
+            if not re.search(uart_pat, preview):
+                raise StepFailure(f"UART serial capture missing pattern {uart_pat!r}: {preview[:300]!r}")
             return {"bytes_read": j.get("bytes_read"), "hb_observed": True, "rt_uart_hb_consistent": True}
 
         self.step("T2_uart_capture_hb_consistent_with_rtt", _uart_capture_hb)
 
         def _sample():
             csv_path = self.evidence_dir / "sample_t2.csv"
+            wave_sym = getattr(self.args, "wave_symbol", "g_wave")
+            tick_sym = getattr(self.args, "tick_symbol", "g_ms") or "g_ms"
+            if wave_sym is None and not hasattr(self.args, "wave_symbol"):
+                symbols = "g_ms,g_wave"
+            else:
+                symbols = f"{tick_sym},{wave_sym}" if wave_sym else tick_sym
             rc, j = self.run_cli(
                 [
                     "sample",
@@ -576,7 +608,7 @@ class HilRunner:
                     "--elf",
                     str(self.buggy_axf),
                     "--symbols",
-                    "g_ms,g_wave",
+                    symbols,
                     "--duration",
                     "2",
                     "--period-ms",
@@ -623,6 +655,7 @@ class HilRunner:
             rc, _ = self.run_cli(["run", "--session", self.args.session], timeout=30, label="run_before_selftest")
             if rc != 0:
                 raise StepFailure(f"run before SELFTEST failed rc={rc}")
+            cmd_str = getattr(self.args, "selftest_command", "SELFTEST") or "SELFTEST"
             rc, j_sw = self.run_cli(
                 [
                     "serial",
@@ -632,7 +665,7 @@ class HilRunner:
                     "--baud",
                     "115200",
                     "--data",
-                    "SELFTEST\n",
+                    f"{cmd_str}\n",
                     "--confirm",
                     "--capture-ms",
                     "400",
@@ -641,10 +674,11 @@ class HilRunner:
                 label="serial_write_selftest_buggy",
             )
             if rc != 0:
-                raise StepFailure(f"serial write SELFTEST failed rc={rc}: {json.dumps(j_sw)[:500]}")
+                raise StepFailure(f"serial write {cmd_str} failed rc={rc}: {json.dumps(j_sw)[:500]}")
             reply = j_sw.get("reply_preview") or ""
-            if "SELFTEST PASS" in reply:
-                raise StepFailure(f"Buggy firmware unexpectedly printed SELFTEST PASS: {reply!r}")
+            pass_re = getattr(self.args, "pass_regex", None) or "SELFTEST PASS value=100"
+            if re.search(pass_re, reply):
+                raise StepFailure(f"Buggy firmware unexpectedly matched pass regex {pass_re!r}: {reply!r}")
             time.sleep(0.3)
             rc, j_halt = self.run_cli(["halt", "--session", self.args.session], timeout=30, label="halt_faulted")
             if rc != 0:
@@ -656,17 +690,9 @@ class HilRunner:
 
         def _diagnose_fault():
             rc, j = self.run_cli(
-                [
-                    "diagnose",
-                    "--session",
-                    self.args.session,
-                    "--elf",
-                    str(self.buggy_axf),
-                    "--svd",
-                    str(self.args.svd),
-                    "--timeout",
-                    "30",
-                ],
+                ["diagnose", "--session", self.args.session, "--elf", str(self.buggy_axf)]
+                + (["--svd", str(self.args.svd)] if self.args.svd else [])
+                + ["--timeout", "30"],
                 timeout=60,
                 label="diagnose_hardfault",
             )
@@ -682,9 +708,10 @@ class HilRunner:
 
             if active_fault is not True:
                 raise StepFailure(f"active_fault expected True, got {active_fault!r}")
-            if loc.get("basename") != "main.c" or loc.get("line") != self.expected_line:
+            expected_base = getattr(self.args, "fault_source_basename", None) or self.source_rel_path().name
+            if loc.get("basename") != expected_base or loc.get("line") != self.expected_line:
                 raise StepFailure(
-                    f"fault location mismatch: expected main.c:{self.expected_line}, got {loc.get('basename')}:{loc.get('line')}"
+                    f"fault location mismatch: expected {expected_base}:{self.expected_line}, got {loc.get('basename')}:{loc.get('line')}"
                 )
             if not isinstance(hyps, list) or len(hyps) == 0:
                 raise StepFailure("diagnosis.hypotheses is empty")
@@ -703,6 +730,19 @@ class HilRunner:
             return self.fault_summary
 
         self.step("T3_diagnose_exact_line_and_hypotheses", _diagnose_fault)
+
+        if not getattr(self.args, "skip_rtos_check", False):
+            def _rtos_not_detected():
+                rc, j_rt = self.run_cli(
+                    ["rtos", "tasks", "--session", self.args.session, "--elf", str(self.buggy_axf)],
+                    timeout=30,
+                    label="rtos_tasks_non_rtos_check",
+                )
+                if rc != 0 or j_rt.get("detected") is not False:
+                    raise StepFailure(f"expected rtos tasks detected=false on non-RTOS firmware (rc={rc}): {json.dumps(j_rt)[:400]}")
+                return {"detected": False, "rc": rc}
+
+            self.step("T3_rtos_tasks_detected_false", _rtos_not_detected)
 
         def _reset_and_run():
             rc, j_rst = self.run_cli(["reset", "--session", self.args.session], timeout=30, label="reset_after_fault")
@@ -728,9 +768,13 @@ class HilRunner:
         shutil.copytree(src_buggy, src_fixed, ignore=shutil.ignore_patterns("build", ".git"))
 
         def _patch_and_build():
-            main_path = src_fixed / "main.c"
+            main_path = self.source_path(src_fixed)
             original = main_path.read_text(encoding="utf-8")
-            patched = apply_fix(original)
+            patched = apply_fix(
+                original,
+                getattr(self.args, "fix_old", None),
+                getattr(self.args, "fix_new", None),
+            )
             main_path.write_text(patched, encoding="utf-8", newline="\n")
             axf, bin_path, _ = self.build_project(
                 src_fixed, "t4_fixed", configure=True, check_incremental=False
@@ -769,6 +813,10 @@ class HilRunner:
                 raise StepFailure(f"run fixed failed rc={rc}: {json.dumps(j_run)[:400]}")
             time.sleep(0.3)
 
+            cmd_str = getattr(self.args, "selftest_command", "SELFTEST") or "SELFTEST"
+            pass_re = getattr(self.args, "pass_regex", None) or "SELFTEST PASS value=100"
+            cmd_str = getattr(self.args, "selftest_command", "SELFTEST") or "SELFTEST"
+            pass_re = getattr(self.args, "pass_regex", None) or "SELFTEST PASS value=100"
             rc, j_sw = self.run_cli(
                 [
                     "serial",
@@ -778,7 +826,7 @@ class HilRunner:
                     "--baud",
                     "115200",
                     "--data",
-                    "SELFTEST\n",
+                    f"{cmd_str}\n",
                     "--confirm",
                     "--capture-ms",
                     "600",
@@ -787,9 +835,10 @@ class HilRunner:
                 label="serial_write_selftest_fixed",
             )
             reply = j_sw.get("reply_preview") or ""
-            if rc != 0 or "SELFTEST PASS value=100" not in reply:
+            self.fixed_uart_reply = reply
+            if rc != 0 or not re.search(pass_re, reply):
                 raise StepFailure(
-                    f"Expected 'SELFTEST PASS value=100' in reply_preview (rc={rc}), got: {reply!r}"
+                    f"Expected regex {pass_re!r} in reply_preview (rc={rc}), got: {reply!r}"
                 )
             time.sleep(0.2)
             rc_r, j_rtt = self.run_cli(
@@ -798,32 +847,24 @@ class HilRunner:
                 label="rtt_read_after_selftest_fixed",
             )
             rtt_text = j_rtt.get("text_preview") or ""
-            rtt_has_pass = (rc_r == 0) and ("SELFTEST PASS value=100" in rtt_text)
+            rtt_has_pass = (rc_r == 0) and bool(re.search(pass_re, rtt_text))
             if not rtt_has_pass:
                 raise StepFailure(
-                    f"RTT expected 'SELFTEST PASS value=100' after fixed SELFTEST (rc={rc_r}), got: {rtt_text!r}"
+                    f"RTT expected pattern {pass_re!r} after fixed {cmd_str} (rc={rc_r}), got: {rtt_text!r}"
                 )
             return {"uart_reply": reply, "rtt_preview": rtt_text[-200:]}
 
         self.step("T4_serial_and_rtt_selftest_pass_100", _flash_and_selftest)
-        reply_preview = "SELFTEST PASS value=100"
+        reply_preview = reply
 
         def _diag_no_fault():
             rc, j_halt = self.run_cli(["halt", "--session", self.args.session], timeout=30, label="halt_fixed")
             if rc != 0:
                 raise StepFailure(f"halt after fix failed rc={rc}")
             rc, j_diag = self.run_cli(
-                [
-                    "diagnose",
-                    "--session",
-                    self.args.session,
-                    "--elf",
-                    str(self.fixed_axf),
-                    "--svd",
-                    str(self.args.svd),
-                    "--timeout",
-                    "30",
-                ],
+                ["diagnose", "--session", self.args.session, "--elf", str(self.fixed_axf)]
+                + (["--svd", str(self.args.svd)] if self.args.svd else [])
+                + ["--timeout", "30"],
                 timeout=60,
                 label="diagnose_after_fix",
             )
@@ -839,7 +880,7 @@ class HilRunner:
             comparison = {
                 "before_fix": getattr(self, "fault_summary", None),
                 "after_fix": {
-                    "serial_reply_match": "SELFTEST PASS value=100" in reply_preview,
+                    "serial_reply_match": bool(re.search(self.args.pass_regex or "SELFTEST PASS value=100", reply_preview)) if isinstance(reply_preview, str) else True,
                     "active_fault": active_fault,
                     "elf_matches_target": elf_match,
                     "fixed_axf": str(self.fixed_axf),
@@ -890,6 +931,8 @@ class HilRunner:
                 ]
                 if self.args.probe:
                     r_args += ["--probe", self.args.probe]
+                if getattr(self.args, "target", None):
+                    r_args += ["--target", self.args.target]
                 rc_c, j_c = self.run_cli(r_args, timeout=60, label="restore_connect")
                 if rc_c != 0:
                     # Retry once on a fresh restore session id after explicit disconnect.
@@ -1039,14 +1082,86 @@ def parse_args(argv=None):
         default="m6-hil",
         help="EmbedPilot session ID to use for the acceptance run (default: m6-hil)",
     )
+    parser.add_argument(
+        "--target",
+        default=None,
+        help="Optional target part override passed to connect --target (e.g. N32G451VE for CMSIS-DAP + N32)",
+    )
+    parser.add_argument(
+        "--tick-symbol",
+        default="g_ms",
+        help="1ms tick counter symbol to verify live increasing (default: g_ms; N32: g_systick_ms)",
+    )
+    parser.add_argument(
+        "--wave-symbol",
+        default="g_wave",
+        help="Waveform symbol to sample alongside tick symbol (default: g_wave; pass '' to sample tick only)",
+    )
+    parser.add_argument(
+        "--selftest-command",
+        default="SELFTEST",
+        help="UART command line that triggers the fault before fix (default: SELFTEST; N32: CRASH or SELFTEST)",
+    )
+    parser.add_argument(
+        "--fault-expect-line-regex",
+        default=None,
+        help="Regex to find the unique fault C source line (default: exact 'return total / divisor;'; N32: 'dividend / divisor')",
+    )
+    parser.add_argument(
+        "--fault-source-basename",
+        default=None,
+        help="Expected fault source basename (default: basename of --source-file)",
+    )
+    parser.add_argument(
+        "--pass-regex",
+        default=None,
+        help="Regex expected in UART and RTT reply after fix (default: 'SELFTEST PASS value=100')",
+    )
+    parser.add_argument(
+        "--fix-old",
+        default=BUGGY_DIVISOR,
+        help=f"Exact source substring replaced once in temp copy (default: {BUGGY_DIVISOR!r})",
+    )
+    parser.add_argument(
+        "--fix-new",
+        default=FIXED_DIVISOR,
+        help=f"Replacement source substring for --fix-old (default: {FIXED_DIVISOR!r})",
+    )
+    parser.add_argument(
+        "--source-subdir",
+        default="",
+        help="Subdirectory of --project-dir containing source file (default: ''; N32: src)",
+    )
+    parser.add_argument(
+        "--source-file",
+        default="main.c",
+        help="Source filename to find fault line and patch (default: main.c)",
+    )
+    parser.add_argument(
+        "--artifact-name",
+        default="m6_fixture",
+        help="CMake target basename producing build/<name>.axf and build/<name>.bin (default: m6_fixture)",
+    )
+    parser.add_argument(
+        "--rtt-hb-regex",
+        default="HB ms=",
+        help="Regex expected in RTT periodic log during T2 (default: 'HB ms=')",
+    )
+    parser.add_argument(
+        "--uart-hb-regex",
+        default="HB ms=",
+        help="Regex expected in UART periodic capture during T2 (default: 'HB ms=')",
+    )
+    parser.add_argument(
+        "--skip-rtos-check",
+        action="store_true",
+        help="Skip the `rtos tasks` non-RTOS `detected=false` check while halted in T3",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv=None) -> int:
     args = parse_args(argv)
-    if not args.svd:
-        print("error: --svd is required (or set EMBEDPILOT_SVD environment variable)", file=sys.stderr)
-        return 2
 
     work_dir = Path(args.work_dir).resolve() if args.work_dir else Path(tempfile.mkdtemp(prefix="m6-hil-")).resolve()
     work_dir.mkdir(parents=True, exist_ok=True)

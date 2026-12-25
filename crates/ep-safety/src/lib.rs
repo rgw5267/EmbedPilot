@@ -60,6 +60,11 @@ pub enum Action {
         port: String,
         length: u32,
     },
+    /// Write stimulus bytes into target SEGGER RTT Down ring buffer (L2).
+    RttWrite {
+        channel: u16,
+        length: u32,
+    },
     // L3 - persistent destructive
     FlashProgram {
         file: String,
@@ -98,6 +103,7 @@ impl Action {
             Self::ClearBreakpoint { .. } => "clear-breakpoint",
             Self::WriteMemory { .. } => "write-memory",
             Self::SerialWrite { .. } => "serial-write",
+            Self::RttWrite { .. } => "rtt-write",
 
             Self::FlashProgram { .. } => "flash-program",
             Self::FlashErase { .. } => "flash-erase",
@@ -134,6 +140,7 @@ impl Action {
                 _ => SafetyLevel::L2,
             },
             Self::SerialWrite { .. } => SafetyLevel::L2,
+            Self::RttWrite { .. } => SafetyLevel::L2,
 
             Self::FlashProgram { .. }
             | Self::FlashErase { .. }

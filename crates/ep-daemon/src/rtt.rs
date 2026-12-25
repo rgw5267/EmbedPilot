@@ -172,6 +172,350 @@ pub fn is_plausible_cb_address(target: &TargetInfo, addr: u32) -> bool {
     addr % 4 == 0 && target.contains_ram(addr, RTT_CB_HEADER_BYTES + RTT_DESC_BYTES)
 }
 
+/// Validated 24-byte Down channel descriptor (`+0`..`+23` offsets).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownDescriptor {
+    pub s_name: u32,         // +0
+    pub p_buffer: u32,       // +4
+    pub size_of_buffer: u32, // +8
+    pub wr_off: u32,         // +12
+    pub rd_off: u32,         // +16
+    pub flags: u32,          // +20
+}
+
+impl DownDescriptor {
+    pub fn rtt_mode(&self) -> RttMode {
+        RttMode::from_flags(self.flags)
+    }
+
+    /// Used byte count in `[RdOff, WrOff)` modulo ring size.
+    pub fn used(&self) -> u32 {
+        if self.wr_off >= self.rd_off {
+            self.wr_off - self.rd_off
+        } else {
+            self.size_of_buffer - self.rd_off + self.wr_off
+        }
+    }
+
+    /// Free space for producer (reserves 1 byte to distinguish full from empty).
+    pub fn free_space(&self) -> u32 {
+        self.size_of_buffer
+            .saturating_sub(self.used())
+            .saturating_sub(1)
+    }
+}
+
+/// Parse and validate a 24-byte Down descriptor for host producer writes:
+/// `SizeOfBuffer` in `16..=65536`, `pBuffer` and full buffer inside target RAM,
+/// and `WrOff`/`RdOff` within `SizeOfBuffer`.
+pub fn parse_down_descriptor(bytes: &[u8], target: &TargetInfo) -> Result<DownDescriptor, String> {
+    if bytes.len() < RTT_DESC_BYTES {
+        return Err(format!("Down 描述符长度不足（{} < 24）", bytes.len()));
+    }
+    let desc = DownDescriptor {
+        s_name: read_u32_le(bytes, 0),
+        p_buffer: read_u32_le(bytes, 4),
+        size_of_buffer: read_u32_le(bytes, 8),
+        wr_off: read_u32_le(bytes, 12),
+        rd_off: read_u32_le(bytes, 16),
+        flags: read_u32_le(bytes, 20),
+    };
+    if !(16..=65_536).contains(&desc.size_of_buffer) {
+        return Err(format!(
+            "Down SizeOfBuffer={} 非法（须在 16..=65536 内）",
+            desc.size_of_buffer
+        ));
+    }
+    if desc.p_buffer == 0 || !target.contains_ram(desc.p_buffer, desc.size_of_buffer as usize) {
+        return Err(format!(
+            "Down pBuffer=0x{:08X}（大小 {}）不在目标 RAM 0x{:08X}..0x{:08X} 内",
+            desc.p_buffer,
+            desc.size_of_buffer,
+            target.ram_base,
+            target.ram_end()
+        ));
+    }
+    if desc.wr_off >= desc.size_of_buffer || desc.rd_off >= desc.size_of_buffer {
+        return Err(format!(
+            "Down WrOff={} 或 RdOff={} 超出缓冲区大小 {}",
+            desc.wr_off, desc.rd_off, desc.size_of_buffer
+        ));
+    }
+    Ok(desc)
+}
+
+/// Pure plan for producer write into a Down ring buffer (never overwrites unread data).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RingWritePlan {
+    pub segments: Vec<(u32, usize, usize)>, // (target_addr, data_offset, len)
+    pub bytes_planned: usize,
+    pub new_wr_off: u32,
+    pub free_before: u32,
+    pub free_after: u32,
+    pub wr_off_addr: u32,
+}
+
+pub fn plan_ring_write(
+    desc_addr: u32,
+    desc: &DownDescriptor,
+    data_len: usize,
+) -> Result<RingWritePlan, ErrorInfo> {
+    let size = desc.size_of_buffer;
+    let free = desc.free_space();
+    if data_len > free as usize {
+        return Err(ErrorInfo::new(
+            codes::RTT_DOWN_FULL,
+            ErrorCategory::Target,
+            format!(
+                "RTT Down 环形缓冲剩余空间不足：需要 {data_len} 字节，当前空闲 {free} 字节（SizeOfBuffer={size}）"
+            ),
+        )
+        .retryable(true)
+        .with_detail("free_bytes", free)
+        .with_detail("buffer_size", size)
+        .with_detail("requested_bytes", data_len)
+        .next_action("稍后待目标消费推进 RdOff 后重试，或减少单次写入字节数 / 在固件中增大 Down 缓冲区"));
+    }
+    let wr = desc.wr_off as usize;
+    let size_usize = size as usize;
+    let first = data_len.min(size_usize - wr);
+    let mut segments = Vec::new();
+    if first > 0 {
+        segments.push((desc.p_buffer + wr as u32, 0, first));
+    }
+    if data_len > first {
+        segments.push((desc.p_buffer, first, data_len - first));
+    }
+    let new_wr_off = ((wr + data_len) % size_usize) as u32;
+    Ok(RingWritePlan {
+        segments,
+        bytes_planned: data_len,
+        new_wr_off,
+        free_before: free,
+        free_after: free - data_len as u32,
+        wr_off_addr: desc_addr + 12,
+    })
+}
+
+/// Shared CB resolution helper: explicit `--cb-address` -> cached CB -> RAM scan.
+/// `validate_at` checks channel validity and descriptor health for the caller.
+fn resolve_cb_with<R, V>(
+    target: &TargetInfo,
+    cb_cache: &mut Option<u32>,
+    cb_address: Option<u32>,
+    use_cache: bool,
+    read_mem: &mut R,
+    mut validate_at: V,
+) -> Result<u32, ErrorInfo>
+where
+    R: FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+    V: FnMut(&TargetInfo, u32, &mut R) -> Result<u32, ErrorInfo>,
+{
+    if let Some(explicit) = cb_address {
+        return validate_at(target, explicit, read_mem);
+    }
+    if use_cache {
+        if let Some(cached) = *cb_cache {
+            if let Ok(cb) = validate_at(target, cached, read_mem) {
+                return Ok(cb);
+            }
+            *cb_cache = None;
+        }
+    }
+    let candidates = scan_rtt_control_blocks(target, &mut *read_mem)?;
+    let mut first_err = None;
+    for cand in candidates {
+        match validate_at(target, cand, read_mem) {
+            Ok(cb) => {
+                *cb_cache = Some(cb);
+                return Ok(cb);
+            }
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    Err(ErrorInfo::rtt_control_block_not_found(format!(
+        "已扫描 RAM 0x{:08X}..0x{:08X} 未找到满足通道要求且描述符合法的控制块",
+        target.ram_base,
+        target.ram_end()
+    )))
+}
+
+/// Locate and validate a Down channel descriptor and its CB, returning
+/// `(cb_address, desc_address, descriptor)`.
+pub fn locate_down_channel<R>(
+    target: &TargetInfo,
+    cb_cache: &mut Option<u32>,
+    channel: u16,
+    cb_address: Option<u32>,
+    read_mem: &mut R,
+) -> Result<(u32, u32, DownDescriptor), ErrorInfo>
+where
+    R: FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+{
+    let validate_cb_and_down = |t: &TargetInfo, cb: u32, rm: &mut R| -> Result<u32, ErrorInfo> {
+        down_desc_addr(t, cb, channel, rm)?;
+        Ok(cb)
+    };
+    let cb = resolve_cb_with(
+        target,
+        cb_cache,
+        cb_address,
+        true,
+        read_mem,
+        validate_cb_and_down,
+    )?;
+    let off = down_desc_offset(target, cb, channel, read_mem)?;
+    let desc_addr = cb
+        .checked_add(off)
+        .ok_or_else(|| ErrorInfo::invalid_argument("CB + Down 通道偏移溢出"))?;
+    let raw = read_mem(desc_addr, RTT_DESC_BYTES)?;
+    let desc = parse_down_descriptor(&raw, target).map_err(|reason| {
+        ErrorInfo::new(
+            codes::RTT_CONTROL_BLOCK_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("RTT Down[{channel}] 描述符校验失败：{reason}"),
+        )
+        .next_action(
+            "确认 --channel 小于固件 MaxNumDownBuffers、固件已初始化 RTT Down，或检查 --cb-address",
+        )
+    })?;
+    Ok((cb, desc_addr, desc))
+}
+
+fn down_desc_offset<R>(
+    _target: &TargetInfo,
+    cb: u32,
+    channel: u16,
+    read_mem: &mut R,
+) -> Result<u32, ErrorInfo>
+where
+    R: FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+{
+    let header = read_mem(cb, RTT_CB_HEADER_BYTES)?;
+    let info = parse_control_block_header(cb, &header).map_err(|reason| {
+        ErrorInfo::rtt_control_block_not_found(format!("CB@0x{cb:08X} 校验失败：{reason}"))
+    })?;
+    if usize::from(channel) >= info.max_down_buffers as usize {
+        return Err(ErrorInfo::new(
+            codes::RTT_CONTROL_BLOCK_NOT_FOUND,
+            ErrorCategory::Target,
+            format!(
+                "RTT 通道 {channel} 超出控制块 MaxNumDownBuffers={} 范围（aDown[channel] 不存在）",
+                info.max_down_buffers
+            ),
+        )
+        .next_action("确认 --channel 小于固件 MaxNumDownBuffers，或检查 --cb-address 指向的地址"));
+    }
+    Ok((RTT_CB_HEADER_BYTES as u32)
+        + info.max_up_buffers * (RTT_DESC_BYTES as u32)
+        + u32::from(channel) * (RTT_DESC_BYTES as u32))
+}
+
+fn down_desc_addr<R>(
+    target: &TargetInfo,
+    cb: u32,
+    channel: u16,
+    read_mem: &mut R,
+) -> Result<u32, ErrorInfo>
+where
+    R: FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+{
+    if !is_plausible_cb_address(target, cb) {
+        return Err(ErrorInfo::rtt_control_block_not_found(format!(
+            "CB 地址 0x{cb:08X} 未按 4 字节对齐或不在目标 RAM 内"
+        )));
+    }
+    let off = down_desc_offset(target, cb, channel, read_mem)?;
+    let desc_addr = cb
+        .checked_add(off)
+        .ok_or_else(|| ErrorInfo::invalid_argument("CB + Down 通道偏移溢出"))?;
+    if desc_addr % 4 != 0 || !target.contains_ram(desc_addr, RTT_DESC_BYTES) {
+        return Err(ErrorInfo::new(
+            codes::RTT_CONTROL_BLOCK_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("RTT Down[{channel}] 描述符地址 0x{desc_addr:08X} 非法"),
+        ));
+    }
+    let raw = read_mem(desc_addr, RTT_DESC_BYTES)?;
+    parse_down_descriptor(&raw, target).map_err(|reason| {
+        ErrorInfo::new(
+            codes::RTT_CONTROL_BLOCK_NOT_FOUND,
+            ErrorCategory::Target,
+            format!("RTT Down[{channel}] 描述符校验失败：{reason}"),
+        )
+    })?;
+    Ok(desc_addr)
+}
+
+/// Perform one host producer write into RTT Down ring buffer:
+/// data bytes first (two segments on wrap), then a single aligned 4-byte `WrOff` update.
+pub fn write_rtt_down_once<R, W>(
+    target: &TargetInfo,
+    cb_cache: &mut Option<u32>,
+    channel: u16,
+    data: &[u8],
+    cb_address: Option<u32>,
+    mut read_mem: R,
+    mut write_mem: W,
+) -> Result<RttDownWriteOutcome, ErrorInfo>
+where
+    R: FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+    W: FnMut(u32, &[u8]) -> Result<(), ErrorInfo>,
+{
+    if data.is_empty() {
+        return Err(ErrorInfo::invalid_argument("rtt write 写入数据不能为空"));
+    }
+    let (cb, desc_addr, desc) =
+        locate_down_channel(target, cb_cache, channel, cb_address, &mut read_mem)?;
+    let plan = plan_ring_write(desc_addr, &desc, data.len())?;
+    if plan.wr_off_addr % 4 != 0 || !target.contains_ram(plan.wr_off_addr, 4) {
+        return Err(ErrorInfo::memory_out_of_range(
+            plan.wr_off_addr,
+            4,
+            "RTT Down WrOff 字段地址未 4 字节对齐或不在目标 RAM 描述符内，已拒绝写入",
+        ));
+    }
+    for (addr, data_off, len) in &plan.segments {
+        write_mem(*addr, &data[*data_off..*data_off + *len])?;
+    }
+    write_mem(plan.wr_off_addr, &plan.new_wr_off.to_le_bytes())?;
+    Ok(RttDownWriteOutcome {
+        cb_address: cb,
+        desc_address: desc_addr,
+        channel,
+        bytes_written: data.len(),
+        down_wr_off_before: desc.wr_off,
+        down_wr_off_after: plan.new_wr_off,
+        down_rd_off_before: desc.rd_off,
+        down_free_before: plan.free_before,
+        down_free_after: plan.free_after,
+        flags: desc.flags,
+        rtt_mode: desc.rtt_mode(),
+    })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RttDownWriteOutcome {
+    pub cb_address: u32,
+    pub desc_address: u32,
+    pub channel: u16,
+    pub bytes_written: usize,
+    pub down_wr_off_before: u32,
+    pub down_wr_off_after: u32,
+    pub down_rd_off_before: u32,
+    pub down_free_before: u32,
+    pub down_free_after: u32,
+    pub flags: u32,
+    pub rtt_mode: RttMode,
+}
+
 /// Scan target RAM through injected `read_memory` closure in 2 KiB chunks with
 /// 64-byte overlap, returning validated CB addresses (first match first).
 pub fn scan_rtt_control_blocks<F>(
@@ -640,6 +984,7 @@ pub fn hex_encode_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
     use std::collections::HashMap;
 
     fn make_cb_image(size: u32, wr: u32, rd: u32, flags: u32) -> Vec<u8> {
@@ -760,12 +1105,12 @@ mod tests {
             0,
             50,
             Some(cb_addr),
-            |addr, len| {
+            &mut |addr, len| {
                 let r = ram_rc.borrow();
                 let off = (addr - target.ram_base) as usize;
                 Ok(r[off..off + len].to_vec())
             },
-            |addr, data| {
+            &mut |addr, data: &[u8]| {
                 let mut r = ram_rc.borrow_mut();
                 let off = (addr - target.ram_base) as usize;
                 r[off..off + data.len()].copy_from_slice(data);
@@ -799,12 +1144,12 @@ mod tests {
             0,
             100,
             None,
-            |addr, len| {
+            &mut |addr, len| {
                 let r = ram_rc.borrow();
                 let off = (addr - target.ram_base) as usize;
                 Ok(r[off..off + len].to_vec())
             },
-            |addr, data| {
+            &mut |addr, data: &[u8]| {
                 let mut r = ram_rc.borrow_mut();
                 let off = (addr - target.ram_base) as usize;
                 r[off..off + data.len()].copy_from_slice(data);
@@ -823,12 +1168,12 @@ mod tests {
             0,
             100,
             None,
-            |addr, len| {
+            &mut |addr, len| {
                 let r = ram_rc.borrow();
                 let off = (addr - target.ram_base) as usize;
                 Ok(r[off..off + len].to_vec())
             },
-            |addr, data| {
+            &mut |addr, data: &[u8]| {
                 let mut r = ram_rc.borrow_mut();
                 let off = (addr - target.ram_base) as usize;
                 r[off..off + data.len()].copy_from_slice(data);
@@ -842,5 +1187,138 @@ mod tests {
     fn wr_of(ram: &[u8], target: &TargetInfo, cb_addr: u32) -> u32 {
         let base = (cb_addr - target.ram_base) as usize + 36;
         u32::from_le_bytes([ram[base], ram[base + 1], ram[base + 2], ram[base + 3]])
+    }
+
+    #[test]
+    fn down_ring_write_wrap_and_cursor_commit_order() {
+        let target = TargetInfo::gd32f303ve();
+        // Down[0] at CB + 48, WrOff at desc + 12 = CB + 60, RdOff at CB + 64.
+        let cb_addr = 0x2000_E000u32;
+        let buf_addr = 0x2000_1000u32;
+        let mut ram = vec![0u8; target.ram_size as usize];
+        let base = (cb_addr - target.ram_base) as usize;
+        ram[base..base + 10].copy_from_slice(b"SEGGER RTT");
+        ram[base + 16..base + 20].copy_from_slice(&1u32.to_le_bytes());
+        ram[base + 20..base + 24].copy_from_slice(&1u32.to_le_bytes());
+        // Up[0]
+        ram[base + 28..base + 32].copy_from_slice(&0x2000_4000u32.to_le_bytes());
+        ram[base + 32..base + 36].copy_from_slice(&256u32.to_le_bytes());
+        // Down[0]: size=16, wr=12, rd=4 -> used=8, free=16-8-1=7
+        ram[base + 52..base + 56].copy_from_slice(&buf_addr.to_le_bytes());
+        ram[base + 56..base + 60].copy_from_slice(&16u32.to_le_bytes());
+        ram[base + 60..base + 64].copy_from_slice(&12u32.to_le_bytes());
+        ram[base + 64..base + 68].copy_from_slice(&4u32.to_le_bytes());
+
+        let ram_cell = RefCell::new(ram);
+        let writes = RefCell::new(Vec::<(u32, Vec<u8>)>::new());
+        let mut cache = None;
+
+        // Write 5 bytes: 12..16 (4 bytes) then 0..1 (1 byte), new wr = 1.
+        let out = write_rtt_down_once(
+            &target,
+            &mut cache,
+            0,
+            b"abcde",
+            None,
+            &mut |addr, len| {
+                let r = ram_cell.borrow();
+                let o = (addr - target.ram_base) as usize;
+                Ok(r[o..o + len].to_vec())
+            },
+            &mut |addr, data: &[u8]| {
+                writes.borrow_mut().push((addr, data.to_vec()));
+                let mut r = ram_cell.borrow_mut();
+                let o = (addr - target.ram_base) as usize;
+                r[o..o + data.len()].copy_from_slice(data);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(out.down_wr_off_before, 12);
+        assert_eq!(out.down_wr_off_after, 1);
+        assert_eq!(out.down_free_before, 7);
+        assert_eq!(out.down_free_after, 2);
+        {
+            let w = writes.borrow();
+            assert_eq!(w.len(), 3, "2 data segments + 1 WrOff commit");
+            assert_eq!(w[0], (buf_addr + 12, b"abcd".to_vec()));
+            assert_eq!(w[1], (buf_addr, b"e".to_vec()));
+            assert_eq!(w[2], (cb_addr + 60, 1u32.to_le_bytes().to_vec()));
+        }
+
+        // Now free is only 2 (wr=1, rd=4 -> used=13, free=2). Writing 3 must fail RTT_DOWN_FULL with zero writes.
+        writes.borrow_mut().clear();
+        let err = write_rtt_down_once(
+            &target,
+            &mut cache,
+            0,
+            b"XYZ",
+            Some(cb_addr),
+            &mut |addr, len| {
+                let r = ram_cell.borrow();
+                let o = (addr - target.ram_base) as usize;
+                Ok(r[o..o + len].to_vec())
+            },
+            &mut |addr, data: &[u8]| {
+                writes.borrow_mut().push((addr, data.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.code, codes::RTT_DOWN_FULL);
+        assert_eq!(err.category, ErrorCategory::Target);
+        assert_eq!(err.exit_code().as_i32(), 2);
+        assert!(err.retryable);
+        assert_eq!(
+            err.details.get("free_bytes").and_then(|v| v.as_u64()),
+            Some(2)
+        );
+        assert_eq!(
+            err.details.get("buffer_size").and_then(|v| v.as_u64()),
+            Some(16)
+        );
+        assert_eq!(
+            err.details.get("requested_bytes").and_then(|v| v.as_u64()),
+            Some(3)
+        );
+        assert!(
+            writes.borrow().is_empty(),
+            "full ring must write zero bytes"
+        );
+
+        // Invalid descriptors (out of RAM, size out of 16..=65536) rejected before writes.
+        {
+            let mut r = ram_cell.borrow_mut();
+            r[base + 52..base + 56].copy_from_slice(&0x4000_0000u32.to_le_bytes());
+        }
+        let err_bad = write_rtt_down_once(
+            &target,
+            &mut cache,
+            0,
+            b"A",
+            Some(cb_addr),
+            &mut |addr, len| {
+                let r = ram_cell.borrow();
+                let o = (addr - target.ram_base) as usize;
+                Ok(r[o..o + len].to_vec())
+            },
+            &mut |addr, data: &[u8]| {
+                writes.borrow_mut().push((addr, data.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err_bad.exit_code().as_i32(), 2);
+        assert!(writes.borrow().is_empty());
+
+        // Channel >= MaxNumDownBuffers rejected.
+        let err_ch =
+            locate_down_channel(&target, &mut cache, 1, Some(cb_addr), &mut |addr, len| {
+                let r = ram_cell.borrow();
+                let o = (addr - target.ram_base) as usize;
+                Ok(r[o..o + len].to_vec())
+            })
+            .unwrap_err();
+        assert_eq!(err_ch.exit_code().as_i32(), 2);
     }
 }
