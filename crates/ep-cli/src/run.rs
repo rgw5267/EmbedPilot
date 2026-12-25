@@ -410,6 +410,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
                         json!({
                             "backend": backend,
                             "halt": targs.halt,
+                            "rtos": targs.rtos,
                             "opts": opts_with_elf,
                         }),
                         client_timeout,
@@ -2092,10 +2093,11 @@ fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
         "rtos tasks" => {
             let _ = writeln!(
                 out,
-                "rtos tasks：session_id={} stop_id={} kernel={} detected={} task_count={}",
+                "rtos tasks：session_id={} stop_id={} kernel={} rtos_kind={} detected={} task_count={}",
                 str_field(value, "session_id"),
                 u64_field(value, "stop_id").unwrap_or(0),
                 str_field(value, "kernel"),
+                value["rtos_kind"].as_str().unwrap_or("null"),
                 value["detected"].as_bool().unwrap_or(false),
                 u64_field(value, "task_count").unwrap_or(0)
             );

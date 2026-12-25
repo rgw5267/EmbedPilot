@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use ep_core::{codes, BackendKind, ErrorCategory, ErrorInfo, SessionId, StopId, TargetRunState};
 use ep_target::{
-    correlate_fault_task, FaultDiagnosis, FaultHypothesis, FreeRtosProvider, LoadedElf, NextAction,
-    RtosProvider, RtosReport,
+    correlate_fault_task, snapshot_rtos, FaultDiagnosis, FaultHypothesis, LoadedElf, NextAction,
+    RtosFilter, RtosReport,
 };
 use serde_json::{json, Value};
 
@@ -22,11 +22,22 @@ const MAX_CORE_TOTAL_BYTES: u64 = 32 * 1024 * 1024;
 const READ_CHUNK_BYTES: u32 = 4096;
 
 impl Daemon {
-    /// `rtos tasks`: list FreeRTOS tasks and stack watermarks under one consistent `stop_id`.
+    /// `rtos tasks`: list RTOS tasks and stack watermarks under one consistent `stop_id`.
     pub fn rtos_tasks(
         &mut self,
         backend: BackendKind,
         halt: bool,
+        opts: &CallOptions,
+    ) -> Result<RtosTasksReport, ErrorInfo> {
+        self.rtos_tasks_with_filter(backend, halt, RtosFilter::Auto, opts)
+    }
+
+    /// `rtos tasks` with explicit `--rtos <auto|freertos|rtx5|threadx>` provider selection.
+    pub fn rtos_tasks_with_filter(
+        &mut self,
+        backend: BackendKind,
+        halt: bool,
+        rtos_filter: RtosFilter,
         opts: &CallOptions,
     ) -> Result<RtosTasksReport, ErrorInfo> {
         timeout_guard(opts, "rtos tasks")?;
@@ -66,10 +77,6 @@ impl Daemon {
             .ensure_elf(&session_id, opts)?
             .ok_or_else(|| missing_elf_error("rtos tasks"))?;
 
-        let provider = FreeRtosProvider {
-            ram_base: target.ram_base,
-            ram_size: target.ram_size,
-        };
         let report = {
             let shared = self.session(&session_id)?.backend.clone();
             let mut read_mem = |addr: u32, len: u32| -> Result<Vec<u8>, ErrorInfo> {
@@ -78,7 +85,13 @@ impl Daemon {
                 check_shared_snapshot(&shared, stop_before, run_before, "rtos_tasks")?;
                 Ok(data)
             };
-            provider.snapshot(&elf, &mut read_mem)?
+            snapshot_rtos(
+                &elf,
+                target.ram_base,
+                target.ram_size,
+                rtos_filter,
+                &mut read_mem,
+            )?
         };
         warnings.extend(report.warnings.iter().cloned());
         if did_halt {
@@ -134,6 +147,7 @@ impl Daemon {
             "session_id": session_id,
             "stop_id": stop_after,
             "kernel": report.kernel,
+            "rtos_kind": report.rtos_kind,
             "detected": report.detected,
             "task_count": report.task_count,
             "tasks": report.tasks,
@@ -149,6 +163,7 @@ impl Daemon {
             stop_id: stop_after,
             kernel: report.kernel,
             kernel_version: report.kernel_version,
+            rtos_kind: report.rtos_kind,
             detected: report.detected,
             tick_count: report.tick_count,
             task_count: report.task_count,
@@ -274,15 +289,8 @@ impl Daemon {
             ));
         }
 
-        // Optional FreeRTOS summary embedded in manifest for offline stack mapping.
+        // Optional RTOS summary embedded in manifest for offline stack mapping.
         let rtos_summary: Option<RtosReport> = elf_opt.as_ref().and_then(|elf| {
-            let provider = FreeRtosProvider {
-                ram_base: target.ram_base,
-                ram_size: target.ram_size,
-            };
-            if !provider.detect(elf) {
-                return None;
-            }
             let Ok(session_rec) = self.session(&session_id) else {
                 return None;
             };
@@ -291,14 +299,22 @@ impl Daemon {
                 check_shared_snapshot(&shared, stop_before, run_before, "core_dump.rtos")?;
                 lock_backend(&shared).read_memory(a, l as usize)
             };
-            match provider.snapshot(elf, &mut read_mem) {
-                Ok(r) => Some(r),
+            match snapshot_rtos(
+                elf,
+                target.ram_base,
+                target.ram_size,
+                RtosFilter::Auto,
+                &mut read_mem,
+            ) {
+                Ok(r) if r.detected => Some(r),
+                Ok(_) => None,
                 Err(err) => {
                     warnings.push(format!("core manifest RTOS 摘要解析失败：{}", err.message));
                     None
                 }
             }
         });
+        let rtos_kind_str = rtos_summary.as_ref().and_then(|r| r.rtos_kind.clone());
 
         let e_flags = elf_opt
             .as_ref()
@@ -343,6 +359,7 @@ impl Daemon {
             "registers": registers,
             "segments": segs_json,
             "elf_path": elf_path_str,
+            "rtos_kind": rtos_kind_str,
             "rtos": rtos_summary,
             "warnings": warnings,
         });
@@ -368,6 +385,7 @@ impl Daemon {
             size_bytes: core_bytes.len() as u64,
             stop_id: stop_after,
             session_id,
+            rtos_kind: rtos_kind_str,
             segments_count: segments.len(),
             segments: segments
                 .iter()
@@ -405,19 +423,26 @@ pub(crate) fn enrich_diagnosis_with_rtos(
     let Some(elf) = elf else {
         return;
     };
-    let provider = FreeRtosProvider {
-        ram_base: target_ram_base,
-        ram_size: target_ram_size,
+    let report_opt = match snapshot_rtos(
+        elf,
+        target_ram_base,
+        target_ram_size,
+        RtosFilter::Auto,
+        read_mem,
+    ) {
+        Ok(r) if r.detected => Some(r),
+        Ok(_) => return,
+        Err(err) => {
+            diagnosis.warnings.push(format!(
+                "RTOS 任务链表解析失败（不影响原故障诊断）：{}",
+                err.message
+            ));
+            None
+        }
     };
-    if !provider.detect(elf) {
-        return;
-    }
-    let corr = match provider.snapshot(elf, read_mem) {
-        Ok(report) => correlate_fault_task(&report, diagnosis.exception_frame.as_ref()),
-        Err(err) => ep_target::RtosFaultCorrelation::not_detected(vec![format!(
-            "FreeRTOS 任务链表解析失败（不影响原故障诊断）：{}",
-            err.message
-        )]),
+    let corr = match report_opt {
+        Some(report) => correlate_fault_task(&report, diagnosis.exception_frame.as_ref()),
+        None => return,
     };
 
     if let Some(ft) = &corr.fault_task {
@@ -451,7 +476,7 @@ pub(crate) fn enrich_diagnosis_with_rtos(
                         "embedpilot rtos tasks --session <id> --elf {} --json",
                         elf.image_info().path.display()
                     ),
-                    reason: "查看各任务栈基址、SP 与 0xA5 水位扫描结果，核对是否存在栈溢出导致 HardFault".to_owned(),
+                    reason: "查看各任务栈基址、SP 与栈水位（FreeRTOS 0xA5 / RTX5 0xCC；ThreadX 无默认水位）结果，核对是否存在栈溢出导致 HardFault".to_owned(),
                 },
             });
             // Append after CFSR register-bit hypotheses; keep at most 4 entries so CFSR causes stay intact.

@@ -133,6 +133,8 @@ struct RtosTasksRpcParams {
     #[serde(default)]
     halt: bool,
     #[serde(default)]
+    rtos: Option<String>,
+    #[serde(default)]
     opts: RpcOptions,
 }
 
@@ -1081,7 +1083,16 @@ fn dispatch_inner(
         "rtos_tasks" => {
             let p: RtosTasksRpcParams = parse_params(params, method)?;
             let opts = p.opts.to_call_options();
-            to_value(daemon.rtos_tasks(p.backend, p.halt, &opts)?, method)
+            let filter: ep_target::RtosFilter = p
+                .rtos
+                .as_deref()
+                .unwrap_or("auto")
+                .parse()
+                .map_err(ErrorInfo::invalid_argument)?;
+            to_value(
+                daemon.rtos_tasks_with_filter(p.backend, p.halt, filter, &opts)?,
+                method,
+            )
         }
         "core_dump" => {
             let p: CoreDumpRpcParams = parse_params(params, method)?;

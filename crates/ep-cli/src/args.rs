@@ -1279,8 +1279,8 @@ pub enum Commands {
     #[command(about = "抓取 HardFault 现场证据：逐位解码 + 异常栈帧 + 源码行 + 排序假设（L0）", long_about = DIAGNOSE_LONG)]
     Diagnose,
 
-    /// RTOS 任务感知：列出 FreeRTOS 任务状态、优先级与栈水位（L0）
-    #[command(about = "RTOS 任务感知：列出 FreeRTOS 任务状态、优先级与栈水位（L0）", long_about = RTOS_LONG)]
+    /// RTOS 任务感知：列出 FreeRTOS/RTX5/ThreadX 任务状态、优先级与栈水位（L0）
+    #[command(about = "RTOS 任务感知：列出 FreeRTOS/RTX5/ThreadX 任务状态、优先级与栈水位（L0）", long_about = RTOS_LONG)]
     Rtos(RtosArgs),
 
     /// 导出 GDB ELF core 转储与寄存器/RTOS 清单（L0；--halt 为 L1 短暂停机）
@@ -1352,8 +1352,8 @@ pub struct RtosArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum RtosCommand {
-    /// 列出当前 FreeRTOS 任务名称、状态、优先级、栈基址/大小与 0xA5 栈余量
-    #[command(about = "列出当前 FreeRTOS 任务名称、状态、优先级、栈基址/大小与 0xA5 栈余量", long_about = RTOS_TASKS_LONG)]
+    /// 列出当前 FreeRTOS/RTX5/ThreadX 任务名称、状态、优先级、栈基址/大小与栈余量
+    #[command(about = "列出当前 FreeRTOS/RTX5/ThreadX 任务名称、状态、优先级、栈基址/大小与栈余量", long_about = RTOS_TASKS_LONG)]
     Tasks(RtosTasksArgs),
 }
 
@@ -1362,6 +1362,10 @@ pub struct RtosTasksArgs {
     /// ELF/AXF 固件路径（缺省回落到 connect 时记录的会话 ELF；两者都无报错提示传 --elf）
     #[arg(long, value_name = "FILE")]
     pub elf: Option<String>,
+
+    /// 指定 RTOS 内核类型：auto（默认自动检测 FreeRTOS→RTX5→ThreadX）、freertos、rtx5 或 threadx；指定非匹配内核时返回 detected=false 并附说明
+    #[arg(long, value_name = "KIND", default_value = "auto", value_parser = ["auto", "freertos", "rtx5", "threadx"])]
+    pub rtos: String,
 
     /// 目标正在运行时先短暂 halt 停机再读取（L1 状态变化），避免链表跨切换撕裂；不加时运行中返回 TARGET_RUNNING(exit 2)
     #[arg(long)]
@@ -1413,44 +1417,54 @@ pub struct CoreDumpArgs {
 }
 
 const RTOS_LONG: &str = r#"用途：
-  RTOS 任务感知入口，目前支持 `rtos tasks` 子命令读取目标 FreeRTOS 内核任务列表、优先级与栈水位。
-  所有字段偏移均从 --elf（或会话记录的 ELF）的 DWARF 结构体定义动态解析，不硬编码 TCB 偏移。
+  RTOS 任务感知入口，支持 `rtos tasks` 子命令读取 FreeRTOS、CMSIS-RTOS RTX5（v5.9.0+）与 ThreadX（v6.x）任务列表、优先级与栈水位。
+  所有结构成员字段偏移均从 --elf（或会话记录的 ELF）的 DWARF 定义动态解析，不硬编码 TCB 偏移。
+
+RTOS 检测与选择：
+  --rtos <auto|freertos|rtx5|threadx> 默认 auto：按 FreeRTOS（pxCurrentTCB+pxReadyTasksLists）→ RTX5（osRtxInfo+DWARF）→ ThreadX（_tx_thread_created_ptr）顺序自动识别。
+  显式指定 --rtos 时仅使用对应 provider；若目标 ELF 不匹配该内核，返回 detected=false, task_count=0, exit 0 并在 warnings 说明，不跨内核误报。
+  非 RTOS 固件维持 detected=false, task_count=0, exit 0；非 RTOS 时 rtos_kind 省略（或 null），检测到内核时顶层附带 rtos_kind="freertos"|"rtx5"|"threadx"。
 
 安全级别与退出码：
   默认 L0 只读：目标处于 halted 停机态时只读取 SRAM 链表与 TCB，不写目标内存、不复位、不运行。
   目标运行中未加 `--halt` 返回 TARGET_RUNNING（exit 2）；加 `--halt` 会先执行 halt 短暂停机（安全级别 L1），审计记录为 L1。
-  其他退出码：参数/缺 --elf 错误 exit 1（INVALID_ARGUMENT 为用法错误时 exit 1，若目标侧固件缺失错误 exit 2），成功 exit 0，超时 exit 3。
+  参数/缺 --elf 错误 exit 1，目标侧错误 exit 2，成功 exit 0，超时 exit 3。
 
 示例：
-  embedpilot rtos tasks --session sess-1 --elf build/rtos_fixture.axf --json
-  embedpilot rtos tasks --session sess-1 --halt --json
+  embedpilot rtos tasks --session sess-1 --elf build/rtx5_fixture.axf --json
+  embedpilot rtos tasks --session sess-1 --rtos threadx --halt --json
 "#;
 
 const RTOS_TASKS_LONG: &str = r#"用途：
-  读取目标 FreeRTOS 任务快照：遍历 pxReadyTasksLists（按 ELF 符号大小确定桶数）、pxDelayedTaskList /
-  pxOverflowDelayedTaskList 指向的延时链表以及 xSuspendedTaskList，按 TCB 地址全局去重，从 `TCB_t` /
-  `tskTaskControlBlock`、`List_t`、`ListItem_t` 的 DWARF 类型定义动态计算成员偏移。
+  读取目标 RTOS 任务快照（支持 FreeRTOS / RTX5 / ThreadX），从 DWARF 动态解析 TCB 与链表根成员偏移。
+  顶层返回 rtos_kind（"freertos" / "rtx5" / "threadx"；未检测到 RTOS 时省略/为 null）与 kernel 字段，tasks[] 内原有键保持兼容。
 
 参数说明：
-  --session <ID>   目标会话 ID（必填，或通过环境变量 EMBEDPILOT_SESSION 指定）。
-  --elf <FILE>     带 DWARF 的固件 ELF/AXF；缺省回落 connect 时记录的会话 ELF，两者都无返回 INVALID_ARGUMENT。
-  --halt           当目标处于 running 时先 halt 获取新 stop_id 再读；未加 --halt 且目标 running 返回
-                   TARGET_RUNNING（exit 2, category=target）。同一响应所有字段基于同一个 stop_id。
+  --session <ID>     目标会话 ID（必填，或通过环境变量 EMBEDPILOT_SESSION 指定）。
+  --elf <FILE>       带 DWARF 的固件 ELF/AXF；缺省回落 connect 时记录的会话 ELF，两者都无返回 INVALID_ARGUMENT。
+  --rtos <KIND>      auto（默认）| freertos | rtx5 | threadx。指定非匹配内核时返回 detected=false 并在 warnings 说明。
+  --halt             当目标处于 running 时先 halt 获取新 stop_id 再读；未加 --halt 且目标 running 返回 TARGET_RUNNING（exit 2）。
 
-返回与水位说明：
-  state 为 running（TCB == *pxCurrentTCB）/ ready / blocked / suspended，list_state 记录所在链表归属；
-  stack_base=pxStack（最低地址），stack_top=pxEndOfStack+4（或推算上界），stack_size=stack_top-stack_base；
-  stack_free_bytes 通过扫描栈底连续 0xA5A5A5A5 填充字计算（stack_high_watermark_method="a5_fill_scan"）。
-  若栈底已被写过（历史峰值使用触达底部），stack_free_bytes 为 0（method="a5_fill_scan_bottom_written"），
-  低水位属性使历史最深栈消耗即使函数返回后依然可见。kernel_version 在 FreeRTOS 无运行时版本符号时返回 null（不编造）。
+各内核字段与栈水位诚实性说明：
+  - FreeRTOS：stack_base=pxStack，stack_top=pxEndOfStack+4；扫描栈底 0xA5A5A5A5 填充字得到历史峰值低水位 stack_free_bytes（a5_fill_scan）。
+    无运行时版本符号时 kernel_version=null。原有 FreeRTOS 行为完全不变。
+  - RTX5：遍历 osRtxInfo.thread（ready/delay/wait/terminate/robin）与 thread.run.curr，TCB 取 osRtxThread_s 的 name/stack_mem/stack_size/sp/priority/state。
+    state 映射 0=inactive/1=ready/2=running/3=blocked/4=terminated（细分等待态归一为 blocked 并在 state_raw 保留原值，如 delay=0x13、flags=0x13 等）。
+    仅当 osRtxConfig.flags 开启 OS_STACK_WATERMARK（bit2）时扫描 0xCCCCCCCC（跳过栈底 0xE25A2EA5 魔术字，方法 cc_fill_scan，历史峰值含义）；
+    若未开启水位填充则 stack_free_bytes=null（cc_fill_disabled），绝不编造。
+  - ThreadX：遍历 _tx_thread_created_ptr 沿 tx_thread_created_next 环形链（当前线程参考 _tx_thread_current_ptr）。
+    TCB 取 tx_thread_name/priority/state/stack_start/stack_end/stack_ptr；tx_thread_stack_end 为闭区间末字节（stack_size=end-start+1）。
+    state 映射 TX_READY=0→ready、COMPLETED=1→completed、TERMINATED=2→terminated、SUSPENDED=3→suspended、SLEEP/QUEUE/SEMAPHORE 等=4..14→blocked，当前指针所指线程标 running，state_raw 保留原值。
+    ThreadX 默认无跨配置保证的栈填充水位（支持 TX_DISABLE_STACK_FILLING 与自定义 TX_STACK_FILL），因此 stack_free_bytes 恒为 null 并附 stack_free_note/warnings 诚实说明；
+    另提供 stack_used_current_estimate_bytes=(stack_top-stack_pointer) 明确标注仅为当前 SP 瞬时使用估算而非历史峰值。
 
-退出码与安全级别：
-  未加 --halt 时安全级别 L0 只读；加 --halt 时安全级别 L1 停机状态变更。非 FreeRTOS 固件正常返回 detected=false, task_count=0。
-  成功 exit 0；缺少 --elf/会话 ELF 等用法参数错误 exit 1；目标 running 未加 --halt（TARGET_RUNNING）、固件加载失败 exit 2；超时 exit 3；安全拒绝 exit 4。
+安全级别与退出码：
+  未加 --halt 时安全级别 L0 只读；加 --halt 时安全级别 L1 停机状态变更。非匹配固件返回 detected=false, task_count=0。
+  成功或 detected=false exit 0；缺少 --elf 等用法参数错误 exit 1；目标 running 未加 --halt（TARGET_RUNNING）或固件加载失败 exit 2；超时 exit 3；安全拒绝 exit 4。
 
 示例：
   embedpilot rtos tasks --session sess-1 --elf crates/ep-target/tests/fixtures/rtos_fixture.axf --json
-  embedpilot rtos tasks --session sess-1 --elf build/rtos_fixture.axf --halt --json
+  embedpilot rtos tasks --session sess-1 --elf build/rtx5_fixture.axf --rtos rtx5 --halt --json
 "#;
 
 const CORE_LONG: &str = r#"用途：
