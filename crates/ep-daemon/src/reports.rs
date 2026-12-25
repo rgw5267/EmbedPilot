@@ -239,6 +239,8 @@ pub struct RtosTasksReport {
     pub stop_id: StopId,
     pub kernel: String,
     pub kernel_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtos_kind: Option<String>,
     pub detected: bool,
     pub tick_count: Option<u32>,
     pub task_count: usize,
@@ -267,6 +269,8 @@ pub struct CoreDumpReport {
     pub size_bytes: u64,
     pub stop_id: StopId,
     pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtos_kind: Option<String>,
     pub segments_count: usize,
     pub segments: Vec<CoreSegmentInfo>,
     pub warnings: Vec<String>,

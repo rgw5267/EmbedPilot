@@ -5,6 +5,7 @@
 //! in-memory SRAM image built from real DWARF struct member offsets.
 
 use std::collections::HashSet;
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
@@ -12,6 +13,11 @@ use ep_core::{Confidence, ErrorInfo};
 
 use crate::elf::{DwarfStructLayout, LoadedElf};
 use crate::fault::ExceptionFrameInfo;
+
+pub mod rtx5;
+pub mod threadx;
+pub use rtx5::Rtx5Provider;
+pub use threadx::ThreadXProvider;
 
 const DEFAULT_SRAM_BASE: u32 = 0x2000_0000;
 const DEFAULT_SRAM_SIZE: u32 = 0x0001_0000; // 64 KiB
@@ -22,6 +28,112 @@ const MAX_READY_BUCKETS: u32 = 32;
 const MAX_WATERMARK_WORDS: u32 = 4096;
 const STACK_FILL_WORD: u32 = 0xA5A5_A5A5;
 
+/// RTOS kernel family identifier used in `rtos_kind` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RtosKind {
+    #[serde(rename = "freertos")]
+    Freertos,
+    #[serde(rename = "rtx5")]
+    Rtx5,
+    #[serde(rename = "threadx")]
+    ThreadX,
+}
+
+impl RtosKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Freertos => "freertos",
+            Self::Rtx5 => "rtx5",
+            Self::ThreadX => "threadx",
+        }
+    }
+}
+
+impl std::fmt::Display for RtosKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Selector for `--rtos <auto|freertos|rtx5|threadx>` (defaults to `Auto`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RtosFilter {
+    #[default]
+    Auto,
+    Freertos,
+    Rtx5,
+    ThreadX,
+}
+
+impl RtosFilter {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Freertos => "freertos",
+            Self::Rtx5 => "rtx5",
+            Self::ThreadX => "threadx",
+        }
+    }
+
+    pub const fn kind(self) -> Option<RtosKind> {
+        match self {
+            Self::Auto => None,
+            Self::Freertos => Some(RtosKind::Freertos),
+            Self::Rtx5 => Some(RtosKind::Rtx5),
+            Self::ThreadX => Some(RtosKind::ThreadX),
+        }
+    }
+}
+
+impl FromStr for RtosFilter {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "freertos" => Ok(Self::Freertos),
+            "rtx5" => Ok(Self::Rtx5),
+            "threadx" => Ok(Self::ThreadX),
+            other => Err(format!(
+                "不支持的 --rtos 值 `{other}`（可选 auto / freertos / rtx5 / threadx）"
+            )),
+        }
+    }
+}
+
+/// Snapshot kernel objects via the selected provider or auto-detection order.
+pub fn snapshot_rtos(
+    elf: &LoadedElf,
+    ram_base: u32,
+    ram_size: u32,
+    filter: RtosFilter,
+    read_mem: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, ErrorInfo>,
+) -> Result<RtosReport, ErrorInfo> {
+    match filter {
+        RtosFilter::Auto => {
+            let fr = FreeRtosProvider { ram_base, ram_size };
+            if fr.detect(elf) {
+                return fr.snapshot(elf, read_mem);
+            }
+            let rtx = Rtx5Provider { ram_base, ram_size };
+            if rtx.detect(elf) {
+                return rtx.snapshot(elf, read_mem);
+            }
+            let tx = ThreadXProvider { ram_base, ram_size };
+            if tx.detect(elf) {
+                return tx.snapshot(elf, read_mem);
+            }
+            Ok(RtosReport::not_detected(
+                "auto",
+                vec!["未检测到受支持的 RTOS 内核符号（FreeRTOS pxCurrentTCB/pxReadyTasksLists、RTX5 osRtxInfo、ThreadX _tx_thread_created_ptr）".to_owned()],
+            ))
+        }
+        RtosFilter::Freertos => FreeRtosProvider { ram_base, ram_size }.snapshot(elf, read_mem),
+        RtosFilter::Rtx5 => Rtx5Provider { ram_base, ram_size }.snapshot(elf, read_mem),
+        RtosFilter::ThreadX => ThreadXProvider { ram_base, ram_size }.snapshot(elf, read_mem),
+    }
+}
+
 /// Single RTOS task summary extracted from kernel lists and TCB memory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtosTask {
@@ -31,7 +143,7 @@ pub struct RtosTask {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub list_state: Option<String>,
     pub priority: u32,
-    /// Lowest address of the task stack (`pxStack`).
+    /// Lowest address of the task stack (`pxStack` / `stack_mem` / `tx_thread_stack_start`).
     pub stack_base: u32,
     /// Exclusive upper address of the task stack region (for `[stack_base, stack_top)` checks).
     pub stack_top: u32,
@@ -40,6 +152,15 @@ pub struct RtosTask {
     pub stack_free_bytes: Option<u32>,
     pub stack_high_watermark_method: Option<String>,
     pub is_current: bool,
+    /// Raw kernel thread state value when available (omitted for FreeRTOS).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_raw: Option<u32>,
+    /// Honest explanation for stack watermark availability or limitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_free_note: Option<String>,
+    /// Current-SP-based stack usage estimate (NOT a historical high-watermark).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack_used_current_estimate_bytes: Option<u32>,
 }
 
 /// Kernel task list snapshot under one consistent caller-provided `stop_id`.
@@ -47,6 +168,8 @@ pub struct RtosTask {
 pub struct RtosReport {
     pub kernel: String,
     pub kernel_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtos_kind: Option<String>,
     pub detected: bool,
     pub tick_count: Option<u32>,
     pub task_count: usize,
@@ -59,6 +182,7 @@ impl RtosReport {
         Self {
             kernel: kernel.to_owned(),
             kernel_version: None,
+            rtos_kind: None,
             detected: false,
             tick_count: None,
             task_count: 0,
@@ -425,6 +549,7 @@ impl FreeRtosProvider {
             kernel: "freertos".to_owned(),
             // FreeRTOS kernel does not export a runtime version string symbol; do not fabricate.
             kernel_version: None,
+            rtos_kind: Some("freertos".to_owned()),
             detected: true,
             tick_count,
             task_count,
@@ -538,6 +663,9 @@ impl FreeRtosProvider {
             stack_free_bytes: free_bytes,
             stack_high_watermark_method: method,
             is_current,
+            state_raw: None,
+            stack_free_note: None,
+            stack_used_current_estimate_bytes: None,
         })
     }
 
@@ -641,7 +769,25 @@ fn read_name_bytes(buf: &[u8], offset: usize) -> String {
     out
 }
 
-fn read_u32(
+pub(crate) fn read_c_string_ptr(
+    read_mem: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, ErrorInfo>,
+    addr: u32,
+    max_len: u32,
+) -> Result<String, ErrorInfo> {
+    let bytes = read_mem(addr, max_len)?;
+    let mut out = String::new();
+    for b in bytes.into_iter().take(max_len as usize) {
+        if b == 0 {
+            break;
+        }
+        if b.is_ascii_graphic() || b == b' ' || b == b'_' || b == b'-' || b == b'.' {
+            out.push(char::from(b));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) fn read_u32(
     read_mem: &mut dyn FnMut(u32, u32) -> Result<Vec<u8>, ErrorInfo>,
     addr: u32,
 ) -> Result<u32, ErrorInfo> {
@@ -718,6 +864,8 @@ impl From<&RtosTask> for RtosFaultTask {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RtosFaultCorrelation {
     pub kernel: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtos_kind: Option<String>,
     pub detected: bool,
     pub current_task_name: Option<String>,
     pub fault_task: Option<RtosFaultTask>,
@@ -733,6 +881,7 @@ impl RtosFaultCorrelation {
     pub fn not_detected(warnings: Vec<String>) -> Self {
         Self {
             kernel: "freertos".to_owned(),
+            rtos_kind: None,
             detected: false,
             current_task_name: None,
             fault_task: None,
@@ -774,7 +923,13 @@ pub fn correlate_fault_task(
     let current_task_name = current_task.map(|t| t.name.clone());
 
     if !report.detected {
-        return RtosFaultCorrelation::not_detected(warnings);
+        let mut nd = RtosFaultCorrelation::not_detected(warnings);
+        nd.kernel = report.kernel.clone();
+        nd.rtos_kind = report
+            .rtos_kind
+            .clone()
+            .or_else(|| Some(report.kernel.clone()));
+        return nd;
     }
 
     let frame_base = frame.map(|f| f.base_address);
@@ -830,7 +985,7 @@ pub fn correlate_fault_task(
 
     if let Some(cur) = current_task {
         warnings.push(
-            "仅表示当前调度器 TCB，不确认是异常发生时的任务栈（已回退到 pxCurrentTCB）".to_owned(),
+            "仅表示当前调度器 TCB，不确认是异常发生时的任务栈（已回退到当前 TCB 指针）".to_owned(),
         );
         return finalize_correlation(
             report,
@@ -842,9 +997,13 @@ pub fn correlate_fault_task(
         );
     }
 
-    warnings.push("未能将异常栈帧 PSP/SP 或 pxCurrentTCB 匹配到任何 FreeRTOS 任务".to_owned());
+    warnings.push("未能将异常栈帧 PSP/SP 或当前 TCB 匹配到任何 RTOS 任务".to_owned());
     RtosFaultCorrelation {
-        kernel: "freertos".to_owned(),
+        kernel: report.kernel.clone(),
+        rtos_kind: report
+            .rtos_kind
+            .clone()
+            .or_else(|| Some(report.kernel.clone())),
         detected: true,
         current_task_name,
         fault_task: None,
@@ -856,7 +1015,7 @@ pub fn correlate_fault_task(
 }
 
 fn finalize_correlation(
-    _report: &RtosReport,
+    report: &RtosReport,
     current_task_name: Option<String>,
     task: &RtosTask,
     method: &str,
@@ -878,7 +1037,11 @@ fn finalize_correlation(
         }
     }
     RtosFaultCorrelation {
-        kernel: "freertos".to_owned(),
+        kernel: report.kernel.clone(),
+        rtos_kind: report
+            .rtos_kind
+            .clone()
+            .or_else(|| Some(report.kernel.clone())),
         detected: true,
         current_task_name,
         fault_task: Some(RtosFaultTask::from(task)),

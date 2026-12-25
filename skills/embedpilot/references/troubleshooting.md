@@ -87,3 +87,18 @@
   - 生成 `<out>`（标准 ELF32 ARM `ET_CORE`）与 `<out>.json`（寄存器、`stop_id`、段列表与 FreeRTOS 任务栈摘要）。
   - 本机装有 `arm-none-eabi-gdb` 或 `gdb-multiarch` 时可离线打开：`<gdb> build/app.axf <out>`，再用 `info registers`、`x/64xw <stack_base>` 查看各任务栈。没有 GDB 时也可直接用 JSON manifest 中的 RTOS 栈地址 + `read-mem` 或 Python/ELF 工具检查 `.core` 内 `PT_LOAD` 字节。
   - 若 `core dump` 中途遇到目标被外部复位/运行导致 `MIXED_STOP_STATE`，本次不会写出损坏的混合 core，重新 `halt` 后再导出即可。
+
+## 11. RTX5 / ThreadX 任务感知与 RTT 扫描稳定性补充
+
+- **`rtos tasks` 的 `--rtos` 与 `rtos_kind`**：
+  - 默认 `--rtos auto` 按 FreeRTOS（`pxCurrentTCB` + `pxReadyTasksLists`）→ RTX5（`osRtxInfo` + DWARF）→ ThreadX（`_tx_thread_created_ptr`）顺序识别，命中后顶层返回 `rtos_kind`（`"freertos"` / `"rtx5"` / `"threadx"`）。
+  - 显式指定 `--rtos freertos|rtx5|threadx` 但 ELF 没有对应符号或 DWARF 结构体时，返回 `detected=false, task_count=0`（exit 0）并在 `warnings` 说明原因；非 RTOS 固件同样返回 `detected=false`。
+- **RTX5 栈水位为空（`stack_free_bytes=null`）**：
+  - RTX5 只有编译配置 `OS_STACK_WATERMARK=1`（对应运行时 `osRtxConfig.flags & osRtxConfigStackWatermark`）时才把栈填为 `0xCCCCCCCC`。未开启时 provider 返回 `method="cc_fill_disabled"` 与 `stack_free_bytes=null`，不伪造水位。
+  - 开启时扫描会跳过 `stack_mem[0]` 的 `0xE25A2EA5` 魔术字；若栈底魔术字被覆盖会附带 warning（`cc_fill_scan_no_magic*`），提示历史峰值已触达栈底或发生栈溢出。
+- **ThreadX `stack_free_bytes` 恒为 `null`**：
+  - ThreadX `tx_thread_create` 支持 `TX_DISABLE_STACK_FILLING` 关闭填充、或在 `TX_ENABLE_STACK_CHECKING` + `TX_ENABLE_RANDOM_NUMBER_STACK_FILLING` 下用随机字节填充，不存在跨配置恒定的默认水位字节。因此 provider 诚实返回 `stack_free_bytes=null`、`stack_high_watermark_method="unavailable_threadx_no_default_fill"`，并在 `stack_free_note` / `warnings` 说明。
+  - `stack_used_current_estimate_bytes`（= `stack_top - stack_pointer`）只反映当前被保存 SP 到栈顶的瞬时差值，不代表历史峰值；`tx_thread_stack_end` 在源码里是闭区间末字节（`start + size - 1`），provider 已按 `stack_base + stack_size` 换算为半开区间上界。
+- **J-Link GDB Server 运行态 RTT 自动扫描报 `E01` 或卡死**：
+  - 运行态自动扫描 RTT 控制块需要读取 RAM（可能触发 2048B 块读），在部分连接状态下 J-Link GDB Server 运行态块读可能返回 `E01` 或超时。
+  - 规避方法：先离线执行 `embedpilot symbol --elf <固件.axf> --name g_rtt_cb --json` 查到 RTT 控制块地址（本仓库自备例程导出符号名为 `g_rtt_cb`，SEGGER 原版固件可能为 `_SEGGER_RTT`），然后 `rtt read` / `rtt stream` / `rtt write` 显式带上 `--cb-address 0x<地址>` 跳过 RAM 扫描（实测刚在 `rtt write` 验证有效）。
