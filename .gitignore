@@ -16,3 +16,4 @@ scripts/m3-fixture/m3_fixture.bin
 /examples/rtos/*/build/
 /artifacts/
 examples/freertos-fixture/build/
+__pycache__/
