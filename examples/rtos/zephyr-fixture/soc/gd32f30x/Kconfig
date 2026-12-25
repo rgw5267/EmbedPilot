@@ -1,0 +1,12 @@
+if SOC_GD32F30X
+
+config USE_GD32_USART
+	default y
+
+config USE_GD32_GPIO
+	default y
+
+config USE_GD32_RCU
+	default y
+
+endif # SOC_GD32F30X
