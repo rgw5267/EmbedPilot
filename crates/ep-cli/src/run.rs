@@ -152,6 +152,12 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         return finish_value(label, res, json, stdout, stderr);
     }
 
+    // `setup` 是纯本地环境检查/配置，绝不连接或拉起 daemon。
+    if let Commands::Setup(args) = &cli.command {
+        let res = crate::setup::run_setup(args);
+        return finish_value("setup", res, json, stdout, stderr);
+    }
+
     // Offline commands never require the daemon or probe.
     match &cli.command {
         Commands::Svd(_) => {
@@ -556,6 +562,7 @@ fn execute(cli: Cli, stdout: &mut dyn Write, stderr: &mut dyn Write) -> i32 {
         | Commands::Svd(_)
         | Commands::Skill(_)
         | Commands::Pack(_)
+        | Commands::Setup(_)
         | Commands::Audit(_)
         | Commands::Web(_) => {
             unreachable!("handled above")
@@ -1872,6 +1879,57 @@ fn format_breakpoints(value: &Value) -> String {
 
 fn render_human(command: &str, value: &Value, out: &mut dyn Write) {
     match command {
+        "setup" => {
+            let mode = if value["dry_run"].as_bool().unwrap_or(true) {
+                "预览 dry-run（未做任何写入；加 --apply 才生效）"
+            } else {
+                "已执行 --apply"
+            };
+            let _ = writeln!(out, "EmbedPilot setup：{mode}");
+            let _ = writeln!(out, "  current_exe: {}", str_field(value, "current_exe"));
+            let _ = writeln!(out, "  exe_dir: {}", str_field(value, "exe_dir"));
+            let _ = writeln!(
+                out,
+                "  path_already_configured: {}",
+                value["path_already_configured"].as_bool().unwrap_or(false)
+            );
+            if let Some(actions) = value["actions"].as_array() {
+                for action in actions {
+                    let _ = writeln!(
+                        out,
+                        "  [{}] {}: {}",
+                        str_field(action, "status"),
+                        str_field(action, "kind"),
+                        str_field(action, "detail")
+                    );
+                }
+            }
+            if let Some(tools) = value["environment_tools"].as_object() {
+                let found = |k: &str| {
+                    tools
+                        .get(k)
+                        .and_then(|v| v["found"].as_bool())
+                        .unwrap_or(false)
+                };
+                let _ = writeln!(
+                    out,
+                    "  tools(found): jlink_gdb_server={} jlink_exe={} openocd={}",
+                    found("jlink_gdb_server"),
+                    found("jlink_exe"),
+                    found("openocd")
+                );
+            }
+            if let Some(hint) = value["svd_hint"].as_str() {
+                let _ = writeln!(out, "  提示: {hint}");
+            }
+            if let Some(warnings) = value["warnings"].as_array() {
+                for w in warnings {
+                    if let Some(text) = w.as_str() {
+                        let _ = writeln!(out, "  warning: {text}");
+                    }
+                }
+            }
+        }
         "doctor" => {
             let backend = &value["backend"];
             let target = &value["target"];

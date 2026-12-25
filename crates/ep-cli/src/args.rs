@@ -1327,6 +1327,10 @@ pub enum Commands {
     #[command(about = "EmbedPilot Skill 安装（编译期内嵌，纯本地文件操作）", long_about = SKILL_LONG)]
     Skill(SkillArgs),
 
+    /// 本机初始化辅助（默认 dry-run 预览；--apply 才写入用户 PATH / 安装 Skill，纯本地操作）
+    #[command(about = "本机初始化辅助（默认 dry-run 预览；--apply 才写入用户 PATH / 安装 Skill，纯本地操作）", long_about = SETUP_LONG)]
+    Setup(SetupArgs),
+
     /// CMSIS-Pack（.pack/解压目录）Flash 算法导入与本地缓存管理（纯本地文件操作，不走 daemon）
     #[command(about = "CMSIS-Pack Flash 算法导入与缓存查询（纯本地文件操作，不走 daemon）", long_about = PACK_LONG)]
     Pack(PackArgs),
@@ -1514,7 +1518,7 @@ const CORE_DUMP_LONG: &str = r#"用途：
 `arm-none-eabi-gdb <axf> <core>`（或 gdb-multiarch）验证。本命令本身绝不会自动启动 GDB 或连接真实硬件。
 
 示例：
-  embedpilot core dump --session sess-1 --elf crates/ep-target/tests/fixtures/rtos_fixture.axf --out D:\tmp\fault.core --json
+  embedpilot core dump --session sess-1 --elf crates/ep-target/tests/fixtures/rtos_fixture.axf --out out/fault.core --json
   embedpilot core dump --session sess-1 --address 0x20000000 --length 65536 --halt --json
 "#;
 
@@ -1952,6 +1956,29 @@ pub struct BreakClearArgs {
     pub address: u32,
 }
 
+#[derive(Args, Debug, Default, Clone)]
+pub struct SetupArgs {
+    /// 真正执行选中的写入动作（默认 dry-run 只读预览，不写注册表也不写磁盘 skills 目录）
+    #[arg(long)]
+    pub apply: bool,
+
+    /// 将 embedpilot.exe 所在目录加入用户级 HKCU\Environment\Path（与 --remove-from-path 互斥）
+    #[arg(long, conflicts_with = "remove_from_path")]
+    pub add_to_path: bool,
+
+    /// 从用户级 HKCU\Environment\Path 移除 embedpilot.exe 所在目录
+    #[arg(long)]
+    pub remove_from_path: bool,
+
+    /// 安装内嵌 Skill 到默认已存在的客户端 skills 目录（或用 --skill-dir 指定目录）
+    #[arg(long)]
+    pub install_skill: bool,
+
+    /// 自定义 skills 根目录（安装到 <DIR>/embedpilot/；指定此参数即视为安装 Skill）
+    #[arg(long, value_name = "DIR")]
+    pub skill_dir: Option<String>,
+}
+
 #[derive(Args, Debug)]
 pub struct SkillArgs {
     #[command(subcommand)]
@@ -1964,6 +1991,42 @@ pub enum SkillCommand {
     #[command(about = "安装 EmbedPilot Skill 到指定/检测到的客户端 skills 目录（M4 实现）", long_about = SKILL_INSTALL_LONG)]
     Install(SkillInstallArgs),
 }
+
+const SETUP_LONG: &str = r#"用途：
+  本机初始化辅助：检查 `embedpilot` 所在目录是否已加入用户 PATH，并将编译期内嵌的 Skill
+  安装到 AI 客户端 skills 目录。纯本地操作，不走 daemon、不打开探针 USB、不启动 GDB Server、不碰串口。
+
+默认安全模式（dry-run 只读预览）：
+  不加 `--apply` 时仅输出计划与当前状态（`dry_run=true, applied=false`），绝不修改注册表、绝不写入任何 skills 目录。
+  只有显式加 `--apply` 才会执行选中的写入动作（`dry_run=false, applied=true`）。
+
+参数约束：
+  --apply            真正执行选中的 --add-to-path / --remove-from-path / --install-skill（或 --skill-dir）动作。
+  --add-to-path      将 embedpilot.exe 所在目录追加到 HKCU\\Environment\\Path（仅用户级，不改 HKLM，无需管理员权限）。
+                     保留原有 `%VAR%` 字面量不展开（写入为 REG_EXPAND_SZ），按分号切分做大小写不敏感去重比对。
+                     写入后广播 WM_SETTINGCHANGE，但已打开的终端不会自动继承新 PATH，需新开终端。
+  --remove-from-path 从用户 PATH 移除 embedpilot.exe 所在目录（方便撤销；与 --add-to-path 互斥）。
+                     非 Windows 平台不修改 shell dotfile，返回 status="unsupported" 并给出 export PATH 提示（exit 0）。
+  --install-skill    安装内嵌 Skill：未指定 --skill-dir 时安装到已存在的 `~/.claude/skills`（当 ~/.claude 存在）
+                     及本机已存在的 `~/.gemini/skills`、`~/.codex/skills`、`~/.cursor/skills`；无任何默认目标时不乱建目录。
+  --skill-dir <DIR>  指定自定义 skills 根目录（安装到 `<DIR>/embedpilot/...`）；单独指定 `--skill-dir` 即视为请求安装 Skill。
+  裸运行 `embedpilot setup`（不带上述选项）：预览当前 exe 路径、PATH 是否已包含 exe 目录、建议的 Skill 安装目标、
+  本地工具二进制可用性摘要（仅查文件存在，不启动 GDB Server）与 SVD/Pack 使用提示（不做 SVD 自动绑定，需显式 `--svd`）。
+
+安全级别与退出码：
+  本地环境配置（L0 级只读预览 / 显式 `--apply` 本地写入；不访问目标硬件，不触碰真实会话）。
+  成功或预览 exit 0（非 Windows 的 PATH unsupported 提示同样 exit 0）；参数冲突/非法参数 exit 1；本地读写失败 exit 2。
+
+JSON 返回与退出码：
+  返回 `{ dry_run, applied, actions: [{ kind, status, detail, ... }], current_exe, exe_dir, path_already_configured, skill_targets, environment_tools, svd_hint, warnings }`。
+
+示例：
+  embedpilot setup --json
+  embedpilot setup --add-to-path --install-skill --json
+  embedpilot setup --apply --add-to-path --install-skill --json
+  embedpilot setup --apply --install-skill --skill-dir ./.claude/skills --json
+  embedpilot setup --remove-from-path --json
+"#;
 
 const PACK_LONG: &str = r#"用途：
   管理本地 CMSIS-Pack Flash 算法缓存：把厂商 DFP（如 GD32F30x_DFP-2.2.1.pack 或已解压目录）中的
@@ -1985,7 +2048,7 @@ JSON 返回与退出码：
 
 示例：
   embedpilot pack import GD32F30x_DFP-2.2.1.pack --target GD32F303VE --json
-  embedpilot pack import D:\packs\GD32F30x_DFP-2.2.1 --dir D:\cache\targets --json
+  embedpilot pack import ./packs/GD32F30x_DFP-2.2.1 --dir ./pack-cache/targets --json
   embedpilot pack list --json
 "#;
 
