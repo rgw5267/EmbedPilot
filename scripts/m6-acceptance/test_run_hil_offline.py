@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Offline unit tests for run_hil.py pure functions and JSON extractors."""
 
+import sys
 import unittest
 from pathlib import Path
 
-import run_hil
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import run_hil  # noqa: E402
 
 
 class RunHilOfflineTests(unittest.TestCase):
