@@ -103,6 +103,11 @@
   - 优先级取 `base.prio`（有符号 `int8`，**数值越小优先级越高**，负数协作优先级以原始字节值输出并在 warning 说明）。`state` 按 `base.thread_state` 位掩码映射（DEAD→terminated、SUSPENDED→suspended、PENDING→blocked、SLEEPING→sleeping、QUEUED→ready 等），当前 TCB 标 `running`，`state_raw` 保留原始位掩码。
   - 仅当内核开启 `CONFIG_INIT_STACKS=y`（且 `CONFIG_THREAD_STACK_INFO=y`，编译出 `z_impl_k_thread_stack_space_get`）时按 `0xAA` 填充扫描 `stack_free_bytes`（`aa_fill_scan`，与 `k_thread_stack_space_get` 一致），否则返回 `null` 并附 `stack_free_note`。
   - Zephyr 故障处理默认在 `arch_system_halt` 死循环中停住（不自动复位需 `CONFIG_REBOOT=n`）；HardFault/UsageFault 在 PSP 上会保留硬件异常帧，`diagnose` 通过校验 Thumb xPSR 定位真实硬件帧并做 `psp_in_task_stack` 匹配。
+  - Zephyr 已知现象（`CFSR=0` 与 `UNCLASSIFIED_FAULT`）：Zephyr 自己的 fault handler 在打印完原因后会执行 `SCB->CFSR |= SCB_CFSR_USGFAULTSR_Msk;`（Cortex-M 的 CFSR 是写 1 清零寄存器，`|=` 实际把这些故障状态位清掉了，见 Zephyr `arch/arm/core/cortex_m/fault.c`）。因此事后 `diagnose` 可能看到 `CFSR=0`、首选假设为 `UNCLASSIFIED_FAULT`（low），但仍会从 ICSR 正确判定 `active_fault=true`（summary 标注 UsageFault / HardFault 与异常号），并通过 `psp_handler_scan` 找到 PSP 上的硬件压栈帧把 `fault_location.stacked_pc` 精确定位到出错源码行、同时高置信给出 `fault_task`。解释结果时优先参考 `summary` 中的活动异常类型、`fault_location` 行号和 `rtos.fault_task`，不要把 `UNCLASSIFIED_FAULT(low)` 误读为“没有崩溃”。
+  - 例程串口行结束符：本仓库部分测试固件（如 Zephyr 例程）按 `
+` 分帧，发送命令若用仅 `
+` 未响应，改用 `serial write --data "PING
+"` 或 `--hex` 带 `0d0a`。
 - **RTX5 栈水位为空（`stack_free_bytes=null`）**：
   - RTX5 只有编译配置 `OS_STACK_WATERMARK=1`（对应运行时 `osRtxConfig.flags & osRtxConfigStackWatermark`）时才把栈填为 `0xCCCCCCCC`。未开启时 provider 返回 `method="cc_fill_disabled"` 与 `stack_free_bytes=null`，不伪造水位。
   - 开启时扫描会跳过 `stack_mem[0]` 的 `0xE25A2EA5` 魔术字；若栈底魔术字被覆盖会附带 warning（`cc_fill_scan_no_magic*`），提示历史峰值已触达栈底或发生栈溢出。
