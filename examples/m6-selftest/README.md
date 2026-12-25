@@ -20,7 +20,7 @@ This CMake + Ninja firmware project is an acceptance fixture for EmbedPilot M6 h
 Prerequisites:
 - CMake >= 3.20 (tested with 4.2.1) and Ninja in `PATH`.
 - Keil AC6 at `C:/Keil_v5/ARM/ARMCLANG` (override `-DARM_TOOLCHAIN_DIR=...` if elsewhere).
-- GD32F30x Firmware Library: set environment variable `GD32_SDK_DIR` or pass `-DSDK_DIR=<path>` (otherwise standard local `D:/Downloads/...` paths are auto-detected).
+- GD32F30x Firmware Library: pass `-DSDK_DIR=<path>` or set environment variable `GD32_SDK_DIR` (or `SDK_DIR`); CMake fails with a clear message if unset.
 
 Commands:
 

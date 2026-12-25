@@ -29,8 +29,8 @@ fn temp_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn real_pack_dir() -> PathBuf {
-    PathBuf::from(r"D:\Documents\Workspaces\EmPilot\assets\packs\GD32F30x_DFP-2.2.1")
+fn real_pack_dir(work: &std::path::Path) -> PathBuf {
+    ep_probe::test_pack::write_synthetic_pack_dir(work, env!("CARGO_MANIFEST_DIR"))
 }
 
 // ---------------------------------------------------------------------------
@@ -39,12 +39,9 @@ fn real_pack_dir() -> PathBuf {
 
 #[test]
 fn probers_resolves_target_from_pack_cache_without_yaml_env_or_usb_open() {
-    let src = real_pack_dir();
-    if !src.is_dir() {
-        return;
-    }
     let work = temp_dir("probers-cache");
     let cache = work.join("targets");
+    let src = real_pack_dir(&work);
     ep_probe::import_pack(&src, Some("GD32F303VE"), Some(&cache)).unwrap();
 
     // 构造 ProbeRsConfig：不设 target_yaml_path（且不依赖 EMBEDPILOT_PROBE_RS_TARGET_YAML），只给临时缓存目录。

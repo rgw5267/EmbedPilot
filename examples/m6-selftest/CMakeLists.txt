@@ -8,17 +8,8 @@ project(m6_selftest LANGUAGES C ASM)
 set(_sdk_default "")
 if(DEFINED ENV{GD32_SDK_DIR} AND NOT "$ENV{GD32_SDK_DIR}" STREQUAL "")
     set(_sdk_default "$ENV{GD32_SDK_DIR}")
-else()
-    set(_sdk_candidates
-        "D:/Downloads/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library"
-        "D:/Downloads/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library_V3.0.4/GD32F30x_Firmware_Library"
-    )
-    foreach(_cand IN LISTS _sdk_candidates)
-        if(EXISTS "${_cand}/Firmware/CMSIS/GD/GD32F30x/Include/gd32f30x.h")
-            set(_sdk_default "${_cand}")
-            break()
-        endif()
-    endforeach()
+elseif(DEFINED ENV{SDK_DIR} AND NOT "$ENV{SDK_DIR}" STREQUAL "")
+    set(_sdk_default "$ENV{SDK_DIR}")
 endif()
 
 set(SDK_DIR "${_sdk_default}" CACHE PATH "GD32F30x Firmware Library root directory")

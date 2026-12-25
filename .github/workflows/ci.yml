@@ -6,8 +6,8 @@ on:
 
 jobs:
   quality:
-    name: fmt + clippy + test
-    runs-on: ubuntu-latest
+    name: windows-latest fmt + clippy + test + offline pkg
+    runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -17,5 +17,11 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Tests (FakeBackend, no hardware)
+      - name: Tests (offline FakeBackend, no hardware)
         run: cargo test --workspace
+      - name: Build debug CLI for package tests
+        run: cargo build --bin embedpilot
+      - name: Python offline unit tests
+        run: python -m unittest
+      - name: Release zip packaging smoke (debug, skip-build)
+        run: python scripts/package_release.py --skip-build --profile debug --out-dir target/pkg-smoke

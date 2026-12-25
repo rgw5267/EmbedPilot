@@ -3,7 +3,7 @@ param(
     [string]$KernelRoot = "",
     [string]$SdkDir = $env:N32_SDK_DIR,
     [string]$BuildDir = (Join-Path $PSScriptRoot "build"),
-    [string]$KeilRoot = "C:\Keil_v5\ARM\ARMCLANG\bin"
+    [string]$KeilRoot = $(if ($env:KEIL_ROOT) { $env:KEIL_ROOT } else { "C:\Keil_v5\ARM\ARMCLANG\bin" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -28,13 +28,9 @@ if (-not (Test-Path (Join-Path $KernelDir "common\inc\tx_api.h"))) {
 }
 $KernelDir = (Resolve-Path $KernelDir).Path
 
+if ([string]::IsNullOrWhiteSpace($SdkDir)) { $SdkDir = $env:SDK_DIR }
 if ([string]::IsNullOrWhiteSpace($SdkDir) -or -not (Test-Path (Join-Path $SdkDir "firmware\CMSIS\device\n32g45x.h"))) {
-    $defaultSdk = "D:\Downloads\Nations.N32G45x_Library.2.6.0\Nations.N32G45x_Library.2.6.0"
-    if (Test-Path (Join-Path $defaultSdk "firmware\CMSIS\device\n32g45x.h")) {
-        $SdkDir = $defaultSdk
-    } else {
-        throw "N32G45x SDK not found; pass -SdkDir or set N32_SDK_DIR"
-    }
+    throw "N32G45x SDK not found; pass -SdkDir or set N32_SDK_DIR (or SDK_DIR)"
 }
 $SdkDir = (Resolve-Path $SdkDir).Path
 

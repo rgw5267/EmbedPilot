@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$KeilRoot = "C:\Keil_v5\ARM\ARMCLANG\bin",
+    [string]$KeilRoot = $(if ($env:KEIL_ROOT) { $env:KEIL_ROOT } else { "C:\Keil_v5\ARM\ARMCLANG\bin" }),
     [string]$SdkDir = "",
     [string]$OutDir = "crates\ep-target\tests\fixtures"
 )
@@ -12,19 +12,11 @@ New-Item -ItemType Directory -Force -Path $build | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $root $OutDir) | Out-Null
 
 if ([string]::IsNullOrWhiteSpace($SdkDir)) {
-    $candidate = "D:\Downloads\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library"
-    if (Test-Path (Join-Path $candidate "Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h")) {
-        $SdkDir = $candidate
-    } else {
-        $hit = Get-ChildItem "D:\Downloads\GD32F30x_Firmware_Library_V3.0.4" -Recurse -Filter "gd32f30x.h" -ErrorAction SilentlyContinue | Select-Object -First 1
-        if ($null -eq $hit) { throw "找不到 GD32F30x SDK gd32f30x.h，请通过 -SdkDir 指定 SDK 根目录" }
-        $SdkDir = $hit.Directory.Parent.Parent.Parent.Parent.FullName
-        if (Test-Path (Join-Path $SdkDir "Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h")) {
-            # $SdkDir already includes ...\GD32F30x_Firmware_Library
-        } else {
-            $SdkDir = Split-Path -Parent $hit.Directory.Parent.Parent.Parent.Parent.FullName
-        }
-    }
+    if (-not [string]::IsNullOrWhiteSpace($env:GD32_SDK_DIR)) { $SdkDir = $env:GD32_SDK_DIR }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:SDK_DIR)) { $SdkDir = $env:SDK_DIR }
+}
+if ([string]::IsNullOrWhiteSpace($SdkDir)) {
+    throw "找不到 GD32F30x SDK gd32f30x.h，请通过 -SdkDir 或环境变量 GD32_SDK_DIR（或 SDK_DIR）指定 SDK 根目录"
 }
 if (-not (Test-Path (Join-Path $SdkDir "Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h"))) {
     throw "SDK 路径无效（找不到 Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h）：$SdkDir"

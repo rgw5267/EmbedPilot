@@ -48,7 +48,7 @@ All fixtures export `g_sensor_count` and implement `PING` / `LOWSTACK` / `CRASH`
     `gd32f403_rcu.c`'s `rcu_clock_freq_get()` computes exact 120/60 MHz buses — **exact 115200 baud** on USART0.
   - `boards/gd/gd32f303ve_fixture/`: custom HWMv2 board including `gd/gd32f403/gd32f403zet6.dtsi` and overriding
     SRAM to 64 KiB (`0x20000000..0x20010000`, matching owner `gd32f303ve_led120.sct` and existing FreeRTOS fixture MSP `0x20010000`), USART0 on PA9/PA10 with `slew-rate = "max-speed-50mhz"`, and `current-speed = <115200>`.
-  - Toolchain: local xPack GNU Arm Embedded Toolchain (`D:\dev-tools\arm-gcc\xpack-arm-none-eabi-gcc-15.2.1-1.1`) via `gnuarmemb` and `cmake -G Ninja`.
+  - Toolchain: xPack GNU Arm Embedded Toolchain passed via `-ToolchainDir` or environment variable `GNUARMEMB_TOOLCHAIN_PATH` (`gnuarmemb` variant, `cmake -G Ninja`).
   - Python environment: venv outside repo (`%LOCALAPPDATA%\EmbedPilot\zephyr-venv`) with Zephyr `requirements-base.txt` + `jsonschema`; Zephyr's bundled `scripts/dts/python-devicetree/src` is added via `.pth` (PyPI's `devicetree` package is unrelated).
 
 ## Fetching kernels
