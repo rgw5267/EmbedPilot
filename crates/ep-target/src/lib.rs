@@ -32,8 +32,8 @@ pub use pack::{
     FlashAlgorithmRef, PdscIndex, PdscMemory,
 };
 pub use rtos::{
-    correlate_fault_task, FreeRtosProvider, RtosFaultCorrelation, RtosFaultTask, RtosProvider,
-    RtosReport, RtosTask,
+    correlate_fault_task, snapshot_rtos, FreeRtosProvider, RtosFaultCorrelation, RtosFaultTask,
+    RtosFilter, RtosKind, RtosProvider, RtosReport, RtosTask, Rtx5Provider, ThreadXProvider,
 };
 pub use svd::{
     decode_register, find_peripheral, find_register, list_peripherals, load_svd_file,
