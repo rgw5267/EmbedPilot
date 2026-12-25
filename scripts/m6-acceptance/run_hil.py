@@ -815,8 +815,6 @@ class HilRunner:
 
             cmd_str = getattr(self.args, "selftest_command", "SELFTEST") or "SELFTEST"
             pass_re = getattr(self.args, "pass_regex", None) or "SELFTEST PASS value=100"
-            cmd_str = getattr(self.args, "selftest_command", "SELFTEST") or "SELFTEST"
-            pass_re = getattr(self.args, "pass_regex", None) or "SELFTEST PASS value=100"
             rc, j_sw = self.run_cli(
                 [
                     "serial",
