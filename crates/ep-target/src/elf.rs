@@ -714,6 +714,22 @@ impl LoadedElf {
         resolve_dwarf_member_path_offset(&dw.dwarf, candidate_names, member_path)
     }
 
+    /// Resolve enum constant value (e.g. `RT_Object_Info_Thread`) from DWARF enumerators.
+    pub fn enum_variant_value(&self, enum_name: &str, variant_name: &str) -> Option<i64> {
+        let dw = self.dwarf.as_ref().filter(|d| d.has_debug_info)?;
+        resolve_dwarf_enum_variant(&dw.dwarf, enum_name, variant_name)
+    }
+
+    /// Resolve a struct member's type shape (DW_TAG of unqualified type + inline array byte length).
+    pub fn struct_member_type_shape(
+        &self,
+        candidate_names: &[&str],
+        member_path: &str,
+    ) -> Option<(gimli::DwTag, Option<u32>)> {
+        let dw = self.dwarf.as_ref().filter(|d| d.has_debug_info)?;
+        resolve_dwarf_member_type_shape(&dw.dwarf, candidate_names, member_path)
+    }
+
     /// ELF `e_flags` value from the ELF header (0 if unavailable).
     pub fn elf_flags(&self) -> u32 {
         self.elf_flags
@@ -1947,12 +1963,175 @@ fn collect_direct_members(
     out
 }
 
+type AnonMemberTypeRef = (u32, (gimli::Unit<Reader>, gimli::UnitOffset<usize>));
+
 fn member_path_offset_from_struct(
     dwarf: &gimli::Dwarf<Reader>,
     unit: &gimli::Unit<Reader>,
     struct_off: gimli::UnitOffset<usize>,
     member_path: &str,
 ) -> Option<u32> {
+    member_path_offset_inner(dwarf, unit, struct_off, member_path, 0)
+}
+
+fn member_path_offset_inner(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    struct_off: gimli::UnitOffset<usize>,
+    member_path: &str,
+    depth_guard: u32,
+) -> Option<u32> {
+    if depth_guard > 16 {
+        return None;
+    }
+    let mut segs = member_path.split('.');
+    let first = segs.next()?;
+    let rest: Vec<&str> = segs.collect();
+    let mut entries = unit.entries();
+    let mut depth: i32 = 0;
+    let mut inside = false;
+    let mut target_depth: i32 = 0;
+    let mut anon_candidates: Vec<AnonMemberTypeRef> = Vec::new();
+    while let Ok(Some((delta, e))) = entries.next_dfs() {
+        depth = (depth + delta as i32).max(0);
+        if !inside {
+            if e.offset() == struct_off {
+                inside = true;
+                target_depth = depth;
+            }
+            continue;
+        }
+        if depth <= target_depth {
+            break;
+        }
+        if depth == target_depth + 1 && e.tag() == gimli::DW_TAG_member {
+            let mname = die_name(dwarf, unit, e);
+            if mname.as_deref() == Some(first) {
+                let moff = member_loc_offset(e, unit).unwrap_or(0);
+                if rest.is_empty() {
+                    return Some(moff);
+                }
+                let attr = e.attr_value(gimli::DW_AT_type).ok().flatten()?;
+                let tref = attr_to_type_ref(attr, unit)?;
+                let (tu, toff) = unwrap_qualifiers(dwarf, unit, &tref)?;
+                let sub =
+                    member_path_offset_inner(dwarf, &tu, toff, &rest.join("."), depth_guard + 1)?;
+                return Some(moff.saturating_add(sub));
+            }
+            // Transparently descend into anonymous struct/union members (e.g. Zephyr
+            // `struct { int8_t prio; uint8_t sched_locked; }` inside `_thread_base`).
+            if mname.is_none() {
+                let moff = member_loc_offset(e, unit).unwrap_or(0);
+                if let Some(attr) = e.attr_value(gimli::DW_AT_type).ok().flatten() {
+                    if let Some(tref) = attr_to_type_ref(attr, unit) {
+                        if let Some(resolved) = unwrap_qualifiers(dwarf, unit, &tref) {
+                            anon_candidates.push((moff, resolved));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for (moff, (tu, toff)) in anon_candidates {
+        if let Some(sub) = member_path_offset_inner(dwarf, &tu, toff, member_path, depth_guard + 1)
+        {
+            return Some(moff.saturating_add(sub));
+        }
+    }
+    None
+}
+
+fn resolve_dwarf_enum_variant(
+    dwarf: &gimli::Dwarf<Reader>,
+    enum_name: &str,
+    variant_name: &str,
+) -> Option<i64> {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let mut entries = unit.entries();
+        let mut depth: i32 = 0;
+        let mut inside_target = false;
+        let mut target_depth: i32 = 0;
+        while let Ok(Some((delta, e))) = entries.next_dfs() {
+            depth = (depth + delta as i32).max(0);
+            if inside_target {
+                if depth <= target_depth {
+                    inside_target = false;
+                } else if depth == target_depth + 1
+                    && e.tag() == gimli::DW_TAG_enumerator
+                    && die_name(dwarf, &unit, e).as_deref() == Some(variant_name)
+                {
+                    if let Ok(Some(val)) = e.attr_value(gimli::DW_AT_const_value) {
+                        if let Some(v) = attr_value_i64(val) {
+                            return Some(v);
+                        }
+                    }
+                }
+            }
+            if e.tag() == gimli::DW_TAG_enumeration_type
+                && die_name(dwarf, &unit, e).as_deref() == Some(enum_name)
+            {
+                inside_target = true;
+                target_depth = depth;
+            }
+        }
+    }
+    None
+}
+
+fn attr_value_i64(attr: gimli::AttributeValue<Reader>) -> Option<i64> {
+    match attr {
+        gimli::AttributeValue::Udata(v) => i64::try_from(v).ok(),
+        gimli::AttributeValue::Sdata(v) => Some(v),
+        gimli::AttributeValue::Data1(v) => Some(i64::from(v)),
+        gimli::AttributeValue::Data2(v) => Some(i64::from(v)),
+        gimli::AttributeValue::Data4(v) => Some(i64::from(v)),
+        gimli::AttributeValue::Data8(v) => i64::try_from(v).ok(),
+        _ => None,
+    }
+}
+
+fn resolve_dwarf_member_type_shape(
+    dwarf: &gimli::Dwarf<Reader>,
+    candidate_names: &[&str],
+    member_path: &str,
+) -> Option<(gimli::DwTag, Option<u32>)> {
+    let mut units = dwarf.units();
+    while let Ok(Some(header)) = units.next() {
+        let Ok(unit) = dwarf.unit(header) else {
+            continue;
+        };
+        let mut entries = unit.entries();
+        while let Ok(Some((_, e))) = entries.next_dfs() {
+            if e.tag() != gimli::DW_TAG_typedef && e.tag() != gimli::DW_TAG_structure_type {
+                continue;
+            }
+            let Some(name) = die_name(dwarf, &unit, e) else {
+                continue;
+            };
+            if !candidate_names.contains(&name.as_str()) {
+                continue;
+            }
+            let Some(so) = unwrap_to_struct_offset(dwarf, &unit, e.offset()) else {
+                continue;
+            };
+            if let Some(shape) = member_type_shape_from_struct(dwarf, &unit, so, member_path) {
+                return Some(shape);
+            }
+        }
+    }
+    None
+}
+
+fn member_type_shape_from_struct(
+    dwarf: &gimli::Dwarf<Reader>,
+    unit: &gimli::Unit<Reader>,
+    struct_off: gimli::UnitOffset<usize>,
+    member_path: &str,
+) -> Option<(gimli::DwTag, Option<u32>)> {
     let mut segs = member_path.split('.');
     let first = segs.next()?;
     let rest: Vec<&str> = segs.collect();
@@ -1976,15 +2155,45 @@ fn member_path_offset_from_struct(
             && e.tag() == gimli::DW_TAG_member
             && die_name(dwarf, unit, e).as_deref() == Some(first)
         {
-            let moff = member_loc_offset(e, unit).unwrap_or(0);
             if rest.is_empty() {
-                return Some(moff);
+                let attr = e.attr_value(gimli::DW_AT_type).ok().flatten()?;
+                let tref = attr_to_type_ref(attr, unit)?;
+                let (tu, toff) = unwrap_qualifiers(dwarf, unit, &tref)?;
+                let tdie = tu.entry(toff).ok()?;
+                let tag = tdie.tag();
+                let mut arr_len = None;
+                if tag == gimli::DW_TAG_array_type {
+                    let mut es = tu.entries();
+                    let mut d: i32 = 0;
+                    let mut inside_arr = false;
+                    let mut arr_depth = 0;
+                    while let Ok(Some((delta, child))) = es.next_dfs() {
+                        d = (d + delta as i32).max(0);
+                        if !inside_arr {
+                            if child.offset() == toff {
+                                inside_arr = true;
+                                arr_depth = d;
+                            }
+                            continue;
+                        }
+                        if d <= arr_depth {
+                            break;
+                        }
+                        if d == arr_depth + 1 && child.tag() == gimli::DW_TAG_subrange_type {
+                            arr_len = attr_u64(child, gimli::DW_AT_upper_bound)
+                                .and_then(|ub| ub.checked_add(1))
+                                .or_else(|| attr_u64(child, gimli::DW_AT_count))
+                                .and_then(|n| u32::try_from(n).ok());
+                            break;
+                        }
+                    }
+                }
+                return Some((tag, arr_len));
             }
             let attr = e.attr_value(gimli::DW_AT_type).ok().flatten()?;
             let tref = attr_to_type_ref(attr, unit)?;
             let (tu, toff) = unwrap_qualifiers(dwarf, unit, &tref)?;
-            let sub = member_path_offset_from_struct(dwarf, &tu, toff, &rest.join("."))?;
-            return Some(moff.saturating_add(sub));
+            return member_type_shape_from_struct(dwarf, &tu, toff, &rest.join("."));
         }
     }
     None
@@ -3999,5 +4208,47 @@ mod tests {
             .symbols
             .iter()
             .any(|s| s.name == "g_boot_config" && s.kind == SymbolKind::Variable));
+    }
+
+    #[test]
+    fn enum_variant_and_type_shape_resolve_rtos_dwarf_metadata() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let rt_elf = load_elf_file(&dir.join("rtthread_fixture.axf")).unwrap();
+
+        assert_eq!(
+            rt_elf.enum_variant_value("rt_object_class_type", "RT_Object_Class_Thread"),
+            Some(1)
+        );
+        assert_eq!(
+            rt_elf.enum_variant_value("rt_object_class_type", "RT_Object_Class_Mutex"),
+            Some(3)
+        );
+        assert_eq!(
+            rt_elf.enum_variant_value("rt_object_class_type", "No_Such_Variant"),
+            None
+        );
+        assert_eq!(rt_elf.enum_variant_value("No_Such_Enum", "X"), None);
+
+        let name_shape = rt_elf.struct_member_type_shape(&["rt_object"], "name");
+        assert_eq!(name_shape, Some((gimli::DW_TAG_array_type, Some(32))));
+        assert_eq!(rt_elf.struct_member_type_shape(&[], "name"), None);
+        assert_eq!(
+            rt_elf.struct_member_type_shape(&["rt_object"], "missing"),
+            None
+        );
+
+        let zp_elf = load_elf_file(&dir.join("zephyr_fixture.axf")).unwrap();
+        let prio_via_path =
+            zp_elf.struct_member_offset(&["struct k_thread", "k_thread"], "base.prio");
+        assert!(prio_via_path.is_some());
+        let long_missing = vec!["missing"; 24].join(".");
+        assert!(zp_elf
+            .struct_member_offset(&["struct k_thread"], &long_missing)
+            .is_none());
+        let long_existing_root = format!("base.{}", vec!["prio"; 24].join("."));
+        assert_eq!(
+            zp_elf.struct_member_offset(&["struct k_thread", "k_thread"], &long_existing_root),
+            None
+        );
     }
 }

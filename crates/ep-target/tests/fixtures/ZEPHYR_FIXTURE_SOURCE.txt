@@ -1,0 +1,10 @@
+﻿Fixture: zephyr_fixture (Zephyr v4.1.0 on out-of-tree GD32F303VE board/SoC)
+Zephyr tag: v4.1.0 (annotated tag object d46356ab689e70ade5c08da19381b8e6655968cc -> peeled commit 7823374e872145b5bd018bfe447839eb36042611)
+Zephyr license: Apache-2.0
+Modules (not vendored in repo):
+  - cmsis: https://gitee.com/zephyr-rtos/cmsis.git commit d1b8b20b6278615b00e136374540eb1c00dcabe7 (Apache-2.0)
+  - hal_gigadevice: https://gitee.com/zephyr-rtos/hal_gigadevice.git commit 2994b7dde8b0b0fa9b9c0ccb13474b6a486cddc3 (BSD-3-Clause / GigaDevice)
+Toolchain: xPack GNU Arm Embedded Toolchain (arm-none-eabi-gcc.exe (xPack GNU Arm Embedded GCC x86_64) 15.2.1 20251203) via ZEPHYR_TOOLCHAIN_VARIANT=gnuarmemb, cmake -G Ninja
+Clock/Board scheme: out-of-tree SoC gd32f30x (IRC8M/2=4MHz -> PLL x16 = 64MHz, APB1=32MHz, APB2=64MHz (PLLMF=14, avoids GD32F30x bit27 vs GD32F403 bit29 PLLMF_4 mismatch)); USART0 PA9/PA10 115200 8N1 (COM6); SRAM 64KiB (0x20000000..0x20010000) per owner linker.
+Build command: powershell -ExecutionPolicy Bypass -File examples/rtos/zephyr-fixture/build.ps1
+Verified binary header: initial MSP=0x20001B20, Reset=0x08002EF1

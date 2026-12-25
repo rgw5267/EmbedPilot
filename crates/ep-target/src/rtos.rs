@@ -14,10 +14,14 @@ use ep_core::{Confidence, ErrorInfo};
 use crate::elf::{DwarfStructLayout, LoadedElf};
 use crate::fault::ExceptionFrameInfo;
 
+pub mod rtthread;
 pub mod rtx5;
 pub mod threadx;
+pub mod zephyr;
+pub use rtthread::RtThreadProvider;
 pub use rtx5::Rtx5Provider;
 pub use threadx::ThreadXProvider;
+pub use zephyr::ZephyrProvider;
 
 const DEFAULT_SRAM_BASE: u32 = 0x2000_0000;
 const DEFAULT_SRAM_SIZE: u32 = 0x0001_0000; // 64 KiB
@@ -37,6 +41,10 @@ pub enum RtosKind {
     Rtx5,
     #[serde(rename = "threadx")]
     ThreadX,
+    #[serde(rename = "rtthread")]
+    RtThread,
+    #[serde(rename = "zephyr")]
+    Zephyr,
 }
 
 impl RtosKind {
@@ -45,6 +53,8 @@ impl RtosKind {
             Self::Freertos => "freertos",
             Self::Rtx5 => "rtx5",
             Self::ThreadX => "threadx",
+            Self::RtThread => "rtthread",
+            Self::Zephyr => "zephyr",
         }
     }
 }
@@ -55,7 +65,7 @@ impl std::fmt::Display for RtosKind {
     }
 }
 
-/// Selector for `--rtos <auto|freertos|rtx5|threadx>` (defaults to `Auto`).
+/// Selector for `--rtos <auto|freertos|rtx5|threadx|rtthread|zephyr>` (defaults to `Auto`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum RtosFilter {
     #[default]
@@ -63,6 +73,8 @@ pub enum RtosFilter {
     Freertos,
     Rtx5,
     ThreadX,
+    RtThread,
+    Zephyr,
 }
 
 impl RtosFilter {
@@ -72,6 +84,8 @@ impl RtosFilter {
             Self::Freertos => "freertos",
             Self::Rtx5 => "rtx5",
             Self::ThreadX => "threadx",
+            Self::RtThread => "rtthread",
+            Self::Zephyr => "zephyr",
         }
     }
 
@@ -81,6 +95,8 @@ impl RtosFilter {
             Self::Freertos => Some(RtosKind::Freertos),
             Self::Rtx5 => Some(RtosKind::Rtx5),
             Self::ThreadX => Some(RtosKind::ThreadX),
+            Self::RtThread => Some(RtosKind::RtThread),
+            Self::Zephyr => Some(RtosKind::Zephyr),
         }
     }
 }
@@ -94,8 +110,10 @@ impl FromStr for RtosFilter {
             "freertos" => Ok(Self::Freertos),
             "rtx5" => Ok(Self::Rtx5),
             "threadx" => Ok(Self::ThreadX),
+            "rtthread" => Ok(Self::RtThread),
+            "zephyr" => Ok(Self::Zephyr),
             other => Err(format!(
-                "不支持的 --rtos 值 `{other}`（可选 auto / freertos / rtx5 / threadx）"
+                "不支持的 --rtos 值 `{other}`（可选 auto / freertos / rtx5 / threadx / rtthread / zephyr）"
             )),
         }
     }
@@ -123,14 +141,33 @@ pub fn snapshot_rtos(
             if tx.detect(elf) {
                 return tx.snapshot(elf, read_mem);
             }
+            let rt = RtThreadProvider { ram_base, ram_size };
+            if rt.detect(elf) {
+                return rt.snapshot(elf, read_mem);
+            }
+            let zep = ZephyrProvider { ram_base, ram_size };
+            // Also run Zephyr snapshot directly if _kernel symbol exists (to surface THREAD_MONITOR hint).
+            if zep.detect(elf) || elf.find_symbol("_kernel").is_some() {
+                let r = zep.snapshot(elf, read_mem)?;
+                if r.detected {
+                    return Ok(r);
+                }
+                if elf.find_symbol("_kernel").is_some()
+                    && r.warnings.iter().any(|w| w.contains("THREAD_MONITOR"))
+                {
+                    return Ok(r);
+                }
+            }
             Ok(RtosReport::not_detected(
                 "auto",
-                vec!["未检测到受支持的 RTOS 内核符号（FreeRTOS pxCurrentTCB/pxReadyTasksLists、RTX5 osRtxInfo、ThreadX _tx_thread_created_ptr）".to_owned()],
+                vec!["未检测到受支持的 RTOS 内核符号（FreeRTOS pxCurrentTCB/pxReadyTasksLists、RTX5 osRtxInfo、ThreadX _tx_thread_created_ptr、RT-Thread _object_container/rt_thread_init、Zephyr _kernel）".to_owned()],
             ))
         }
         RtosFilter::Freertos => FreeRtosProvider { ram_base, ram_size }.snapshot(elf, read_mem),
         RtosFilter::Rtx5 => Rtx5Provider { ram_base, ram_size }.snapshot(elf, read_mem),
         RtosFilter::ThreadX => ThreadXProvider { ram_base, ram_size }.snapshot(elf, read_mem),
+        RtosFilter::RtThread => RtThreadProvider { ram_base, ram_size }.snapshot(elf, read_mem),
+        RtosFilter::Zephyr => ZephyrProvider { ram_base, ram_size }.snapshot(elf, read_mem),
     }
 }
 
@@ -936,7 +973,8 @@ pub fn correlate_fault_task(
     let psp = frame.map(|f| f.psp).filter(|&p| p != 0);
     let uses_psp = frame
         .and_then(|f| f.exc_return)
-        .is_some_and(|lr| crate::fault::is_exc_return(lr) && ((lr >> 2) & 1) != 0);
+        .is_some_and(|lr| crate::fault::is_exc_return(lr) && ((lr >> 2) & 1) != 0)
+        || frame.is_some_and(|f| f.frame_source == "psp_handler_scan");
 
     let in_stack = |t: &RtosTask, addr: u32| -> bool {
         let top = t
