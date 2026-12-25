@@ -272,6 +272,25 @@ fn probe_frame_has_thumb_xpsr(
     false
 }
 
+/// Stricter frame check for stack probing: Thumb xPSR plus a stacked PC in Flash
+/// (`0x0800_0000..0x1000_0000` ignoring Thumb LSB), so `0xA5A5A5A5` fill (which has
+/// both xPSR bit24=1 and PC bit0=1) and RAM pointers are never mistaken for a frame.
+fn probe_basic_frame_with_flash_pc(
+    read_memory: &mut dyn FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
+    candidate_sp: u32,
+) -> bool {
+    if !probe_frame_has_thumb_xpsr(read_memory, candidate_sp) {
+        return false;
+    }
+    if let Ok(pc_buf) = read_memory(candidate_sp.saturating_add(24), 4) {
+        if pc_buf.len() >= 4 {
+            let pc = u32::from_le_bytes([pc_buf[0], pc_buf[1], pc_buf[2], pc_buf[3]]);
+            return (0x0800_0000..0x1000_0000).contains(&(pc & !1));
+        }
+    }
+    false
+}
+
 fn read_exception_frame(
     registers: &CoreRegisters,
     read_memory: &mut dyn FnMut(u32, usize) -> Result<Vec<u8>, ErrorInfo>,
@@ -350,13 +369,70 @@ fn read_exception_frame(
             )
         }
     } else if in_handler && exception_is_fault(exception_number) {
-        let base = registers.msp.max(registers.sp);
-        warnings.push(format!(
-            "EXC_RETURN_MISSING: LR=0x{lr:08X} 不是严格 EXC_RETURN，按当前 handler SP 启发式定位异常栈帧"
-        ));
-        (base, "handler_sp_heuristic", "basic", 0u32, 32usize)
+        // Handlers that call C functions (e.g. RT-Thread HardFault_Handler -> rt_hw_hard_fault_exception)
+        // run on MSP and overwrite LR with a normal return address, while the hardware exception
+        // frame remains on PSP (above handler-saved context). Probe PSP upward first.
+        let mut psp_found: Option<u32> = None;
+        if registers.psp >= ram_base
+            && (u64::from(registers.psp) < ram_end)
+            && registers.psp % 4 == 0
+        {
+            let mut d = 0u32;
+            while d <= 256 {
+                let cand = registers.psp.saturating_add(d);
+                if probe_basic_frame_with_flash_pc(read_memory, cand) {
+                    psp_found = Some(cand);
+                    break;
+                }
+                d += 4;
+            }
+        }
+        if let Some(fb) = psp_found {
+            warnings.push(format!(
+                "EXC_RETURN_OVERWRITTEN: LR=0x{lr:08X} 已被 handler 子调用覆盖，已在 PSP+0x{:X} (0x{fb:08X}) 定位硬件异常帧",
+                fb - registers.psp
+            ));
+            (fb, "psp_handler_scan", "basic", 0u32, 32usize)
+        } else {
+            let base = registers.msp.max(registers.sp);
+            warnings.push(format!(
+                "EXC_RETURN_MISSING: LR=0x{lr:08X} 不是严格 EXC_RETURN，按当前 handler SP 启发式定位异常栈帧"
+            ));
+            (base, "handler_sp_heuristic", "basic", 0u32, 32usize)
+        }
     } else {
         return None;
+    };
+
+    // Fault handlers (e.g. RT-Thread HardFault_Handler, some RTOS wrappers) may push extra
+    // callee/EXC_RETURN context onto PSP below the hardware exception frame. When the expected
+    // slot lacks a Thumb xPSR, probe a bounded window upward to find the real hardware frame.
+    let (base, basic_offset, total_size, frame_type, source) = if strict_exc {
+        let expected_sp = base.saturating_add(basic_offset);
+        if probe_basic_frame_with_flash_pc(read_memory, expected_sp) {
+            (base, basic_offset, total_size, frame_type, source)
+        } else {
+            let mut found = None;
+            let mut delta = basic_offset.saturating_add(8);
+            while delta <= basic_offset.saturating_add(256) {
+                let cand = base.saturating_add(delta);
+                if probe_basic_frame_with_flash_pc(read_memory, cand) {
+                    found = Some((delta, base.saturating_add(delta)));
+                    break;
+                }
+                delta += 4;
+            }
+            if let Some((delta, cand_base)) = found {
+                warnings.push(format!(
+                    "handler_stack_frame_offset_adjusted: 期望异常帧 @0x{expected_sp:08X} 无有效 Thumb xPSR，已在 PSP/MSP+{delta} (0x{cand_base:08X}) 定位真实硬件异常帧（handler 在栈上保存了额外上下文）"
+                ));
+                (cand_base, 0u32, 32usize, "basic", source)
+            } else {
+                (base, basic_offset, total_size, frame_type, source)
+            }
+        }
+    } else {
+        (base, basic_offset, total_size, frame_type, source)
     };
 
     let sp_in_ram = u64::from(base) >= u64::from(ram_base) && u64::from(base) < ram_end;

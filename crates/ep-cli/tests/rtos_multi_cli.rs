@@ -75,6 +75,10 @@ fn cli_rtos_flag_help_and_non_rtos_isolated_pipe() {
         help_txt.contains("threadx") && help_txt.contains("stack_free_bytes"),
         "help missing threadx/stack_free_bytes details: {help_txt}"
     );
+    assert!(
+        help_txt.contains("rtthread") && help_txt.contains("zephyr"),
+        "help missing rtthread/zephyr details: {help_txt}"
+    );
 
     // Invalid --rtos value rejected by clap (exit 2 usage error from clap before RPC or mapped cleanly)
     let bad = Command::new(env!("CARGO_BIN_EXE_embedpilot"))
@@ -109,6 +113,36 @@ fn cli_rtos_flag_help_and_non_rtos_isolated_pipe() {
     assert_eq!(res["detected"], false);
     assert_eq!(res["task_count"], 0);
     assert!(res.get("rtos_kind").is_none() || res["rtos_kind"].is_null());
+
+    let (rc, res_rt) = run_cli(
+        &pipe,
+        &[
+            "rtos",
+            "tasks",
+            "--session",
+            "s-cli-rtos",
+            "--rtos",
+            "rtthread",
+        ],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(res_rt["detected"], false);
+    assert_eq!(res_rt["task_count"], 0);
+
+    let (rc, res_zp) = run_cli(
+        &pipe,
+        &[
+            "rtos",
+            "tasks",
+            "--session",
+            "s-cli-rtos",
+            "--rtos",
+            "zephyr",
+        ],
+    );
+    assert_eq!(rc, 0);
+    assert_eq!(res_zp["detected"], false);
+    assert_eq!(res_zp["task_count"], 0);
 
     let (rc, res_auto) = run_cli(
         &pipe,

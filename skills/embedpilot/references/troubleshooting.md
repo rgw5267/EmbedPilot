@@ -88,11 +88,21 @@
   - 本机装有 `arm-none-eabi-gdb` 或 `gdb-multiarch` 时可离线打开：`<gdb> build/app.axf <out>`，再用 `info registers`、`x/64xw <stack_base>` 查看各任务栈。没有 GDB 时也可直接用 JSON manifest 中的 RTOS 栈地址 + `read-mem` 或 Python/ELF 工具检查 `.core` 内 `PT_LOAD` 字节。
   - 若 `core dump` 中途遇到目标被外部复位/运行导致 `MIXED_STOP_STATE`，本次不会写出损坏的混合 core，重新 `halt` 后再导出即可。
 
-## 11. RTX5 / ThreadX 任务感知与 RTT 扫描稳定性补充
+## 11. RTX5 / ThreadX / RT-Thread / Zephyr 任务感知与 RTT 扫描稳定性补充
 
 - **`rtos tasks` 的 `--rtos` 与 `rtos_kind`**：
-  - 默认 `--rtos auto` 按 FreeRTOS（`pxCurrentTCB` + `pxReadyTasksLists`）→ RTX5（`osRtxInfo` + DWARF）→ ThreadX（`_tx_thread_created_ptr`）顺序识别，命中后顶层返回 `rtos_kind`（`"freertos"` / `"rtx5"` / `"threadx"`）。
-  - 显式指定 `--rtos freertos|rtx5|threadx` 但 ELF 没有对应符号或 DWARF 结构体时，返回 `detected=false, task_count=0`（exit 0）并在 `warnings` 说明原因；非 RTOS 固件同样返回 `detected=false`。
+  - 默认 `--rtos auto` 按 FreeRTOS（`pxCurrentTCB` + `pxReadyTasksLists`）→ RTX5（`osRtxInfo` + DWARF）→ ThreadX（`_tx_thread_created_ptr`）→ RT-Thread（`_object_container`）→ Zephyr（`_kernel.threads`）顺序识别，命中后顶层返回 `rtos_kind`（`"freertos"` / `"rtx5"` / `"threadx"` / `"rtthread"` / `"zephyr"`）。
+  - 显式指定 `--rtos freertos|rtx5|threadx|rtthread|zephyr` 但 ELF 没有对应符号或 DWARF 结构体时，返回 `detected=false, task_count=0`（exit 0）并在 `warnings` 说明原因；非 RTOS 固件同样返回 `detected=false`。
+- **RT-Thread 优先级方向与栈水位**：
+  - RT-Thread `priority` 是 `rt_uint8_t`（来自 `sched_thread_ctx.sched_thread_priv.current_priority`），**数值越小优先级越高**（如 0 最高）；provider 照实输出原始数值，不做大小颠倒。
+  - 遍历 `_object_container` 中 `type == RT_Object_Class_Thread` 的对象信息链表，链表节点为 `rt_object.list`（`next`/`prev`），container-of 通过 DWARF 计算 `tcb = node - offset(parent) - offset(list)`，防环上限 1024；当前线程取静态 `_cpu.current_thread`。
+  - 栈水位来自 `src/thread.c` `_thread_init` 固定填充的 `'#'`（`0x23`）字节，扫描方法名为 `0x23_fill_scan`，代表历史低水位。`stat & RT_THREAD_STAT_MASK(0x07)` 映射 0=init、1=close、2=ready、3=running、4..7=suspend（`state_raw` 保留原始 `stat`）。
+- **Zephyr `detected=false` 或 `stack_free_bytes=null`**：
+  - Zephyr `_kernel.threads` 链表受 `CONFIG_THREAD_MONITOR` 宏保护。若固件未开 `CONFIG_THREAD_MONITOR=y`，DWARF `struct z_kernel` 中没有 `threads` 成员，provider 返回 `detected=false` 并在 `warnings` 明确提示开启 `CONFIG_THREAD_MONITOR=y`，绝不伪造空任务表。开启后沿 `k_thread.next_thread` 单链遍历。
+  - 名称取 `k_thread.name`（同时支持内联 `char[N]` 与 `char *` 两种 DWARF 类型，建议 `CONFIG_THREAD_NAME=y`、`CONFIG_THREAD_MAX_NAME_LEN=32`）；栈区间取 `stack_info.start`/`stack_info.size`（需 `CONFIG_THREAD_STACK_INFO=y`），当前线程参考 `_kernel.cpus[0].current`。
+  - 优先级取 `base.prio`（有符号 `int8`，**数值越小优先级越高**，负数协作优先级以原始字节值输出并在 warning 说明）。`state` 按 `base.thread_state` 位掩码映射（DEAD→terminated、SUSPENDED→suspended、PENDING→blocked、SLEEPING→sleeping、QUEUED→ready 等），当前 TCB 标 `running`，`state_raw` 保留原始位掩码。
+  - 仅当内核开启 `CONFIG_INIT_STACKS=y`（且 `CONFIG_THREAD_STACK_INFO=y`，编译出 `z_impl_k_thread_stack_space_get`）时按 `0xAA` 填充扫描 `stack_free_bytes`（`aa_fill_scan`，与 `k_thread_stack_space_get` 一致），否则返回 `null` 并附 `stack_free_note`。
+  - Zephyr 故障处理默认在 `arch_system_halt` 死循环中停住（不自动复位需 `CONFIG_REBOOT=n`）；HardFault/UsageFault 在 PSP 上会保留硬件异常帧，`diagnose` 通过校验 Thumb xPSR 定位真实硬件帧并做 `psp_in_task_stack` 匹配。
 - **RTX5 栈水位为空（`stack_free_bytes=null`）**：
   - RTX5 只有编译配置 `OS_STACK_WATERMARK=1`（对应运行时 `osRtxConfig.flags & osRtxConfigStackWatermark`）时才把栈填为 `0xCCCCCCCC`。未开启时 provider 返回 `method="cc_fill_disabled"` 与 `stack_free_bytes=null`，不伪造水位。
   - 开启时扫描会跳过 `stack_mem[0]` 的 `0xE25A2EA5` 魔术字；若栈底魔术字被覆盖会附带 warning（`cc_fill_scan_no_magic*`），提示历史峰值已触达栈底或发生栈溢出。

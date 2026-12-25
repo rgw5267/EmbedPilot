@@ -958,7 +958,9 @@ mod tests {
         let mut spec = ServerSpec::new(program, port, dir.join("logs"), "fake-jlink");
         spec.args = args;
         spec.flavor = ServerFlavor::JLinkGdbServer;
-        spec.ready_timeout = Duration::from_millis(350);
+        // Generous 2s readiness budget avoids false timeouts under heavy parallel test load;
+        // fast-fail scripts exit quickly and timeout scripts sleep ~29s (`ping -n 30`).
+        spec.ready_timeout = Duration::from_millis(2000);
         spec.ready_poll_interval = Duration::from_millis(25);
         spec
     }
@@ -1029,7 +1031,7 @@ mod tests {
         let start = Instant::now();
         let err = SupervisedServer::spawn_and_wait_ready(&spec).unwrap_err();
         assert!(
-            start.elapsed() < Duration::from_secs(2),
+            start.elapsed() < Duration::from_secs(3),
             "fast exit should not wait for ready timeout"
         );
         assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");

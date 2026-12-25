@@ -525,3 +525,243 @@ fn strict_exc_return_matches_cortex_m_values() {
         );
     }
 }
+
+#[test]
+fn overwritten_lr_in_fault_handler_scans_psp_and_falls_back_cleanly() {
+    let fault = FaultRegisters {
+        cfsr: 1 << 25,
+        hfsr: 1 << 30,
+        ..FaultRegisters::default()
+    };
+    let msp = 0x2000_8000u32;
+    let psp = 0x2000_1000u32;
+
+    // Case 1: handler called a C subfunction that overwrote LR (e.g. RT-Thread HardFault_Handler ->
+    // rt_hw_hard_fault_exception). The real hardware exception frame stays on PSP above
+    // handler-saved callee context, here at PSP+0x40, while MSP holds unrelated handler locals.
+    let mut mem = Memory::new();
+    mem.set_scs(REG_ICSR, 3);
+    mem.set_scs(REG_CFSR, 1 << 25);
+    mem.set_scs(REG_HFSR, 1 << 30);
+    mem.write_frame(msp, 0x0800_0999, 0x0800_0888); // decoy on MSP
+    mem.write_frame(psp + 0x40, 0x0800_29A0, 0x0800_31A1);
+    let mut regs = base_registers(0x0800_314E, msp, 0x0800_3123);
+    regs.psp = psp;
+    assert!(!is_exc_return(regs.lr));
+    let mut read = |addr: u32, len: usize| mem.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("PSP scanned frame");
+    assert_eq!(frame.frame_source, "psp_handler_scan");
+    assert_eq!(frame.base_address, psp + 0x40);
+    assert_eq!(frame.frame.pc, 0x0800_29A0);
+    assert!(frame.exc_return.is_none());
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| w.contains("EXC_RETURN_OVERWRITTEN")));
+
+    // Case 2: PSP outside SRAM -> must fall back to handler_sp_heuristic (original behavior).
+    let mut regs_bad_psp = regs.clone();
+    regs_bad_psp.psp = 0x0800_0000;
+    let mut read = |addr: u32, len: usize| mem.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs_bad_psp,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("fallback heuristic");
+    assert_eq!(frame.frame_source, "handler_sp_heuristic");
+    assert_eq!(frame.base_address, msp);
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| w.contains("EXC_RETURN_MISSING")));
+
+    // Case 3: PSP in SRAM but holds only non-Thumb xPSR / non-code PC values -> fallback.
+    let mut mem_empty = Memory::new();
+    mem_empty.set_scs(REG_ICSR, 3);
+    mem_empty.set_scs(REG_CFSR, 1 << 25);
+    mem_empty.set_scs(REG_HFSR, 1 << 30);
+    mem_empty.write_frame(msp, 0x0800_022D, 0x0800_022D);
+    mem_empty.write_ram_u32(psp + 24, 0x0800_29A1); // flash PC, but non-Thumb xPSR below
+    mem_empty.write_ram_u32(psp + 28, 0x0000_0000);
+    let mut regs_psp = regs;
+    regs_psp.psp = psp;
+    let mut read = |addr: u32, len: usize| mem_empty.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs_psp,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("fallback heuristic");
+    assert_eq!(frame.frame_source, "handler_sp_heuristic");
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| w.contains("EXC_RETURN_MISSING")));
+}
+
+#[test]
+fn psp_scan_rejects_fake_a5_fill_and_non_thumb_xpsr_words() {
+    let fault = FaultRegisters {
+        cfsr: 1 << 25,
+        hfsr: 1 << 30,
+        ..FaultRegisters::default()
+    };
+    let msp = 0x2000_8000u32;
+    let psp = 0x2000_1000u32;
+    let mut mem = Memory::new();
+    mem.set_scs(REG_ICSR, 3);
+    mem.set_scs(REG_CFSR, 1 << 25);
+    mem.set_scs(REG_HFSR, 1 << 30);
+    mem.write_frame(msp, 0x0800_0441, 0x0800_0551);
+
+    // 0xA5A5A5A5 has xPSR bit24=1 AND PC bit0=1, so Thumb-bit or odd-PC checks alone would
+    // false-positive; requiring PC & !1 in 0x08000000..0x10000000 rejects it.
+    for off in (0..256).step_by(4) {
+        mem.write_ram_u32(psp + off, 0xA5A5_A5A5);
+    }
+    // Thumb xPSR paired with RAM/Periph PC values must also be rejected.
+    for off in [0u32, 32, 64, 96] {
+        mem.write_ram_u32(psp + off + 28, 0x0100_0000);
+        mem.write_ram_u32(psp + off + 24, 0x2000_4000);
+    }
+
+    let mut regs = base_registers(0x0800_0185, msp, 0xFF00_0001);
+    regs.psp = psp;
+    let mut read = |addr: u32, len: usize| mem.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("fallback heuristic");
+    assert_eq!(frame.frame_source, "handler_sp_heuristic");
+    assert_eq!(frame.base_address, msp);
+    assert_eq!(frame.frame.pc, 0x0800_0441);
+}
+
+#[test]
+fn psp_scan_ignores_candidate_beyond_256_byte_window() {
+    let fault = FaultRegisters {
+        cfsr: 1 << 25,
+        hfsr: 1 << 30,
+        ..FaultRegisters::default()
+    };
+    let msp = 0x2000_8000u32;
+    let psp = 0x2000_1000u32;
+    let mut mem = Memory::new();
+    mem.set_scs(REG_ICSR, 3);
+    mem.set_scs(REG_CFSR, 1 << 25);
+    mem.set_scs(REG_HFSR, 1 << 30);
+    mem.write_frame(msp, 0x0800_0661, 0x0800_0771);
+    // Valid hardware-looking frame only at PSP+260, strictly past the 0..=256 window.
+    mem.write_frame(psp + 260, 0x0800_29A0, 0x0800_31A1);
+
+    let mut regs = base_registers(0x0800_0185, msp, 0x0800_3123);
+    regs.psp = psp;
+    let mut read = |addr: u32, len: usize| mem.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("fallback heuristic");
+    assert_eq!(frame.frame_source, "handler_sp_heuristic");
+    assert_ne!(frame.base_address, psp + 260);
+}
+
+#[test]
+fn strict_exc_return_recovers_offset_shifted_frame_and_ignores_a5_decoys() {
+    let fault = FaultRegisters {
+        cfsr: 1 << 25,
+        hfsr: 1 << 30,
+        ..FaultRegisters::default()
+    };
+    let psp = 0x2000_1000u32;
+
+    // Handler pushed extra context below the hardware frame on PSP: expected PSP+0 lacks
+    // Thumb xPSR, 0xA5 decoys sit inside the window, and real frame is at PSP+48.
+    let mut mem = Memory::new();
+    mem.set_scs(REG_ICSR, 3);
+    mem.set_scs(REG_CFSR, 1 << 25);
+    mem.set_scs(REG_HFSR, 1 << 30);
+    for off in (0..40).step_by(4) {
+        mem.write_ram_u32(psp + off, 0xA5A5_A5A5);
+    }
+    // Thumb xPSR at PSP+16 but PC=0xA5A5A5A5 (not in flash range) must not match.
+    mem.write_ram_u32(psp + 16 + 24, 0xA5A5_A5A5);
+    mem.write_ram_u32(psp + 16 + 28, 0x0100_0000);
+    mem.write_frame(psp + 48, 0x0800_1235, 0x0800_4567);
+    let mut regs = base_registers(0x0800_0185, 0x2000_9000, 0xFFFF_FFFD);
+    regs.psp = psp;
+    let mut read = |addr: u32, len: usize| mem.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("shifted frame");
+    assert_eq!(frame.base_address, psp + 48);
+    assert_eq!(frame.basic_offset, 0);
+    assert_eq!(frame.frame.pc, 0x0800_1235);
+    assert_eq!(frame.frame_source, "psp_exc_return");
+    assert!(result
+        .warnings
+        .iter()
+        .any(|w| w.contains("handler_stack_frame_offset_adjusted")));
+
+    // When no candidate in the window is valid, keep original expected slot rather than guessing.
+    let mut mem_none = Memory::new();
+    mem_none.set_scs(REG_ICSR, 3);
+    mem_none.set_scs(REG_CFSR, 1 << 25);
+    mem_none.set_scs(REG_HFSR, 1 << 30);
+    for off in (0..256).step_by(4) {
+        mem_none.write_ram_u32(psp + off, 0xA5A5_A5A5);
+    }
+    let mut read = |addr: u32, len: usize| mem_none.read(addr, len);
+    let result = diagnose_fault(FaultDiagnosisInput {
+        registers: &regs,
+        fault: &fault,
+        read_memory: &mut read,
+        elf: None,
+        svd: None,
+        ram_base: RAM_BASE,
+        ram_size: RAM_SIZE,
+    });
+    let frame = result.exception_frame.as_ref().expect("original slot");
+    assert_eq!(frame.base_address, psp);
+    assert_eq!(frame.frame_source, "psp_exc_return");
+    assert!(!result
+        .warnings
+        .iter()
+        .any(|w| w.contains("handler_stack_frame_offset_adjusted")));
+}

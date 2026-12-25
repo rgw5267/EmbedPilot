@@ -100,6 +100,8 @@ fn rtos_filter_and_rtos_kind_on_non_rtos_and_forced_mismatch() {
         RtosFilter::Freertos,
         RtosFilter::Rtx5,
         RtosFilter::ThreadX,
+        RtosFilter::RtThread,
+        RtosFilter::Zephyr,
     ] {
         let rep = daemon
             .rtos_tasks_with_filter(BackendKind::Fake, false, filter, &c_opts)
