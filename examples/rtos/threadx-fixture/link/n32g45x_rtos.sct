@@ -1,0 +1,13 @@
+; N32G451VE Scatter for RTX5 / ThreadX fixtures
+; FLASH: 0x08000000, 512 KiB; SRAM: 0x20000000, 96 KiB (top = 0x20018000)
+LR_IROM1 0x08000000 0x00080000  {
+  ER_IROM1 0x08000000 0x00080000  {
+    startup.o (.vector_table, +First)
+    *(InRoot$$Sections)
+    .ANY (+RO)
+    .ANY (+XO)
+  }
+  RW_IRAM1 0x20000000 0x00018000  {
+    .ANY (+RW +ZI)
+  }
+}
