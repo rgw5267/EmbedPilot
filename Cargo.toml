@@ -24,5 +24,6 @@ ep-target = { path = "crates/ep-target" }
 ep-safety = { path = "crates/ep-safety" }
 ep-daemon = { path = "crates/ep-daemon" }
 
+# `setup` 的环境变更广播（SendMessageTimeoutW）含单处带安全说明的 unsafe extern 调用，其余默认拒绝。
 [workspace.lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"

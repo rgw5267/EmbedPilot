@@ -5,7 +5,7 @@ param(
     [string]$CmsisCoreDir = "",
     [string]$CmsisRtO2Include = "",
     [string]$BuildDir = (Join-Path $PSScriptRoot "build"),
-    [string]$KeilRoot = "C:\Keil_v5\ARM\ARMCLANG\bin"
+    [string]$KeilRoot = $(if ($env:KEIL_ROOT) { $env:KEIL_ROOT } else { "C:\Keil_v5\ARM\ARMCLANG\bin" })
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,25 +30,25 @@ if (-not (Test-Path (Join-Path $KernelDir "Source\rtx_kernel.c"))) {
 }
 $KernelDir = (Resolve-Path $KernelDir).Path
 
+if ([string]::IsNullOrWhiteSpace($SdkDir)) { $SdkDir = $env:SDK_DIR }
 if ([string]::IsNullOrWhiteSpace($SdkDir) -or -not (Test-Path (Join-Path $SdkDir "firmware\CMSIS\device\n32g45x.h"))) {
-    $defaultSdk = "D:\Downloads\Nations.N32G45x_Library.2.6.0\Nations.N32G45x_Library.2.6.0"
-    if (Test-Path (Join-Path $defaultSdk "firmware\CMSIS\device\n32g45x.h")) {
-        $SdkDir = $defaultSdk
-    } else {
-        throw "N32G45x SDK not found; pass -SdkDir or set N32_SDK_DIR"
-    }
+    throw "N32G45x SDK not found; pass -SdkDir or set N32_SDK_DIR (or SDK_DIR)"
 }
 $SdkDir = (Resolve-Path $SdkDir).Path
 
-$cmsisRoot = "D:\Documents\ProgramData\ArmPacks\ARM\CMSIS\6.2.0\CMSIS"
-if ([string]::IsNullOrWhiteSpace($CmsisRtO2Include)) {
+$cmsisRoot = $env:CMSIS_ROOT
+if ([string]::IsNullOrWhiteSpace($CmsisRtO2Include) -and -not [string]::IsNullOrWhiteSpace($cmsisRoot)) {
     $candidateRt = Join-Path $cmsisRoot "RTOS2\Include"
     if (Test-Path $candidateRt) { $CmsisRtO2Include = $candidateRt }
 }
-if ([string]::IsNullOrWhiteSpace($CmsisCoreDir)) {
+if ([string]::IsNullOrWhiteSpace($CmsisCoreDir) -and -not [string]::IsNullOrWhiteSpace($cmsisRoot)) {
     $candidateCore = Join-Path $cmsisRoot "Core\Include"
     if (Test-Path $candidateCore) { $CmsisCoreDir = $candidateCore }
 }
+if ([string]::IsNullOrWhiteSpace($CmsisRtO2Include) -or -not (Test-Path (Join-Path $CmsisRtO2Include "cmsis_os2.h"))) {
+    throw "CMSIS-RTOS2 Include not found; pass -CmsisRtO2Include (or set CMSIS_ROOT to CMSIS 6 root containing RTOS2/Include and RTOS2/Source/os_systick.c)"
+}
+$cmsisRoot = Split-Path -Parent (Split-Path -Parent $CmsisRtO2Include)
 
 $armclang = Join-Path $KeilRoot "armclang.exe"
 $armlink = Join-Path $KeilRoot "armlink.exe"

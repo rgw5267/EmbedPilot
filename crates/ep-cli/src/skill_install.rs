@@ -60,7 +60,7 @@ pub fn install_skill(dir_arg: Option<&str>) -> Result<Value, ErrorInfo> {
     if skills_root.parent().is_none() {
         return Err(
             ErrorInfo::invalid_argument("--dir 不能是磁盘根目录（如 C:\\ 或 /）").next_action(
-                "传入具体的客户端 skills 目录路径，例如 `./.claude/skills` 或 `D:/skills`",
+                "传入具体的客户端 skills 目录路径，例如 `./.claude/skills` 或 `path/to/skills`",
             ),
         );
     }

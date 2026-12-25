@@ -29,7 +29,7 @@ Files in this directory:
   built offline with Keil ARM Compiler 6 (armclang -g -O0 -mcpu=cortex-m4 -mfpu=fpv4-sp-d16
   -mfloat-abi=hard + armlink --library_type=microlib) from examples/freertos-fixture/
   via examples/freertos-fixture/build.ps1 (kernel source resolved via FREERTOS_KERNEL_DIR,
-  default D:\Downloads\...\FreeRTOS-Kernel-11.2.0, not vendored into git).
+  default resolved from FREERTOS_KERNEL_DIR (kernel source not vendored into git).
   Kernel config: configMAX_PRIORITIES=8, configTICK_RATE_HZ=1000, configTOTAL_HEAP_SIZE=32KB,
   configRECORD_STACK_HIGH_ADDRESS=1 (TCB has pxEndOfStack), configUSE_TRACE_FACILITY=1
   (tskSET_NEW_STACKS_TO_KNOWN_VALUE=1 -> 0xA5 stack fill), configCHECK_FOR_STACK_OVERFLOW=0,

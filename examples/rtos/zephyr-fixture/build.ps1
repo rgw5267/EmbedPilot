@@ -3,7 +3,8 @@ param(
     [string]$BuildDir = (Join-Path $PSScriptRoot "build"),
     [string]$ModulesDir = "",
     [string]$VenvDir = "",
-    [string]$ToolchainDir = "D:\dev-tools\arm-gcc\xpack-arm-none-eabi-gcc-15.2.1-1.1",
+    [string]$PythonExe = $(if ($env:PYTHON_EXE) { $env:PYTHON_EXE } else { "python" }),
+    [string]$ToolchainDir = $env:GNUARMEMB_TOOLCHAIN_PATH,
     [string]$FixtureOutDir = ""
 )
 
@@ -47,12 +48,16 @@ $cmsisFwd = (Resolve-Path $cmsisMod).Path -replace '\\','/'
 $gdFwd = (Resolve-Path $gdMod).Path -replace '\\','/'
 
 if ([string]::IsNullOrWhiteSpace($VenvDir)) {
-    $VenvDir = Join-Path $env:LOCALAPPDATA "EmbedPilot\zephyr-venv"
+    if (-not [string]::IsNullOrWhiteSpace($env:LOCALAPPDATA)) {
+        $VenvDir = Join-Path $env:LOCALAPPDATA "EmbedPilot\zephyr-venv"
+    } else {
+        $VenvDir = Join-Path $BuildDir ".venv"
+    }
 }
 $venvPy = Join-Path $VenvDir "Scripts\python.exe"
 if (-not (Test-Path $venvPy)) {
-    & C:\Users\rgw52\miniforge3\python.exe -m venv $VenvDir
-    if ($LASTEXITCODE -ne 0) { throw "Failed to create Python venv at $VenvDir" }
+    & $PythonExe -m venv $VenvDir
+    if ($LASTEXITCODE -ne 0) { throw "Failed to create Python venv at $VenvDir using '$PythonExe' (pass -PythonExe or set PYTHON_EXE)" }
     & $venvPy -m pip install -r (Join-Path $ZephyrDir "scripts\requirements-base.txt") jsonschema -i https://pypi.tuna.tsinghua.edu.cn/simple
     if ($LASTEXITCODE -ne 0) { throw "Failed to install Zephyr Python dependencies" }
 }
@@ -65,8 +70,8 @@ if ($distInfo) {
 }
 Set-Content -Path (Join-Path $sitePkgs "zephyr_dts_python.pth") -Value "$ZephyrDir\scripts\dts\python-devicetree\src" -Encoding ascii
 
-if (-not (Test-Path (Join-Path $ToolchainDir "bin\arm-none-eabi-gcc.exe"))) {
-    throw "arm-none-eabi-gcc not found in $ToolchainDir"
+if ([string]::IsNullOrWhiteSpace($ToolchainDir) -or -not (Test-Path (Join-Path $ToolchainDir "bin\arm-none-eabi-gcc.exe"))) {
+    throw "arm-none-eabi-gcc not found in '$ToolchainDir'; pass -ToolchainDir or set GNUARMEMB_TOOLCHAIN_PATH"
 }
 $tcFwd = $ToolchainDir -replace '\\','/'
 $tcBin = Join-Path $ToolchainDir "bin"

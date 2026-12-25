@@ -6,6 +6,7 @@
 
 pub mod args;
 pub mod run;
+pub mod setup;
 pub mod skill_install;
 
 pub use run::run_with_args;

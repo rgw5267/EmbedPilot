@@ -7,7 +7,7 @@
 
 - `main.c` / `rtt_min.c` / `rtt_min.h`：本目录自包含固件源码与最小 SEGGER RTT 兼容控制块实现。
 - `startup.s` / `scatter.sct`：ARMClang (armasm 统一语法) 启动文件与分散加载文件，向量表位于 `0x08000000`，初始 MSP = `0x20010000`。
-- `system_gd32f30x.c`：**复制自 owner 工程** `C:\Users\rgw52\DoubaoWork\chats\2026-12-22\new-chat\gd32f303ve_led120\src\system_gd32f30x.c`（已验证 24MHz HXTAL 版本），以及同工程 `include/gd32f30x_libopt.h`。
+- `system_gd32f30x.c`：**复制自 owner 工程** `path/to/gd32f303ve_led120/src/system_gd32f30x.c`（owner 工程内相对路径 `src/system_gd32f30x.c`）（已验证 24MHz HXTAL 版本），以及同工程 `include/gd32f30x_libopt.h`。
 
 > [!WARNING]
 > **晶振/时钟关键**：目标板外部晶振为 **24 MHz HXTAL**，owner 工程的 `system_gd32f30x.c` 使用 `HXTAL/2 (12 MHz) × RCU_PLL_MUL10 = 120 MHz SYSCLK`。
@@ -20,7 +20,7 @@
 ```powershell
 pwsh scripts/m3-fixture/build.ps1
 # 若 SDK 不在默认下载路径，可显式指定包含 Firmware/ 的 SDK 根目录：
-pwsh scripts/m3-fixture/build.ps1 -SdkDir "D:\path\to\GD32F30x_Firmware_Library"
+pwsh scripts/m3-fixture/build.ps1 -SdkDir "path/to/GD32F30x_Firmware_Library"
 ```
 
 编译参数与 `scripts/m2-fixture/build.ps1` 一致：`-target arm-arm-none-eabi -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -g -O0`，链接 `--library_type=microlib`（不使用复杂 printf 浮点格式，整数格式化用自写 `u32_to_dec`/`i32_to_dec`）。SPL 源仅编译链接 `gd32f30x_rcu.c`、`gd32f30x_gpio.c`、`gd32f30x_usart.c`。

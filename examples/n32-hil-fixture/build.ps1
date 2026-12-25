@@ -5,12 +5,10 @@
 $ErrorActionPreference = "Stop"
 
 if (-not $SdkDir) {
-    $defaultSdk = "D:\Downloads\Nations.N32G45x_Library.2.6.0\Nations.N32G45x_Library.2.6.0"
-    if (Test-Path (Join-Path $defaultSdk "firmware\CMSIS\device\n32g45x.h")) {
-        $SdkDir = $defaultSdk
-    } else {
-        throw "请通过 -SdkDir 或环境变量 N32_SDK_DIR 指定 Nations N32G45x 标准外设库根目录"
-    }
+    $SdkDir = $env:SDK_DIR
+}
+if (-not $SdkDir -or -not (Test-Path (Join-Path $SdkDir "firmware\CMSIS\device\n32g45x.h"))) {
+    throw "请通过 -SdkDir 或环境变量 N32_SDK_DIR（或 SDK_DIR）指定 Nations N32G45x 标准外设库根目录"
 }
 
 cmake --preset default -S $PSScriptRoot "-DSDK_DIR=$SdkDir"

@@ -61,4 +61,6 @@ pub use target_pack::{
     resolve_target_cache_root, CachedTargetHit, CachedTargetSummary, PackImportReport,
     PackImportedFamily, PackListReport,
 };
+#[doc(hidden)]
+pub mod test_pack;
 pub use tools::{find_jlink_exe, find_jlink_gdb_server, find_openocd, ToolLookup};

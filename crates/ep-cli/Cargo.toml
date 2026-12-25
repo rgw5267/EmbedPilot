@@ -24,6 +24,9 @@ clap.workspace = true
 # inherits the CLI caller's stdout/stderr pipes on Windows (safe API, no unsafe
 # in this workspace).
 win-custody = "0.1.7"
+# `embedpilot setup` 用户级 PATH 读写（仅 HKCU，不改 HKLM）与 WM_SETTINGCHANGE 广播。
+winreg = "0.52"
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [dev-dependencies]
 tungstenite = "0.29"

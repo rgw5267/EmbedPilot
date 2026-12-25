@@ -1,5 +1,5 @@
 ﻿param(
-    [string]$KeilRoot = "C:\Keil_v5\ARM\ARMCLANG\bin",
+    [string]$KeilRoot = $(if ($env:KEIL_ROOT) { $env:KEIL_ROOT } else { "C:\Keil_v5\ARM\ARMCLANG\bin" }),
     [string]$SdkDir = "",
     [string]$FreeRTOSKernelDir = "",
     [string]$OutDir = "crates\ep-target\tests\fixtures"
@@ -15,19 +15,8 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root $OutDir) | Out-Null
 if ([string]::IsNullOrWhiteSpace($FreeRTOSKernelDir)) {
     $FreeRTOSKernelDir = $env:FREERTOS_KERNEL_DIR
 }
-if ([string]::IsNullOrWhiteSpace($FreeRTOSKernelDir)) {
-    $defaultKernel = "D:\Downloads\GD32F30x_Demo_Suites_V3.0.4\GD32307C_EVAL_Demo_Suites\Projects\22_ENET\Third_party\FreeRTOS-Kernel-11.2.0"
-    if (Test-Path (Join-Path $defaultKernel "tasks.c")) {
-        $FreeRTOSKernelDir = $defaultKernel
-    } else {
-        $hit = Get-ChildItem "D:\Downloads" -Recurse -Filter "tasks.c" -ErrorAction SilentlyContinue |
-            Where-Object { $_.Directory.Name -eq "FreeRTOS-Kernel-11.2.0" } |
-            Select-Object -First 1
-        if ($null -eq $hit) {
-            throw "找不到 FreeRTOS 内核源码目录（tasks.c），请通过 -FreeRTOSKernelDir 或环境变量 FREERTOS_KERNEL_DIR 指定"
-        }
-        $FreeRTOSKernelDir = $hit.Directory.FullName
-    }
+if ([string]::IsNullOrWhiteSpace($FreeRTOSKernelDir) -or -not (Test-Path (Join-Path $FreeRTOSKernelDir "tasks.c"))) {
+    throw "找不到 FreeRTOS 内核源码目录（tasks.c），请通过 -FreeRTOSKernelDir 或环境变量 FREERTOS_KERNEL_DIR 指定"
 }
 $kernelDir = (Resolve-Path $FreeRTOSKernelDir).Path
 if (-not (Test-Path (Join-Path $kernelDir "include\FreeRTOS.h"))) {
@@ -36,30 +25,11 @@ if (-not (Test-Path (Join-Path $kernelDir "include\FreeRTOS.h"))) {
 Write-Host "Using FREERTOS_KERNEL_DIR=$kernelDir"
 
 if ([string]::IsNullOrWhiteSpace($SdkDir)) {
-    $candidate = "D:\Downloads\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library\Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h"
-    if (-not (Test-Path $candidate)) {
-        $candidate = "D:\Downloads\GD32F30x_Demo_Suites_V3.0.4\GD32F30x_Firmware_Library\CMSIS\GD\GD32F30x\Include\gd32f30x.h"
-        if (Test-Path $candidate) {
-            $SdkDir = "D:\Downloads\GD32F30x_Demo_Suites_V3.0.4\GD32F30x_Firmware_Library"
-        }
-    } else {
-        $SdkDir = "D:\Downloads\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library_V3.0.4\GD32F30x_Firmware_Library"
-    }
+    if (-not [string]::IsNullOrWhiteSpace($env:GD32_SDK_DIR)) { $SdkDir = $env:GD32_SDK_DIR }
+    elseif (-not [string]::IsNullOrWhiteSpace($env:SDK_DIR)) { $SdkDir = $env:SDK_DIR }
 }
 if ([string]::IsNullOrWhiteSpace($SdkDir)) {
-    $hit = Get-ChildItem "D:\Downloads" -Recurse -Filter "gd32f30x.h" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($null -eq $hit) { throw "找不到 GD32F30x SDK gd32f30x.h，请通过 -SdkDir 指定 SDK 根目录" }
-    $sdkRoot = $hit.Directory.Parent.Parent.Parent.Parent.FullName
-    if (Test-Path (Join-Path $sdkRoot "Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h")) {
-        $SdkDir = $sdkRoot
-    } else {
-        $sdkRoot2 = Split-Path -Parent $hit.Directory.Parent.Parent.FullName
-        if (Test-Path (Join-Path $sdkRoot2 "CMSIS\GD\GD32F30x\Include\gd32f30x.h")) {
-            $SdkDir = $sdkRoot2
-        } else {
-            throw "SDK 目录结构无法识别：$($hit.FullName)"
-        }
-    }
+    throw "找不到 GD32F30x SDK，请通过 -SdkDir 或环境变量 GD32_SDK_DIR（或 SDK_DIR）指定 SDK 根目录"
 }
 if (Test-Path (Join-Path $SdkDir "Firmware\CMSIS\GD\GD32F30x\Include\gd32f30x.h")) {
     $cmsisRoot = Join-Path $SdkDir "Firmware\CMSIS"

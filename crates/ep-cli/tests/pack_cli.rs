@@ -1,8 +1,7 @@
 //! `embedpilot pack import/list` CLI 子进程离线测试：
-//! 临时目录内用真实 GD32F30x DFP 素材打包 `.pack` zip，纯本地导入，不走 daemon、不碰硬件、不入库 FLM。
+//! 临时目录内用合成 GD32F30x DFP 素材打包 `.pack` zip，纯本地导入，不走 daemon、不碰硬件、不入库 FLM。
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -32,31 +31,13 @@ fn run_pack(args: &[&str], env_cache_dir: Option<&Path>) -> Output {
 
 #[test]
 fn pack_import_and_list_cli_work_offline_from_pack_zip_and_directory() {
-    let src = PathBuf::from(r"D:\Documents\Workspaces\EmPilot\assets\packs\GD32F30x_DFP-2.2.1");
-    if !src.is_dir() {
-        return;
-    }
     let work = temp_dir("cli");
     let cache_dir = work.join("cache");
-    let zip_path = work.join("GigaDevice.GD32F30x_DFP-2.2.1.pack");
-
-    {
-        let f = fs::File::create(&zip_path).unwrap();
-        let mut zw = zip::ZipWriter::new(f);
-        let opts = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for rel in [
-            "GigaDevice.GD32F30x_DFP.pdsc",
-            "Flash/GD32F30x_HD.FLM",
-            "Flash/GD32F30x_CL.FLM",
-            "Flash/GD32F30x_XD.FLM",
-            "SVD/GD32F30x_HD.svd",
-        ] {
-            zw.start_file(rel, opts).unwrap();
-            zw.write_all(&fs::read(src.join(rel)).unwrap()).unwrap();
-        }
-        zw.finish().unwrap();
-    }
+    let src = ep_probe::test_pack::write_synthetic_pack_dir(&work, env!("CARGO_MANIFEST_DIR"));
+    let zip_path = ep_probe::test_pack::write_synthetic_pack_zip(
+        &work.join("GigaDevice.GD32F30x_DFP-2.2.1.pack"),
+        env!("CARGO_MANIFEST_DIR"),
+    );
 
     // 1. `pack import <zip.pack> --target GD32F303VE --dir <cache> --json`
     let out = run_pack(

@@ -21,14 +21,14 @@
 依赖：
 - CMake >= 3.20 与 Ninja（PATH 中可用）。
 - Keil ARM Compiler 6（默认 `C:/Keil_v5/ARM/ARMCLANG`，可在 `cmake/toolchain-ac6.cmake` 或 `-DARM_TOOLCHAIN_DIR` 覆盖）。
-- Nations `N32G45x` 标准外设库（不复制进 git）：通过环境变量 `N32_SDK_DIR`（或 `SDK_DIR`）或 `-DSDK_DIR=<路径>` 指定，默认查找 `D:/Downloads/Nations.N32G45x_Library.2.6.0/Nations.N32G45x_Library.2.6.0`。
+- Nations `N32G45x` 标准外设库（不复制进 git）：通过环境变量 `N32_SDK_DIR`（或 `SDK_DIR`）或 `-DSDK_DIR=<路径>` 指定；未指定或路径无效时报错退出。
 
 ```powershell
 # 方式一：脚本构建（指定 SDK 根目录）
-.\build.ps1 -SdkDir "D:\path\to\Nations.N32G45x_Library.2.6.0"
+.\build.ps1 -SdkDir "path/to/Nations.N32G45x_Library.2.6.0"
 
 # 方式二：CMake presets
-cmake --preset default -DSDK_DIR="D:/path/to/N32G45x_Library"
+cmake --preset default -DSDK_DIR="path/to/N32G45x_Library"
 cmake --build build
 ```
 

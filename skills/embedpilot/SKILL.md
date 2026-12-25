@@ -24,6 +24,7 @@ description: Embedded firmware debugging, flash programming, run control, HardFa
 embedpilot skill install --dir ./.claude/skills --json
 ```
 也可省略 `--dir` 按自动检测优先级安装（详见 `--help`）。
+新机器还可用 `embedpilot setup` 做初始化预览（默认 dry-run，零写入）：`embedpilot setup --json`；确认计划后执行 `embedpilot setup --apply --add-to-path --install-skill`（把 exe 目录加入用户级 HKCU PATH 并安装 Skill 到已存在的客户端目录，需新开终端生效 PATH）。
 
 ### Step 1：环境自检 `doctor`
 ```bash
@@ -170,6 +171,7 @@ embedpilot periph --session bench1 --peripheral GPIOD --register CTL0 --json
 | `audit list` | 查操作审计；`--session`、`--limit`（默认 50 最大 1000）、`--safety-level` | L0（只读日志） | `entries[]`（`ts`, `method`, `safety_level`, `outcome`, `exit_code`, `args_summary`） |
 | `web` | 获取内嵌 Web GUI 回环 URL（含 `#token=`）；`--open` 打开浏览器 | L0（本地回环+令牌） | `running`, `url`, `listen`, `port` |
 | `skill install` | 安装内嵌 Skill；`--dir`（别名 `--dest`）指定 skills 根目录 | 纯本地文件写入（不走 daemon） | `installed`, `target_dir`, `files`, `file_count` |
+| `setup` | 本机初始化预览/应用：`--apply`、`--add-to-path`、`--remove-from-path`、`--install-skill`、`--skill-dir` | 默认 dry-run 零写入（纯本地，不走 daemon） | `dry_run`, `applied`, `actions`, `path_already_configured` |
 | `pack import` / `pack list` | 导入 CMSIS-Pack Flash 算法缓存供 probe-rs 免手配 YAML；`--target` 指定芯片、`--dir` 缓存根目录 | L0 纯本地（不走 daemon） | `imported`, `yaml_path`, `svd_path`, `families` |
 
 常用补充示例（单步、复位、断点预检、内存读写、符号与 SVD 速查）：

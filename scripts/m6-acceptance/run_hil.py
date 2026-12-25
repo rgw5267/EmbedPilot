@@ -1026,7 +1026,7 @@ def parse_args(argv=None):
         epilog=(
             "Example:\n"
             "  python scripts/m6-acceptance/run_hil.py ^\n"
-            "    --embedpilot D:/Documents/Workspaces/EmPilot/target/debug/embedpilot.exe ^\n"
+            "    --embedpilot path/to/target/debug/embedpilot.exe ^\n"
             "    --probe jlink:000069745445 --uart COM6 --svd path/to/GD32F30x_HD.svd ^\n"
             "    --restore-bin path/to/led.bin\n\n"
             "Notes:\n"

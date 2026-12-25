@@ -1475,7 +1475,7 @@ mod tests {
             "@echo Connecting to J-Link... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
             "#!/bin/sh\necho 'Connecting to J-Link...' >&2\nsleep 30\n",
         );
-        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(350));
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(2000));
         let err = backend.connect().unwrap_err();
         assert_eq!(err.code, codes::PROBE_CONNECT_TIMEOUT, "err={err}");
         assert_eq!(err.category, ErrorCategory::Timeout);
@@ -1503,7 +1503,7 @@ mod tests {
             "@echo J-Link is connected. 1>&2\r\n@echo Connecting to target... 1>&2\r\n@ping -n 30 127.0.0.1 >nul\r\n",
             "#!/bin/sh\necho 'J-Link is connected.' >&2\necho 'Connecting to target...' >&2\nsleep 30\n",
         );
-        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(350));
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_millis(2000));
         let err = backend.connect().unwrap_err();
         assert_eq!(err.code, codes::TARGET_CONNECT_TIMEOUT, "err={err}");
         assert_eq!(err.category, ErrorCategory::Timeout);

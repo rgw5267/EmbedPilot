@@ -1574,11 +1574,7 @@ pub fn target_has_flash_algorithms(target: &Target) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-
-    fn real_pack_dir() -> PathBuf {
-        PathBuf::from(r"D:\Documents\Workspaces\EmPilot\assets\packs\GD32F30x_DFP-2.2.1")
-    }
+    use crate::test_pack::{synthetic_flm_elf, write_synthetic_pack_dir, write_synthetic_pack_zip};
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1590,32 +1586,9 @@ mod tests {
         dir
     }
 
-    fn zip_pack_from_dir(src_dir: &Path, zip_path: &Path) {
-        let file = fs::File::create(zip_path).unwrap();
-        let mut writer = zip::ZipWriter::new(file);
-        let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
-        for rel in [
-            "GigaDevice.GD32F30x_DFP.pdsc",
-            "Flash/GD32F30x_HD.FLM",
-            "Flash/GD32F30x_CL.FLM",
-            "Flash/GD32F30x_XD.FLM",
-            "SVD/GD32F30x_HD.svd",
-        ] {
-            writer.start_file(rel, options).unwrap();
-            let bytes = fs::read(src_dir.join(rel)).unwrap();
-            writer.write_all(&bytes).unwrap();
-        }
-        writer.finish().unwrap();
-    }
-
     #[test]
-    fn flm_real_hd_parses_expected_page_size_sectors_and_thumb_offsets() {
-        let dir = real_pack_dir();
-        if !dir.is_dir() {
-            return;
-        }
-        let flm = fs::read(dir.join("Flash/GD32F30x_HD.FLM")).unwrap();
+    fn flm_synthetic_hd_layout_parses_expected_page_size_sectors_and_thumb_offsets() {
+        let flm = synthetic_flm_elf();
         let algo = flash_algorithm_from_flm(&flm, "gd32f30x_hd", true, None).unwrap();
         assert_eq!(algo.flash_properties.page_size, 0x400);
         assert_eq!(algo.flash_properties.address_range.start, 0x0800_0000);
@@ -1634,19 +1607,17 @@ mod tests {
         assert_eq!(algo.pc_erase_sector, 0x71);
         assert_eq!(algo.pc_program_page, 0xa1);
         assert_eq!(algo.data_section_offset, 0xfc);
-        assert_eq!(algo.instructions.len(), 0x104);
+        assert_eq!(algo.instructions.len(), 0xfc + 176);
     }
 
     #[test]
     fn directory_and_zip_pack_import_roundtrip_and_auto_lookup() {
-        let src = real_pack_dir();
-        if !src.is_dir() {
-            return;
-        }
+        let manifest_dir = env!("CARGO_MANIFEST_DIR");
         let work = temp_dir("roundtrip");
         let cache = work.join("cache");
+        let src = write_synthetic_pack_dir(&work, manifest_dir);
         let zip_path = work.join("GigaDevice.GD32F30x_DFP-2.2.1.pack");
-        zip_pack_from_dir(&src, &zip_path);
+        write_synthetic_pack_zip(&zip_path, manifest_dir);
 
         let r1 = import_pack(&src, Some("GD32F303VE"), Some(&cache)).unwrap();
         assert_eq!(r1.imported.len(), 1);

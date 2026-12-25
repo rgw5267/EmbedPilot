@@ -330,9 +330,17 @@ def restore_owner_led():
             raise RuntimeError(f"LED CLI failed rc={p.returncode}: {args}\nstdout={p.stdout}")
         return p.returncode, data
 
-    led_dir = Path(r"C:\Users\rgw52\DoubaoWork\chats\2026-12-22\new-chat\n32g45x_led_demo\build\ac6")
+    led_dir_env = os.environ.get("N32_LED_DEMO_DIR", "").strip()
+    if not led_dir_env:
+        raise RuntimeError(
+            "N32_LED_DEMO_DIR is not set: set it to the directory containing "
+            "n32g45x_led_demo.bin and n32g45x_led_demo.axf to restore owner firmware"
+        )
+    led_dir = Path(led_dir_env)
     led_bin = led_dir / "n32g45x_led_demo.bin"
     led_axf = led_dir / "n32g45x_led_demo.axf"
+    if not led_bin.is_file() or not led_axf.is_file():
+        raise RuntimeError(f"Owner N32 LED firmware files missing in {led_dir}")
     print("=== Restoring owner N32 LED firmware ===", flush=True)
     led_session = f"{SESSION}-led"
     led_cli(["daemon", "start"], timeout=60, allow_nonzero=True)
