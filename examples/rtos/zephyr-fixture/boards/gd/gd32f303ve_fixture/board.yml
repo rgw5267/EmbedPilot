@@ -1,0 +1,6 @@
+board:
+  name: gd32f303ve_fixture
+  full_name: GD32F303VE Fixture Board (out-of-tree)
+  vendor: gd
+  socs:
+    - name: gd32f30x

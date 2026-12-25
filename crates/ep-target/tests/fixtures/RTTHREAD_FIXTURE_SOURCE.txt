@@ -1,0 +1,10 @@
+﻿Fixture: rtthread_fixture (RT-Thread + N32G451VE)
+Kernel: RT-Thread v5.2.2
+Commit SHA: ddf52e2cdd977f14fc04035c88672ac204aec713
+License: Apache-2.0 (RT-Thread); N32G45x standard peripheral library (BSD-3-Clause / Nationstech SDK)
+Upstream mirror: https://gitee.com/rtthread/rt-thread.git (tag v5.2.2)
+Toolchain: Keil ARM Compiler 6 (armclang + armlink + microlib), -mcpu=cortex-m4 -mthumb -mfpu=fpv4-sp-d16 -mfloat-abi=hard -g -gdwarf-4 -O0
+Build command: powershell -ExecutionPolicy Bypass -File examples/rtos/rtthread-fixture/build.ps1
+Configuration: rtconfig.h RT_NAME_MAX=32, RT_THREAD_PRIORITY_MAX=32, RT_TICK_PER_SECOND=1000, RT_ALIGN_SIZE=8, RT_USING_HEAP/SMALL_MEM/SEMAPHORE/MUTEX.
+Stack watermark: src/thread.c _thread_init fills stack with '#' (0x23) unconditionally.
+Tasks: SensorTask (prio 10, stack 1024B), WorkerTask (prio 8, stack 2048B), FaultTask (prio 12, stack 1024B). Lower priority number = higher priority.

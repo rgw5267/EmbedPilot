@@ -1363,8 +1363,8 @@ pub struct RtosTasksArgs {
     #[arg(long, value_name = "FILE")]
     pub elf: Option<String>,
 
-    /// 指定 RTOS 内核类型：auto（默认自动检测 FreeRTOS→RTX5→ThreadX）、freertos、rtx5 或 threadx；指定非匹配内核时返回 detected=false 并附说明
-    #[arg(long, value_name = "KIND", default_value = "auto", value_parser = ["auto", "freertos", "rtx5", "threadx"])]
+    /// 指定 RTOS 内核类型：auto（默认自动检测 FreeRTOS→RTX5→ThreadX→RT-Thread→Zephyr）、freertos、rtx5、threadx、rtthread 或 zephyr；指定非匹配内核时返回 detected=false 并附说明
+    #[arg(long, value_name = "KIND", default_value = "auto", value_parser = ["auto", "freertos", "rtx5", "threadx", "rtthread", "zephyr"])]
     pub rtos: String,
 
     /// 目标正在运行时先短暂 halt 停机再读取（L1 状态变化），避免链表跨切换撕裂；不加时运行中返回 TARGET_RUNNING(exit 2)
@@ -1417,13 +1417,13 @@ pub struct CoreDumpArgs {
 }
 
 const RTOS_LONG: &str = r#"用途：
-  RTOS 任务感知入口，支持 `rtos tasks` 子命令读取 FreeRTOS、CMSIS-RTOS RTX5（v5.9.0+）与 ThreadX（v6.x）任务列表、优先级与栈水位。
+  RTOS 任务感知入口，支持 `rtos tasks` 子命令读取 FreeRTOS、CMSIS-RTOS RTX5（v5.9.0+）、ThreadX（v6.x）、RT-Thread（v5.2.2）与 Zephyr（v4.1.0）任务列表、优先级与栈水位。
   所有结构成员字段偏移均从 --elf（或会话记录的 ELF）的 DWARF 定义动态解析，不硬编码 TCB 偏移。
 
 RTOS 检测与选择：
-  --rtos <auto|freertos|rtx5|threadx> 默认 auto：按 FreeRTOS（pxCurrentTCB+pxReadyTasksLists）→ RTX5（osRtxInfo+DWARF）→ ThreadX（_tx_thread_created_ptr）顺序自动识别。
+  --rtos <auto|freertos|rtx5|threadx|rtthread|zephyr> 默认 auto：按 FreeRTOS（pxCurrentTCB+pxReadyTasksLists）→ RTX5（osRtxInfo+DWARF）→ ThreadX（_tx_thread_created_ptr）→ RT-Thread（_object_container）→ Zephyr（_kernel.threads）顺序自动识别。
   显式指定 --rtos 时仅使用对应 provider；若目标 ELF 不匹配该内核，返回 detected=false, task_count=0, exit 0 并在 warnings 说明，不跨内核误报。
-  非 RTOS 固件维持 detected=false, task_count=0, exit 0；非 RTOS 时 rtos_kind 省略（或 null），检测到内核时顶层附带 rtos_kind="freertos"|"rtx5"|"threadx"。
+  非 RTOS 固件维持 detected=false, task_count=0, exit 0；非 RTOS 时 rtos_kind 省略（或 null），检测到内核时顶层附带 rtos_kind="freertos"|"rtx5"|"threadx"|"rtthread"|"zephyr"。
 
 安全级别与退出码：
   默认 L0 只读：目标处于 halted 停机态时只读取 SRAM 链表与 TCB，不写目标内存、不复位、不运行。
@@ -1436,13 +1436,13 @@ RTOS 检测与选择：
 "#;
 
 const RTOS_TASKS_LONG: &str = r#"用途：
-  读取目标 RTOS 任务快照（支持 FreeRTOS / RTX5 / ThreadX），从 DWARF 动态解析 TCB 与链表根成员偏移。
-  顶层返回 rtos_kind（"freertos" / "rtx5" / "threadx"；未检测到 RTOS 时省略/为 null）与 kernel 字段，tasks[] 内原有键保持兼容。
+  读取目标 RTOS 任务快照（支持 FreeRTOS / RTX5 / ThreadX / RT-Thread / Zephyr），从 DWARF 动态解析 TCB 与链表根成员偏移。
+  顶层返回 rtos_kind（"freertos" / "rtx5" / "threadx" / "rtthread" / "zephyr"；未检测到 RTOS 时省略/为 null）与 kernel 字段，tasks[] 内原有键保持兼容。
 
 参数说明：
   --session <ID>     目标会话 ID（必填，或通过环境变量 EMBEDPILOT_SESSION 指定）。
   --elf <FILE>       带 DWARF 的固件 ELF/AXF；缺省回落 connect 时记录的会话 ELF，两者都无返回 INVALID_ARGUMENT。
-  --rtos <KIND>      auto（默认）| freertos | rtx5 | threadx。指定非匹配内核时返回 detected=false 并在 warnings 说明。
+  --rtos <KIND>      auto（默认）| freertos | rtx5 | threadx | rtthread | zephyr。指定非匹配内核时返回 detected=false 并在 warnings 说明。
   --halt             当目标处于 running 时先 halt 获取新 stop_id 再读；未加 --halt 且目标 running 返回 TARGET_RUNNING（exit 2）。
 
 各内核字段与栈水位诚实性说明：
@@ -1457,6 +1457,14 @@ const RTOS_TASKS_LONG: &str = r#"用途：
     state 映射 TX_READY=0→ready、COMPLETED=1→completed、TERMINATED=2→terminated、SUSPENDED=3→suspended、SLEEP/QUEUE/SEMAPHORE 等=4..14→blocked，当前指针所指线程标 running，state_raw 保留原值。
     ThreadX 默认无跨配置保证的栈填充水位（支持 TX_DISABLE_STACK_FILLING 与自定义 TX_STACK_FILL），因此 stack_free_bytes 恒为 null 并附 stack_free_note/warnings 诚实说明；
     另提供 stack_used_current_estimate_bytes=(stack_top-stack_pointer) 明确标注仅为当前 SP 瞬时使用估算而非历史峰值。
+  - RT-Thread：遍历 `_object_container` 中 `RT_Object_Class_Thread` 对象容器双链（container-of `rt_thread.parent.list`），当前线程参考 `_cpu.current_thread`。
+    名称取 `rt_object.name` 内联字符数组（RT_NAME_MAX>0 时），优先级取 `sched_thread_ctx.sched_thread_priv.current_priority`（uint8，数值越小优先级越高，照实输出不颠倒）。
+    state 映射 `stat & RT_THREAD_STAT_MASK(0x07)`：0=init、1=close、2=ready、3=running（当前 TCB 亦标 running）、4..7=suspend，state_raw 保留原值。
+    `_thread_init` 固定以 `'#'`（0x23）填充栈，扫描栈底连续 0x23 得到 `stack_free_bytes`（0x23_fill_scan）。
+  - Zephyr：要求固件开启 `CONFIG_THREAD_MONITOR=y`（DWARF 中 `z_kernel.threads` 存在），遍历 `_kernel.threads` 沿 `k_thread.next_thread` 单链（未开启该配置时 detected=false 并在 warnings 明确提示 CONFIG_THREAD_MONITOR=y）。
+    名称同时支持 `k_thread.name` 内联 `char[N]` 与 `char *` 两种 DWARF 形态；优先级取 `base.prio`（int8 原始数值，越小优先级越高）；
+    state 按 `base.thread_state` 的 `_THREAD_*` 位映射（DEAD→terminated、SUSPENDED→suspended、PENDING→blocked、SLEEPING→sleeping、QUEUED→ready 等），当前 `_kernel.cpus[0].current` 标 running，state_raw 保留位掩码原值。
+    栈区间取 `stack_info.start`/`stack_info.size`（需 CONFIG_THREAD_STACK_INFO=y）；仅当内核启用 `CONFIG_INIT_STACKS` 时扫描栈底 0xAA 填充（aa_fill_scan），否则 stack_free_bytes=null 并附诚实说明。
 
 安全级别与退出码：
   未加 --halt 时安全级别 L0 只读；加 --halt 时安全级别 L1 停机状态变更。非匹配固件返回 detected=false, task_count=0。

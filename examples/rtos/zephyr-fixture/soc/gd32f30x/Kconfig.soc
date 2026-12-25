@@ -1,0 +1,19 @@
+config SOC_GD32F30X
+	bool
+	select ARM
+	select CPU_HAS_ARM_MPU
+	select CPU_HAS_FPU
+	select CPU_CORTEX_M4
+	select CPU_CORTEX_M_HAS_SYSTICK
+	select CPU_CORTEX_M_HAS_VTOR
+	select GD32_HAS_AFIO_PINMUX
+	select SOC_EARLY_INIT_HOOK
+	select SOC_SERIES_GD32F403
+	help
+	  GD32F30x (tested on GD32F303VE) Cortex-M4F SoC adapted out-of-tree.
+
+config SOC
+	default "gd32f30x" if SOC_GD32F30X
+
+config SOC_SERIES
+	default "gd32f403" if SOC_GD32F30X

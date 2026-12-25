@@ -65,6 +65,7 @@ const SCS_MMFAR: u64 = 0xE000_ED34;
 const SCS_BFAR: u64 = 0xE000_ED38;
 const SCS_AFSR: u64 = 0xE000_ED3C;
 const SCS_DHCSR: u64 = 0xE000_EDF0;
+const DHCSR_C_MASKINTS: u32 = 1 << 3;
 const DHCSR_S_HALT: u32 = 1 << 17;
 const DHCSR_S_LOCKUP: u32 = 1 << 19;
 
@@ -611,6 +612,86 @@ fn resume_not_running_error(dhcsr: u32) -> ErrorInfo {
     )
 }
 
+fn read_basic_frame_at(session: &mut Option<Session>, addr: u32) -> Option<ExceptionFrame> {
+    let mut buf = [0u8; 32];
+    let s = session.as_mut()?;
+    let mut core = s.core(0).ok()?;
+    core.read(u64::from(addr), &mut buf).ok()?;
+    let word =
+        |o: usize| -> u32 { u32::from_le_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]) };
+    Some(ExceptionFrame {
+        r0: word(0),
+        r1: word(4),
+        r2: word(8),
+        r3: word(12),
+        r12: word(16),
+        lr: word(20),
+        pc: word(24),
+        xpsr: word(28),
+    })
+}
+
+fn write_dhcsr_run_once(session_slot: &mut Option<Session>) -> Result<(), ErrorInfo> {
+    let session = session_slot.as_mut().ok_or_else(ErrorInfo::not_connected)?;
+    let mut core = session.core(0).map_err(map_probers_error)?;
+    let dbg_run = (0xA05F << 16) | 0x01u32;
+    core.write(SCS_DHCSR, &dbg_run.to_le_bytes())
+        .map_err(map_probers_error)?;
+    core.flush().map_err(map_probers_error)
+}
+
+/// True when DHCSR indicates a running core with debug interrupt masking cleared
+/// (`S_HALT=0`, `S_LOCKUP=0`, and `C_MASKINTS=0`).
+fn dhcsr_run_verified(dhcsr: u32) -> bool {
+    dhcsr_shows_core_running(dhcsr) && (dhcsr & DHCSR_C_MASKINTS) == 0
+}
+
+/// Gentle resume: write DHCSR `DBGKEY | C_DEBUGEN` directly (without an immediate DP line-reset),
+/// then verify `S_HALT`/`S_LOCKUP` clear and `C_MASKINTS=0`. Only on failure fall back to DP
+/// `reinitialize()` + bounded halt + direct DHCSR run and a bounded 5x30ms verify loop.
+fn gentle_resume_and_verify(session_slot: &mut Option<Session>) -> Result<(u32, bool), ErrorInfo> {
+    if write_dhcsr_run_once(session_slot).is_ok() {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Ok((dhcsr, true)) = read_dhcsr_only(session_slot) {
+            return Ok((dhcsr, true));
+        }
+    }
+
+    // SWD link lost sync (Dap(NoAcknowledge) common after SYSRESETREQ on N32).
+    // Re-synchronize DP without system reset (reinitialize does DP line-reset + AP power-up),
+    // halt the core cleanly so AP state is consistent, then issue a direct DHCSR run.
+    {
+        let session = session_slot.as_mut().ok_or_else(ErrorInfo::not_connected)?;
+        if let Ok(ai) = session.get_arm_interface() {
+            let _ = ai.reinitialize();
+        }
+        let mut core = session.core(0).map_err(map_probers_error)?;
+        let _ = core.halt(Duration::from_millis(500));
+    }
+    write_dhcsr_run_once(session_slot)?;
+
+    let mut last_dhcsr = 0u32;
+    for _ in 0..5 {
+        std::thread::sleep(Duration::from_millis(30));
+        if let Ok((dhcsr, true)) = read_dhcsr_only(session_slot) {
+            return Ok((dhcsr, true));
+        } else if let Ok((d, _)) = read_dhcsr_only(session_slot) {
+            last_dhcsr = d;
+        }
+    }
+    Ok((last_dhcsr, false))
+}
+
+fn read_dhcsr_only(session_slot: &mut Option<Session>) -> Result<(u32, bool), ErrorInfo> {
+    let session = session_slot.as_mut().ok_or_else(ErrorInfo::not_connected)?;
+    let mut core = session.core(0).map_err(map_probers_error)?;
+    let mut dhcsr_buf = [0u8; 4];
+    core.read(SCS_DHCSR, &mut dhcsr_buf)
+        .map_err(map_probers_error)?;
+    let dhcsr = u32::from_le_bytes(dhcsr_buf);
+    Ok((dhcsr, dhcsr_run_verified(dhcsr)))
+}
+
 /// Runs the core, flushes batched memory writes, re-synchronizes the ARM DP (CMSIS-DAP v1
 /// probes can otherwise leave DRW pipelined reads returning NoAcknowledge after vector-catch
 /// step-out), and verifies via fresh DHCSR read + `core.status()` that S_HALT is clear.
@@ -947,8 +1028,27 @@ impl ProbeBackend for ProbeRsBackend {
         }
         let timeout = self.config.halt_timeout;
 
-        // Attempt 1: probe-rs run + flush + DAP re-synchronization (needed by some CMSIS-DAP v1
-        // probes after vector-catch reset_and_halt where Core::run() pre-steps with C_MASKINTS).
+        // Attempt 1: gentle direct DHCSR/DEMCR resume without DP reinitialize line-reset.
+        match gentle_resume_and_verify(&mut self.session) {
+            Ok((_, true)) => {
+                self.run_state = TargetRunState::Running;
+                self.last_stop_reason = None;
+                return Ok(());
+            }
+            Ok((dhcsr, false)) => {
+                self.warnings.push(format!(
+                    "probe-rs 温和恢复后 DHCSR=0x{dhcsr:08X} 尚未进入运行态，执行受控恢复重试"
+                ));
+            }
+            Err(err) => {
+                self.warnings.push(format!(
+                    "probe-rs 温和恢复异常（{}），执行受控恢复重试",
+                    err.message
+                ));
+            }
+        }
+
+        // Attempt 2: pre-halt + probe-rs run (only reached when Attempt 1 confirmed core is not running).
         match resume_core_and_reinit_dp(&mut self.session, None) {
             Ok((_, true)) => {
                 self.run_state = TargetRunState::Running;
@@ -1174,6 +1274,22 @@ impl ProbeBackend for ProbeRsBackend {
             read_probe_rs_core_registers(&mut core)?
         };
         if (regs.lr & 0xFF00_0000) != 0xFF00_0000 {
+            // Handler subcalls overwrite LR; if we are halted in a fault handler (IPSR != 0),
+            // the original hardware frame is still on PSP (possibly above saved context).
+            let icsr = core_read_u32_le(&mut self.session, 0xE000_ED04).unwrap_or(0);
+            let in_fault_handler = (icsr & 0x1FF) >= 3;
+            if !in_fault_handler || regs.psp < 0x2000_0000 {
+                return Ok(None);
+            }
+            for d in (0u32..=256).step_by(4) {
+                let cand = regs.psp.saturating_add(d);
+                let xpsr =
+                    core_read_u32_le(&mut self.session, cand.saturating_add(28)).unwrap_or(0);
+                let pc = core_read_u32_le(&mut self.session, cand.saturating_add(24)).unwrap_or(0);
+                if (xpsr & (1 << 24)) != 0 && (0x0800_0000..0x1000_0000).contains(&(pc & !1)) {
+                    return Ok(read_basic_frame_at(&mut self.session, cand));
+                }
+            }
             return Ok(None);
         }
         // EXC_RETURN bit2 selects PSP (1) vs MSP (0) for the exception stack frame.
@@ -1194,7 +1310,25 @@ impl ProbeBackend for ProbeRsBackend {
                 .unwrap_or(false);
             sp72_thumb || !sp0_thumb
         };
-        let read_addr = frame_sp.saturating_add(if use_offset72 { 72 } else { 0 });
+        let mut basic_addr = frame_sp.saturating_add(if use_offset72 { 72 } else { 0 });
+        let xpsr_ok = core_read_u32_le(&mut self.session, basic_addr.saturating_add(28))
+            .map(|w| (w & (1 << 24)) != 0)
+            .unwrap_or(false);
+        if !xpsr_ok {
+            let mut delta = 4u32;
+            while delta <= 256 {
+                let cand = frame_sp.saturating_add(delta);
+                if core_read_u32_le(&mut self.session, cand.saturating_add(28))
+                    .map(|w| (w & (1 << 24)) != 0)
+                    .unwrap_or(false)
+                {
+                    basic_addr = cand;
+                    break;
+                }
+                delta += 4;
+            }
+        }
+        let read_addr = basic_addr;
         let mut buf = [0u8; 32];
         {
             let mut core = core_of(&mut self.session)?;
@@ -1500,7 +1634,13 @@ fn map_probe_open_error(
 }
 
 fn map_probers_error(err: probe_rs::Error) -> ErrorInfo {
-    let text = err.to_string();
+    let detail = format!("{err:?}");
+    let disp = err.to_string();
+    let text = if disp == detail {
+        detail.clone()
+    } else {
+        format!("{disp} ({detail})")
+    };
     let lower = text.to_ascii_lowercase();
     if lower.contains("timeout") || lower.contains("timed out") {
         return ErrorInfo::timeout(format!("probe-rs 操作超时：{text}"));
@@ -1772,6 +1912,32 @@ mod tests {
             err.details.get("dhcsr").and_then(|v| v.as_str()),
             Some("0x00030003")
         );
+    }
+
+    #[test]
+    fn dhcsr_run_verified_requires_running_and_unmasked_interrupts() {
+        assert!(dhcsr_run_verified(0x0101_0001));
+        assert!(dhcsr_run_verified(0x0000_0001));
+        assert!(!dhcsr_run_verified(0x0101_0009));
+        assert!(!dhcsr_run_verified(0x0003_0003));
+        assert!(!dhcsr_run_verified(0x0008_0001));
+        assert!(!dhcsr_run_verified(0x0103_000B));
+    }
+
+    #[test]
+    fn gentle_resume_on_disconnected_session_fails_cleanly_without_hardware() {
+        let mut session: Option<Session> = None;
+        let expected = ErrorInfo::not_connected().code;
+        assert_eq!(read_dhcsr_only(&mut session).unwrap_err().code, expected);
+        assert_eq!(
+            write_dhcsr_run_once(&mut session).unwrap_err().code,
+            expected
+        );
+        assert_eq!(
+            gentle_resume_and_verify(&mut session).unwrap_err().code,
+            expected
+        );
+        assert!(session.is_none());
     }
 
     #[test]

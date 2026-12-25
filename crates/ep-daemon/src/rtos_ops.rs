@@ -32,7 +32,7 @@ impl Daemon {
         self.rtos_tasks_with_filter(backend, halt, RtosFilter::Auto, opts)
     }
 
-    /// `rtos tasks` with explicit `--rtos <auto|freertos|rtx5|threadx>` provider selection.
+    /// `rtos tasks` with explicit `--rtos <auto|freertos|rtx5|threadx|rtthread|zephyr>` provider selection.
     pub fn rtos_tasks_with_filter(
         &mut self,
         backend: BackendKind,
@@ -476,7 +476,7 @@ pub(crate) fn enrich_diagnosis_with_rtos(
                         "embedpilot rtos tasks --session <id> --elf {} --json",
                         elf.image_info().path.display()
                     ),
-                    reason: "查看各任务栈基址、SP 与栈水位（FreeRTOS 0xA5 / RTX5 0xCC；ThreadX 无默认水位）结果，核对是否存在栈溢出导致 HardFault".to_owned(),
+                    reason: "查看各任务栈基址、SP 与栈水位（FreeRTOS 0xA5 / RTX5 0xCC / RT-Thread 0x23 / Zephyr 0xAA；ThreadX 无默认水位）结果，核对是否存在栈溢出导致 HardFault".to_owned(),
                 },
             });
             // Append after CFSR register-bit hypotheses; keep at most 4 entries so CFSR causes stay intact.
