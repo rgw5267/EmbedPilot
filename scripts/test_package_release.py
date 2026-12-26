@@ -6,7 +6,7 @@
   python scripts/test_package_release.py --skip-build
 
 加 `--skip-build` 时要求已存在 `target/debug/embedpilot.exe`（CI 在测试前先 `cargo build --bin embedpilot`）；
-未加 `--skip-build` 且 debug 二进制不存在时，本测试会自动执行一次 `cargo build --bin embedpilot`。
+未加 `--skip-build` 时始终执行一次 `cargo build --bin embedpilot`（Cargo 增量检查很快，避免复用不含新命令的旧二进制）。
 全程仅执行本地 CLI 命令（--version / skill install / setup dry-run），不连探针、不开串口。
 """
 
@@ -43,9 +43,10 @@ class PackageReleaseTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         exe = _debug_exe_path()
-        if not exe.is_file():
-            if _SKIP_BUILD_REQUESTED:
+        if _SKIP_BUILD_REQUESTED:
+            if not exe.is_file():
                 raise AssertionError(f"指定了 --skip-build 但找不到 debug 二进制 {exe}，请先运行 cargo build --bin embedpilot")
+        else:
             subprocess.run(["cargo", "build", "--bin", "embedpilot"], cwd=str(REPO_ROOT), check=True)
 
         cls._tmp = tempfile.TemporaryDirectory(prefix="ep-pkg-test-")
@@ -174,7 +175,7 @@ class PackageReleaseTests(unittest.TestCase):
                 text=True,
                 timeout=30,
             )
-            self.assertEqual(setup.returncode, 0, setup.stderr)
+            self.assertEqual(setup.returncode, 0, f"stderr={setup.stderr}\nstdout={setup.stdout}")
             setup_json = json.loads(setup.stdout)
             self.assertTrue(setup_json["dry_run"])
             self.assertFalse(setup_json["applied"])
