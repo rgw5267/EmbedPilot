@@ -9,7 +9,7 @@
 - `examples-rtos-README.md`：五种 RTOS 自备测试固件说明（供参考）。
 - `skills/embedpilot/`：AI Skill 源文件副本（便于审阅或手动拷贝；`skill install` 使用的是二进制内嵌副本，不依赖外部目录）。
 - `THIRD_PARTY_LICENSES.md`：Rust 依赖与第三方 RTOS 许可证汇总。
-- `LICENSE`（如有）：项目许可证（由项目 owner 在正式发布时提供）。
+- `LICENSE`：项目许可证（MIT）。
 
 ## 1. 可选：一条命令初始化 PATH 与 Skill
 

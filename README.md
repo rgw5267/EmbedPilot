@@ -5,7 +5,7 @@
 > **重要约定**
 > - **不做 SVD 自动绑定**：SVD 需通过全局 `--svd <芯片.SVD>`（或 `svd list/get --file`）显式传入。`pack import` 会解压 SVD 到本地缓存并在返回中给出 `svd_path`，由你显式传给 `--svd`。
 > - **绝不自动切换 WinUSB 驱动**：不执行 Zadig / pnputil。把官方驱动下的 J-Link 传给 `probe-rs` 会返回 `DRIVER_MISMATCH` 并提示改用 `jlink-gdb-server`。
-> - **许可证**：项目根目录 `LICENSE` 由项目 owner 在正式发布前选定；打包脚本兼容有无 `LICENSE`/`LICENSE.md` 两种情况并明确提示。第三方组件许可汇总见打包产物中的 `THIRD_PARTY_LICENSES.md`。
+> - **许可证**：项目采用 MIT 许可证（见根目录 `LICENSE`）；打包脚本会自动将根 `LICENSE` 打入 zip 并在缺失时醒目提示。第三方组件许可汇总见打包产物中的 `THIRD_PARTY_LICENSES.md`。
 
 ## 文档导航
 
