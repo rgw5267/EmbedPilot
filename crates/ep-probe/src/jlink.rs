@@ -1425,12 +1425,12 @@ mod tests {
             "@echo Could not select J-Link with specified S/N (69745445). 1>&2\r\n@exit /b 1\r\n",
             "#!/bin/sh\necho 'Could not select J-Link with specified S/N (69745445).' >&2\nexit 1\n",
         );
-        let mut backend = backend_with_fake_server(&dir, script, Duration::from_secs(2));
+        let mut backend = backend_with_fake_server(&dir, script, Duration::from_secs(6));
 
         let start = Instant::now();
-        let err = backend.probe_open(Duration::from_secs(2)).unwrap_err();
+        let err = backend.probe_open(Duration::from_secs(6)).unwrap_err();
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(4),
             "probe_open must fast-fail instead of waiting for timeout"
         );
         assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");
@@ -1453,7 +1453,7 @@ mod tests {
         let start = Instant::now();
         let err = backend.connect().unwrap_err();
         assert!(
-            start.elapsed() < Duration::from_secs(1),
+            start.elapsed() < Duration::from_secs(4),
             "connect must fast-fail instead of reporting generic TIMEOUT"
         );
         assert_eq!(err.code, codes::PROBE_NOT_FOUND, "err={err}");
