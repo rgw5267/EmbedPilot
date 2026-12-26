@@ -149,7 +149,15 @@ class PackageReleaseTests(unittest.TestCase):
             env["EMBEDPILOT_SKIP_USB_ENUM"] = "1"
             env.pop("EMBEDPILOT_SESSION", None)
 
-            ver = subprocess.run([str(exe), "--version"], env=env, capture_output=True, text=True, timeout=30)
+            ver = subprocess.run(
+                [str(exe), "--version"],
+                env=env,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=30,
+            )
             self.assertEqual(ver.returncode, 0, ver.stderr)
 
             skill_root = tmp_path / "my-skills"
@@ -159,6 +167,8 @@ class PackageReleaseTests(unittest.TestCase):
                 cwd=str(tmp_path),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(sk.returncode, 0, sk.stderr)
@@ -173,6 +183,8 @@ class PackageReleaseTests(unittest.TestCase):
                 cwd=str(tmp_path),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=30,
             )
             self.assertEqual(setup.returncode, 0, f"stderr={setup.stderr}\nstdout={setup.stdout}")

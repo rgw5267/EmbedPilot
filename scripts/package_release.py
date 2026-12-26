@@ -337,6 +337,12 @@ def package_release(
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows 英文区域默认 stdout/stderr 为 cp1252，输出中文文件名 JSON/警告前固定按 UTF-8 写出。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            reconfigure(encoding="utf-8", errors="replace")
+
     parser = argparse.ArgumentParser(description="打包 EmbedPilot Windows x86_64 绿色发布 zip（仅标准库）")
     parser.add_argument("--out-dir", default="target/release-packages", help="输出目录（默认 target/release-packages）")
     parser.add_argument("--skip-build", action="store_true", help="跳过 cargo build，直接使用现成二进制")
