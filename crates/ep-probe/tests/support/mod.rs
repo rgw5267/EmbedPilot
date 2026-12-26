@@ -786,7 +786,9 @@ impl GdbServerLauncher for MockLauncher {
         rsp_timeout: Duration,
     ) -> Result<LaunchedGdbServer, ErrorInfo> {
         let config = self.config.lock().unwrap().clone();
-        let server = MockGdbServer::start_on(spec.port, config)?;
+        // Mock 启动器直接返回已连接的 client，监听端口由 OS 原子分配（bind 0），
+        // 避免先释放 spec.port 再绑定时被并发 TIME_WAIT/出站连接抢占（Windows os error 10048）。
+        let server = MockGdbServer::start(config)?;
         let addr = server.addr();
         let client = GdbRspClient::connect(addr, Duration::from_secs(2), rsp_timeout)?;
         let alive = Arc::new(AtomicBool::new(true));
@@ -811,7 +813,7 @@ impl GdbServerLauncher for MockLauncher {
         Ok(LaunchedGdbServer {
             server: Box::new(MockManagedServer {
                 pid: 4000 + self.records.lock().unwrap().len() as u32,
-                port: spec.port,
+                port: addr.port(),
                 log_path,
                 alive,
                 stopped,

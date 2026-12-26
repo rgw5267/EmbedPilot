@@ -372,8 +372,8 @@ impl GdbServerLauncher for NegotiationMockLauncher {
             NegotiationBehavior::Ok => {}
         }
 
-        // 为 OK 速度启动一个真实 MockGdbServer 监听在动态分配的 spec.port 上，完成真实 GDB RSP 握手
-        let server = MockGdbServer::start_on(spec.port, MockServerConfig::default())?;
+        // 为 OK 速度启动真实 MockGdbServer（端口 0 由 OS 原子分配，避免 spec.port 重绑 10048 竞态），完成真实 GDB RSP 握手
+        let server = MockGdbServer::start(MockServerConfig::default())?;
         let client = ep_probe::GdbRspClient::connect(
             SocketAddr::from(([127, 0, 0, 1], server.addr().port())),
             Duration::from_secs(2),
@@ -412,10 +412,11 @@ impl GdbServerLauncher for NegotiationMockLauncher {
                 }
             }
         }
+        let bound_port = server.addr().port();
         Ok(LaunchedGdbServer {
             server: Box::new(RealMockGuard {
                 inner: Some(server),
-                port: spec.port,
+                port: bound_port,
                 stopped,
             }),
             client,
