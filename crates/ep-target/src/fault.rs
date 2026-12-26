@@ -885,7 +885,7 @@ fn build_hypotheses(
             .map(|hit| format!("，SVD 反解为 {}", describe_svd_hit(hit)))
             .unwrap_or_default();
         let mut evidence = vec![
-            format!("CFSR.BFSR.PRECISERR=1, BFARVALID=1"),
+            "CFSR.BFSR.PRECISERR=1, BFARVALID=1".to_string(),
             format!("BFAR=0x{bfar:08X}{svd_note}"),
         ];
         if let Some(hit) = bfar_svd {
@@ -999,7 +999,7 @@ fn build_hypotheses(
                 ccr_note.clone(),
                 format!("stacked PC=0x{stacked_pc:08X}"),
             ],
-            format!("embedpilot state --depth 3 --json"),
+            "embedpilot state --depth 3 --json".to_string(),
             "查看 stacked PC 对应源码行与局部变量/除数操作数，确认分母是否在运行时变为 0"
                 .to_owned(),
         );
@@ -1218,8 +1218,7 @@ impl FaultDecoder for DefaultFaultDecoder {
     fn decode(&self, registers: &FaultRegisters, frame: Option<&ExceptionFrame>) -> FaultReport {
         let bits = decode_bits(registers.cfsr, registers.hfsr, registers.dfsr);
         let mut hypotheses = Vec::new();
-        let mut rank = 1u8;
-        for bit in bits.iter().take(3) {
+        for (rank, bit) in (1u8..).zip(bits.iter().take(3)) {
             hypotheses.push(FaultHypothesis {
                 rank,
                 code: bit.name.clone(),
@@ -1231,7 +1230,6 @@ impl FaultDecoder for DefaultFaultDecoder {
                     reason: "执行完整故障诊断获取栈帧与源码行".to_owned(),
                 },
             });
-            rank += 1;
         }
         FaultReport {
             registers: *registers,

@@ -490,7 +490,6 @@ name = "ep-probe"
 version = "0.1.0"
 dependencies = [
  "ep-core",
- "ep-target",
  "object",
  "probe-rs",
  "probe-rs-target",

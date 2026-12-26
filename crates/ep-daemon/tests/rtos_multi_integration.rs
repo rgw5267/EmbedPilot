@@ -286,7 +286,7 @@ fn rtx5_daemon_diagnose_fault_task_and_core_dump_manifest() {
         Some("FaultTask")
     );
     assert_eq!(
-        d.fault_location.stacked_pc.map(|pc| (pc & !1)),
+        d.fault_location.stacked_pc.map(|pc| pc & !1),
         Some(fdiv_pc + 4)
     );
     let loc = d

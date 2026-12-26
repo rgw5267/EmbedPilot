@@ -322,15 +322,12 @@ pub fn flash_algorithm_from_flm(
 
     let mut sectors = Vec::new();
     let mut cursor = FLASH_DEVICE_INFO_SIZE;
-    loop {
-        let Some(rec) = read_elf_vaddr(
-            &elf,
-            flm_bytes,
-            flash_dev_addr + cursor as u64,
-            SECTOR_INFO_SIZE,
-        ) else {
-            break;
-        };
+    while let Some(rec) = read_elf_vaddr(
+        &elf,
+        flm_bytes,
+        flash_dev_addr + cursor as u64,
+        SECTOR_INFO_SIZE,
+    ) {
         let size = read_le_u32(rec, 0);
         let address = read_le_u32(rec, 4);
         if size == SECTOR_END || address == SECTOR_END || size == 0 {

@@ -849,10 +849,7 @@ impl LoadedElf {
         let mut function_name: Option<String> = None;
         let mut best_location: Option<(SourceLocation, usize)> = None;
 
-        loop {
-            let Ok(Some(header)) = units.next() else {
-                break;
-            };
+        while let Ok(Some(header)) = units.next() {
             let Ok(unit) = dw.dwarf.unit(header) else {
                 continue;
             };

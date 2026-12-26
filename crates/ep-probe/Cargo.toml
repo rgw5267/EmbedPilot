@@ -7,7 +7,6 @@ description = "EmbedPilot probe abstraction (ProbeBackend trait, BackendFactory 
 
 [dependencies]
 ep-core.workspace = true
-ep-target = { path = "../ep-target" }
 object = { version = "0.39", default-features = false, features = ["read", "std", "elf"] }
 probe-rs = { version = "0.32.0", default-features = false, features = ["builtin-targets", "cmsisdap_v1", "builtin-formats"] }
 probe-rs-target = "0.32.0"
